@@ -39,6 +39,15 @@ def _report(request: Request, report_id: str) -> reports_mod.StoredReport:
     return found
 
 
+def _marked(request: Request, dump: dict) -> dict:
+    demo = deps.get_settings(request).demo and not dump.get("demo")
+    return reports_mod.mark_demo(dump) if demo else dump
+
+
+def _file_name(found: reports_mod.StoredReport, extension: str) -> str:
+    return f"pacifica-{'DEMO-' if found.dump.get('demo') else ''}report-{found.id}.{extension}"
+
+
 @router.post("/reports/dump", summary="Capture and write a dump (json/xml/html)")
 async def dump(request: Request, body: ReportDumpRequest):
     worker = deps.get_worker(request)
@@ -56,7 +65,8 @@ async def dump(request: Request, body: ReportDumpRequest):
                 allow_vin_mismatch=body.allow_vin_mismatch)
 
     result = await deps.run_job(worker, "reports-dump", job, timeout_s=900.0)
-    stored = await asyncio.to_thread(_registry(request).add, result, formats, source="live")
+    stored = await asyncio.to_thread(_registry(request).add, _marked(request, result), formats,
+                                     source="live")
     return stored.meta()
 
 
@@ -73,7 +83,8 @@ async def from_session(request: Request, body: ReportFromSessionRequest):
         dump = await asyncio.to_thread(reports_mod.dump_from_session, store, body.session_id)
     finally:
         await asyncio.to_thread(store.close)
-    stored = await asyncio.to_thread(_registry(request).add, dump, formats, source="session")
+    stored = await asyncio.to_thread(_registry(request).add, _marked(request, dump), formats,
+                                     source="session")
     return stored.meta()
 
 
@@ -85,7 +96,7 @@ async def compare(request: Request, body: CompareRequest):
         second = await asyncio.to_thread(reports_mod.dump_from_session, store, body.b)
     finally:
         await asyncio.to_thread(store.close)
-    return reports_mod.compare_sessions(first, second)
+    return reports_mod.compare_sessions(_marked(request, first), _marked(request, second))
 
 
 @router.get("/reports/{report_id}", summary="Report metadata")
@@ -113,7 +124,7 @@ async def download(request: Request, report_id: str, fmt: str):
         raise errors.not_found(f"report {report_id} has no {fmt} file", code="format_not_found")
     path = found.paths[fmt]
     media = {"json": "application/json", "xml": "application/xml", "html": "text/html"}[fmt]
-    return FileResponse(path, media_type=media, filename=f"pacifica-report-{report_id}.{fmt}")
+    return FileResponse(path, media_type=media, filename=_file_name(found, fmt))
 
 
 @router.get("/reports/{report_id}/zip", summary="Zip of every written format")
@@ -121,5 +132,5 @@ async def download_zip(request: Request, report_id: str):
     found = _report(request, report_id)
     data = await asyncio.to_thread(_registry(request).zip_bytes, found)
     return Response(data, media_type="application/zip", headers={
-        "Content-Disposition": f'attachment; filename="pacifica-report-{report_id}.zip"',
+        "Content-Disposition": f'attachment; filename="{_file_name(found, "zip")}"',
     })

@@ -28,7 +28,10 @@ const WORDS = [
   ["Stored", "Confirmed earlier. It may or may not still be there."],
   ["Permanent",
     "An emissions fault that only the car itself can remove, once its own test passes."],
-  ["History, not tested", "Old or never checked. These do not count as faults."],
+  ["Past code (history)", "The fault happened before and is not there now. It is shown as a past "
+    + "code and is not in the count of codes, but the check still says Needs attention, so that "
+    + "you can watch whether it comes back."],
+  ["Not tested", "The module has not run its test yet. This says nothing about a fault."],
   ["Freeze frame", "The engine's values at the moment a code was set."],
   ["Readiness",
     "The car's own emissions self-tests. After a repair they need some driving to finish."],
@@ -50,6 +53,17 @@ const RESULTS = [
   ["Not supported", "The car does not offer this value."],
   ["Wrong module answered", "The answer came from somewhere else, so it was thrown away."],
   ["Partial", "Stopped before the end. What was read up to then is kept."],
+];
+
+const VERDICTS = [
+  ["Do not drive", "A fault in the airbags, brakes or steering, or a misfire, is there now.",
+    "Leave the car parked and have it looked at or towed."],
+  ["Needs attention", "Another code was found, now or in the past, or the engine light is on.",
+    "Read what the check says to do: some can wait, some should be looked at soon."],
+  ["Not fully checked", "Nothing bad was found, but something did not answer.",
+    "Turn the ignition on and check again. The result names what is missing."],
+  ["Ready to drive", "Every module was read and none has a code.",
+    "Look at the tyres, lights and fluids yourself: the check cannot see them."],
 ];
 
 const COMMANDS = [
@@ -79,6 +93,7 @@ export function render(root) {
         + "a time." }),
       h("li", { text: "Reading changes nothing in the car. Nothing is cleared or written unless "
         + "the server was started for writing and you confirm each step." })) }),
+    list("What the check says", ["Result", "Why", "What to do"], VERDICTS),
     list("What the words mean", ["Word", "Meaning"], WORDS),
     list("What a result means", ["Result", "Meaning"], RESULTS),
     card({ title: "Stopping and recording", body: h("ul", null,

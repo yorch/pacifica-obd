@@ -7,8 +7,9 @@ import { h, mount, on } from "./dom.js";
 import { api, ingestTokenFromFragment, setToken } from "./api.js";
 import { navigate, onRoute, parseHash } from "./router.js";
 import { toast, banner, icon, loadingRows, card, emptyState, errorState, field, closeOverlays,
-         clearStickyToasts } from "./components.js";
+         clearStickyToasts, mountAnnouncer } from "./components.js";
 import { timeOf } from "./format.js";
+import { cancelScan, noteVehicle, scans, wireScans } from "./scans.js";
 import { busLabel } from "./vehicle.js";
 
 // Icons are names into components.js's SVG set: 16px, 1.5px stroke, currentColor.
@@ -199,8 +200,10 @@ function renderStatus() {
   if (job.busy) {
     const live = job.holder === "watch" || job.holder === "monitor";
     setText("lock-pill", `Busy: ${JOB_TEXT[job.holder] || job.holder || "reading"}`);
-    // A stream can outlive the screen that started it; this is the way back to it.
-    if (live) lock.setAttribute("href", "#/live");
+    // A stream or a scan can outlive its screen; this is the way back to it.
+    const home = live ? "#/live" : scans.running
+      ? (scans.running.kind === "check" ? "#/" : "#/modules") : null;
+    if (home) lock.setAttribute("href", home);
     else lock.removeAttribute("href");
   }
   stop.disabled = !job.busy;
@@ -215,6 +218,7 @@ async function refreshStatus() {
     state.status = { health, status };
     state.online = true;
     state.lastSeen = Date.now();
+    noteVehicle(status);
     if (state.needsToken) { state.needsToken = false; route(); }
   } catch (error) {
     if (error.httpStatus === 401) {
@@ -410,10 +414,16 @@ function wireTopBar() {
   });
   on(document.getElementById("stop-btn"), "click", async () => {
     try {
+      // A check or scan is several jobs in a row: end all of it, not only this one.
+      const scanning = Boolean(scans.running);
+      if (scanning) await cancelScan();
       // Ask again: the job that holds the adapter may have changed since the last poll.
       const { job } = await api.status();
-      if (job?.holder_id) { await api.cancelJob(job.holder_id); toast("Stopping…", "warn"); }
-      else toast("Nothing is running any more", "info");
+      if (job?.holder_id) {
+        // Its own cancel may just have ended it.
+        await api.cancelJob(job.holder_id).catch((error) => { if (!scanning) throw error; });
+        if (!scanning) toast("Stopping…", "warn");
+      } else if (!scanning) toast("Nothing is running any more", "info");
     } catch (error) { toast(error.message, "err", 0); }
     refreshStatus();
   });
@@ -442,6 +452,8 @@ async function boot() {
     setBanner(banner(`Script error: ${reason?.message || String(reason)}`, "err"));
   });
   ingestTokenFromFragment();
+  mountAnnouncer();
+  wireScans({ refreshStatus });
   applyTheme();
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
     if (state.settings.theme === "system") applyTheme();

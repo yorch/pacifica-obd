@@ -34,6 +34,7 @@ REQUIRED = [
     "js/stream.js",
     "js/dom.js",
     "js/router.js",
+    "js/scans.js",
     "js/format.js",
     "js/components.js",
     "js/charts.js",
@@ -119,9 +120,16 @@ def test_a_link_can_prefill_but_never_execute():
 
 
 def test_the_verdict_comes_from_the_server():
-    dashboard = _source("views/dashboard.js")
-    assert "computeVerdict" not in dashboard
-    assert "pretripVerdict" in dashboard
+    scans = _source("scans.js")
+    assert "computeVerdict" not in scans + _source("views/dashboard.js")
+    assert "pretripVerdict" in scans
+
+
+def test_a_long_read_outlives_its_screen():
+    """Bound to a screen, a check of minutes is lost when the user looks at another one."""
+    for view in ("views/dashboard.js", "views/modules.js"):
+        source = _source(view)
+        assert "createTask" not in source and "subscribe(" in source, view
 
 
 def test_a_key_is_saved_with_the_address_typed_next_to_it():

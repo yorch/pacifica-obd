@@ -3,52 +3,52 @@
 // way to clear a code here.
 
 import { h, mount, on } from "../dom.js";
-import { api } from "../api.js";
 import {
-  card, cardBody, pill, readPill, emptyState, errorState, toast, dataTable, dtcList, dtcStatePill,
-  isCounted, field, select, checkbox, progressBar, cellWithCopy, untrustedBadge,
-  tonePill, feed, feedRow,
+  banner, card, cardBody, codesLabel, pill, readPill, emptyState, errorState, toast, dataTable,
+  dtcList, dtcStatePill, isCounted, isPast, field, select, checkbox, progressBar, cellWithCopy,
+  untrustedBadge, tonePill, feed, feedRow,
 } from "../components.js";
-import { countText, escapeControls, readText, timeOf } from "../format.js";
-import { createTask, scanFraction } from "../jobs.js";
-import { busLabel, busOptions, defaultBus, didLabel, loadModuleMap, moduleNamer } from "../vehicle.js";
-
-const STEPS = {
-  modules: { job: "uds-modules", text: "Looking for modules" },
-  codes: { job: "uds-dtc-all", text: "Reading trouble codes" },
-  identity: { job: "uds-module-info", text: "Reading part numbers and VIN" },
-};
+import { clockOf, countText, escapeControls, readText } from "../format.js";
+import { cancelScan, runScan, scans, subscribe } from "../scans.js";
+import { busLabel, busOptions, didLabel, loadModuleMap, moduleNamer } from "../vehicle.js";
 
 export function render(root, ctx) {
-  // Each result keeps the buses it was read on, so changing the picker afterwards
-  // cannot relabel it.
-  const state = { modules: null, codes: null, identity: null, codesAt: null, partial: false };
+  // The scan and its results live in scans.js: they outlast this screen, and the check
+  // on the Dashboard fills the same list. A running scan shows its own settings.
+  const state = scans;
+  const given = scans.running?.options || {};
   const filter = { text: "", bus: "", codes: "", faulty: false };
   let nameOf = (bus, id) => `Module ${id}`;
 
   const control = (node) => node.querySelector("select, input");
-  const busField = select({ label: "Network", value: ctx.params.get("bus")
-    || defaultBus(ctx, { both: true }),
+  const busField = select({ label: "Network", 
+    value: given.bus || ctx.params.get("bus") || "both",
     options: busOptions({ both: true }) });
-  const startField = field({ label: "First address", value: "700", mono: true });
-  const endField = field({ label: "Last address", value: "7FF", mono: true });
-  const timeoutField = field({ label: "Wait per address (ms)", value: "100", mono: true,
+  const startField = field({ label: "First address", value: given.start || "700", mono: true });
+  const endField = field({ label: "Last address", value: given.end || "7FF", mono: true });
+  const timeoutField = field({ label: "Wait per address (ms)",
+    value: String(given.timeout_ms || 100), mono: true,
     type: "number", min: 1, max: 65535 });
-  const identifyBox = checkbox({ label: "Also ask each module for its VIN and part number" });
+  const identifyBox = checkbox({ label: "Also ask each module for its VIN and part number",
+    checked: Boolean(given.identify) });
   const progress = progressBar();
-  const progressBox = h("div", { hidden: true }, progress);
-  const log = feed({ placeholder: "Nothing has been read yet." });
+  const progressText = h("p.sub");
+  const progressBox = h("div.stack", { hidden: true }, progress, progressText);
+  const log = feed({ placeholder: "The steps of a scan appear here." });
 
-  const action = (text, steps, primary = false) => h(`button.btn${primary ? ".btn--primary" : ""}`,
-    { type: "button", text, onClick: () => run(steps) });
+  const action = (text, steps) => h("button.btn", { type: "button", text,
+    onClick: () => run(steps) });
   const buttons = [
-    action("Scan everything", ["modules", "codes", "identity"], true),
+    // Reading codes searches for the modules too. A search of its own would only add
+    // minutes, so it is made just for the VIN and part number it can ask for.
+    h("button.btn.btn--primary", { type: "button", text: "Scan everything", onClick: () =>
+      run([...(control(identifyBox).checked ? ["modules"] : []), "codes", "identity"]) }),
     action("Find modules", ["modules"]), action("Read trouble codes", ["codes"]),
     action("Read part numbers", ["identity"]),
   ];
   const cancelButton = h("button.btn.btn--danger", { type: "button", id: "scan-cancel",
     text: "Cancel",
-    disabled: true, onClick: () => task.cancel() });
+    disabled: true, onClick: cancelScan });
 
   const filterText = field({ label: "Find", placeholder: "Name, code or address" });
   const filterBus = select({ label: "Network", value: "",
@@ -59,6 +59,7 @@ export function render(root, ctx) {
   const filterFaulty = checkbox({ label: "Only modules with codes" });
 
   const summary = h("span.sub", { id: "mod-summary" });
+  const notice = h("div.stack");
   const tree = h("div", { id: "module-tree" });
   const flatCard = card({ title: "All codes in one list", flush: true });
   const mapCard = card({ title: "Known modules (works without a car)", meta:
@@ -70,7 +71,8 @@ export function render(root, ctx) {
   mount(root,
     h("div.view__head", null, h("div", null, h("h1", { text: "Modules & codes" }),
       h("div.sub", { text: "Your car has dozens of small computers (modules). Find them and read "
-        + "the trouble codes (DTCs) each one has stored. Nothing is cleared or changed." }))),
+        + "the trouble codes (DTCs) each one has stored. Nothing is cleared or changed. Scanning "
+        + "both networks takes several minutes; you can use other screens meanwhile." }))),
     card({ title: "Scan the car", body: h("div.stack", null,
       h("div.row", null, busField, buttons, cancelButton),
       h("details.module", null,
@@ -79,79 +81,40 @@ export function render(root, ctx) {
           identifyBox))),
       progressBox, log) }),
     card({ title: "Modules", actions: summary, body: h("div.stack", null,
-      h("div.row", null, filterText, filterBus, filterCodes, filterFaulty), tree) }),
+      h("div.row", null, filterText, filterBus, filterCodes, filterFaulty), notice, tree) }),
     flatCard, mapCard);
 
   /* ------------------------------------------------------------- actions */
 
-  let buses = ["can-c"];
-  const task = createTask(ctx, {
-    onProgress(event) {
-      const done = scanFraction(event, { start: control(startField).value,
-        end: control(endField).value, buses });
-      if (done !== null) progress.update(done);
-    },
-  });
-
-  async function run(steps) {
-    if (task.running) return;
-    const bus = control(busField).value;
-    buses = bus === "both" ? ["can-c", "can-ihs"] : [bus];
-    const params = {
-      bus, start: control(startField).value, end: control(endField).value,
-      timeout_ms: Number(control(timeoutField).value) || 100,
-    };
-    task.begin();
-    for (const button of buttons) button.disabled = true;
-    cancelButton.disabled = false;
-    progressBox.hidden = false;
-    try {
-      for (const name of steps) {
-        progress.update(0);
-        feedRow(log, `${STEPS[name].text}…`);
-        const result = await task.step(STEPS[name].job, () => ({
-          modules: () => api.udsModules({ ...params, identify: control(identifyBox).checked }),
-          codes: () => api.udsDtcAll(params),
-          identity: () => api.udsModuleInfo(params),
-        })[name]());
-        if (!ctx.alive()) return;
-        if (result) keep(name, bus, result);
-        if (task.cancelled) break;
-      }
-      if (task.cancelled) feedRow(log, "Stopped. The results below are incomplete.", "cancelled");
-      state.partial = task.cancelled;
-    } catch (error) {
-      if (!ctx.alive()) return;
-      state.partial = true;
-      log.appendChild(errorState(error, { onRetry: () => run(steps) }));
-      log.scrollTop = log.scrollHeight;
-    } finally {
-      task.end();
-      for (const button of buttons) button.disabled = false;
-      cancelButton.disabled = true;
-      progressBox.hidden = true;
-      if (ctx.alive()) renderResults();
-    }
+  function run(steps) {
+    return runScan(steps, { bus: control(busField).value, start: control(startField).value,
+      end: control(endField).value, timeout_ms: Number(control(timeoutField).value) || 100,
+      identify: control(identifyBox).checked });
   }
 
-  function keep(name, bus, result) {
-    state[name] = { bus, rows: result.modules || [] };
-    const count = state[name].rows.length;
-    if (name === "modules") {
-      feedRow(log, count ? `${count} modules answered` : "No module answered", count ? "ok"
-        : "no_response");
-    } else if (name === "codes") {
-      state.codesAt = Date.now();
-      const failed = state.codes.rows.filter((row) => row.status !== "ok").length;
-      const total = result.total_dtcs;
-      feedRow(log, total === null || total === undefined ? "No module's codes could be read"
-        : `${countText(total, "trouble code")} in ${countText(count - failed, "module")}`
-          + `${failed ? `; ${failed} could not be read` : ""}`,
-        total === null || total === undefined ? "no_response" : null);
-    } else {
-      feedRow(log, `${count} answers`);
+  function showProgress() {
+    if (!scans.running) return;
+    progress.update(scans.running.fraction);
+    progressText.textContent = scans.running.kind === "check"
+      ? `Pre-trip check: ${scans.running.text}` : scans.running.text;
+  }
+
+  // The state of the scan; the check on the Dashboard counts too, as it fills this list.
+  function renderScan() {
+    const busy = Boolean(scans.running);
+    for (const button of buttons) button.disabled = busy;
+    cancelButton.disabled = !busy;
+    progressBox.hidden = !busy;
+    showProgress();
+    if (scans.log.length) {
+      mount(log);
+      for (const line of scans.log) feedRow(log, line.text, line.status, line.at);
     }
-    renderResults();
+    if (scans.scanError) {
+      const { error, steps, options } = scans.scanError;
+      log.appendChild(errorState(error, { onRetry: () => runScan(steps, options) }));
+    }
+    log.scrollTop = log.scrollHeight;
   }
 
   async function showMap(event) {
@@ -203,7 +166,8 @@ export function render(root, ctx) {
       target.part = record.part_number;
     }
     for (const record of state.codes?.rows || []) {
-      const target = row(record, state.codes.bus, record.request_id);
+      const target = row(record, record.bus, record.request_id);
+      target.at = record.at;
       target.status = record.status || "not_read";
       target.dtcs = target.status === "ok" ? record.dtcs || [] : [];
     }
@@ -222,7 +186,7 @@ export function render(root, ctx) {
       || row.status === "not_read")) return false;
     if ((filter.codes === "ok" || filter.codes === "not_read")
       && row.status !== filter.codes) return false;
-    if (filter.faulty && !count(row)) return false;
+    if (filter.faulty && !row.dtcs.some((d) => isCounted(d) || isPast(d))) return false;
     if (!filter.text) return true;
     return [nameOf(row.bus, row.id), row.id, row.response, row.vin, row.part,
       ...row.dtcs.map((d) => `${d.code} ${d.description || ""}`),
@@ -234,10 +198,7 @@ export function render(root, ctx) {
   function codesPill(row) {
     if (row.status === "not_read") return pill("Codes not read", "not_read");
     if (row.status !== "ok") return pill("Could not read codes", row.status);
-    const number = count(row);
-    if (!number) return tonePill("No codes", "ok");
-    return tonePill(`${number} code${number === 1 ? "" : "s"}`,
-      row.dtcs.some((d) => d.state === "active") ? "crit" : "warn");
+    return tonePill(...codesLabel(row.dtcs));
   }
 
   function renderResults() {
@@ -246,12 +207,19 @@ export function render(root, ctx) {
     summary.textContent = !rows.length ? "Nothing scanned yet"
       : [visible.length === rows.length ? countText(rows.length, "module")
       : `${visible.length} of ${rows.length} modules`,
-        state.codesAt ? `codes read at ${timeOf(state.codesAt)}` : "codes not read",
-        state.partial ? "INCOMPLETE" : null].filter(Boolean).join(" · ");
+        state.codes ? `codes read at ${clockOf(state.codes.at)}` : "codes not read",
+        state.partial && !state.running ? "INCOMPLETE" : null].filter(Boolean).join(" · ");
+    mount(notice, state.unconfirmed && rows.length ? banner("The adapter was "
+      + "reconnected, or the car did not say which one it is, so it is not certain that all of "
+      + "this is from the same car. Scan it again.",
+      "warn") : null);
     renderFlat(visible, rows.length);
     if (!rows.length) {
-      mount(tree, emptyState({ icon: "layers", title: "No modules scanned yet",
-        hint: "Connect to the car with the ignition on, then press Scan everything." }));
+      mount(tree, state.silent ? emptyState({ icon: "layers", title: "No module answered",
+        hint: "Turn the ignition on, check that the adapter is pushed in, then scan again. This "
+          + "does not mean that the car has no codes." })
+        : emptyState({ icon: "layers", title: "No modules scanned yet",
+          hint: "Connect to the car with the ignition on, then press Scan everything." }));
       return;
     }
     const open = new Set([...tree.querySelectorAll("details[open]")].map((node) => node.dataset.key));
@@ -266,6 +234,9 @@ export function render(root, ctx) {
       }));
   }
 
+  // Left over from an earlier scan, because the newest one did not get to this module.
+  const older = (row) => row.at && row.at < state.codes.at;
+
   function moduleNode(row, open) {
     const explain = (d) => h("a", { text: "Explain",
       title: "Put a question about this code in the assistant",
@@ -275,7 +246,8 @@ export function render(root, ctx) {
       h("summary", null, h("strong", { text: nameOf(row.bus, row.id) }),
         h("span.sub.mono", { text: `${row.id} → ${row.response || "?"}`,
           title: "request ID → response ID" }),
-        codesPill(row)),
+        codesPill(row),
+        older(row) ? h("span.sub", { text: `read earlier, at ${clockOf(row.at)}` }) : null),
       h("div.module-body", null,
         row.vin || row.part ? h("p.sub", { text: [row.vin ? `VIN ${escapeControls(row.vin)}` : null,
           row.part ? `part ${escapeControls(row.part)}` : null].filter(Boolean).join(" · ") })
@@ -331,10 +303,16 @@ export function render(root, ctx) {
   on(control(filterFaulty), "change",
     (event) => { filter.faulty = event.target.checked; renderResults(); });
 
+  const unsubscribe = subscribe((what) => {
+    if (what === "progress") { showProgress(); return; }
+    renderScan();
+    renderResults();
+  });
+  renderScan();
   renderResults();
   moduleNamer().then((lookup) => { nameOf = lookup; if (ctx.alive()) renderResults(); });
   if (ctx.params.has("auto")) toast("Press Scan everything to start; a link cannot start a scan.",
     "info");
 
-  return {};
+  return { dispose: unsubscribe };
 }

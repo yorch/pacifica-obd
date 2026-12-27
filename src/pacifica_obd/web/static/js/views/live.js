@@ -13,6 +13,7 @@ import {
 } from "../components.js";
 import { seriesColorValue, sessionLabel, timeOf, unitText, whenOf } from "../format.js";
 import { adapterIdle } from "../jobs.js";
+import { blockedByScan } from "../scans.js";
 import { TimeSeriesChart, smallMultiples } from "../charts.js";
 import { COMMON_PIDS, KNOWN_DIDS, didLabel, pidLabel, rangeFor } from "../vehicle.js";
 import { targetPicker } from "../target.js";
@@ -367,7 +368,7 @@ export function render(root, ctx) {
   }
 
   async function start() {
-    if (phase === "live" || phase === "starting") return;
+    if (phase === "live" || phase === "starting" || blockedByScan()) return;
     if (phase === "replay") leaveReplay();
     if (!selection.length) { toast("Choose at least one value first", "warn"); return; }
     const interval = Math.max(50, Number(pickerOf(intervalField).value) || 1000);
@@ -563,7 +564,8 @@ export function render(root, ctx) {
       const cells = keys.map((key) => values[key]?.value ?? values[key]?.text ?? "");
       lines.push([new Date(at).toISOString(), ...cells].map(csvCell).join(","));
     }
-    download(`pacifica-live-${new Date().toISOString().slice(0, 19).replace(/:/g, "")}.csv`,
+    const demo = ctx.status?.health?.demo ? "DEMO-" : "";
+    download(`pacifica-${demo}live-${new Date().toISOString().slice(0, 19).replace(/:/g, "")}.csv`,
       lines.join("\n"), "text/csv");
     toast(samples.length >= MAX_SAMPLES
       ? `Exported the last ${MAX_SAMPLES} readings; older ones were dropped` : "CSV exported");

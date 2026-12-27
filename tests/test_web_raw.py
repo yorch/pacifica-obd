@@ -363,6 +363,7 @@ def test_a_hex_request_goes_to_the_module_it_was_reviewed_for():  # SAFE-1
         assert "Airbag" in preview["module_name"]
         # Another tab reads a different module, and someone moves the header by hand.
         await post(client, "/api/uds/dtc-all", module="783", bus="can-ihs")
+        aimed.clear()  # that scan reads the car's VIN too
         await post(client, "/api/raw", command="ATSH 7E1")
         sent = (await post(client, "/api/raw/confirm", confirm_token=preview["confirm_token"],
                            acknowledgement="3B0101", module="7E1", bus="can-ihs")).json()

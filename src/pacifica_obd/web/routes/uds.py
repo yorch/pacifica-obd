@@ -13,8 +13,12 @@ from fastapi import APIRouter, Query, Request
 
 from pacifica_obd import capture as capture_mod
 from pacifica_obd import pacifica_data
+from pacifica_obd.adapter import configure_bus
 from pacifica_obd.database import EcuDatabase
 from pacifica_obd.profiles import addresses as profile_addresses
+from pacifica_obd.profiles import year_from_vin
+from pacifica_obd.uds import DEFAULT_PROBES
+from pacifica_obd.uds import read_did as read_identifier
 from pacifica_obd.web import deps, errors, service
 from pacifica_obd.web.schemas import (
     CaptureRequest,
@@ -31,6 +35,28 @@ def _id3(value) -> str:
     if value is None:
         return ""
     return str(value).replace("0x", "").replace("0X", "").upper().rjust(3, "0")
+
+
+def _named_progress(ctx, bus: str):
+    """Progress of a read of whole networks, with the network it is on.
+
+    A search event does not name its network, so without this the second one would look
+    like the first starting over. Each network goes through the probes in order.
+    """
+    buses, at, last = capture_mod.bus_list(bus), 0, 0
+
+    def forward(event: dict) -> None:
+        nonlocal at, last
+        if event.get("bus") in buses:  # a module was read: only a new search can follow
+            at, last = buses.index(event["bus"]), len(DEFAULT_PROBES)
+        elif event.get("service") in DEFAULT_PROBES:
+            step = DEFAULT_PROBES.index(event["service"])
+            if step < last:
+                at = min(at + 1, len(buses) - 1)
+            last = step
+        ctx.progress(**{**event, "bus": buses[at]})
+
+    return forward
 
 
 @router.post("/uds/modules", summary="Discover UDS modules on a CAN bus")
@@ -56,6 +82,32 @@ async def modules(request: Request, body: DiscoveryRequest):
     return await deps.run_job(worker, "uds-modules", job, timeout_s=600.0)
 
 
+def _car_vin(ctx, modules: list[tuple[str, str]], timeout_ms: int, *, agree: int = 1
+             ) -> str | None:
+    """The VIN these ``(bus, module)`` pairs report (``22 F190``), or None.
+
+    ``agree`` is how many must say the same: a used part can carry the VIN of the car it
+    came from. Whatever goes wrong here only means that no VIN is known.
+    """
+    votes: dict[str, int] = {}
+    try:
+        elm, wait = ctx.uds(), service.read_wait(timeout_ms)
+        for bus, module in modules:
+            if ctx.cancelled():
+                break
+            configure_bus(elm, bus, timeout_ms)
+            expected = capture_mod.open_module(elm, module, wait=wait)
+            vin = capture_mod.vin_of(
+                [read_identifier(elm, 0xF190, wait, expect_header=expected)])
+            if vin:
+                votes[vin] = votes.get(vin, 0) + 1
+                if votes[vin] >= agree:
+                    return vin
+    except Exception:  # noqa: BLE001 - must not cost the user the scan itself
+        pass
+    return None
+
+
 @router.post("/uds/dtc-all", summary="Read DTCs from every responding module")
 async def dtc_all(request: Request, body: DtcAllRequest):
     worker = deps.get_worker(request)
@@ -66,14 +118,24 @@ async def dtc_all(request: Request, body: DtcAllRequest):
 
     def job(ctx):
         with ctx.session("dtc-all", body.model_dump()) as record:
+            elm = ctx.uds()
+            # First, so that a scan that is stopped is filed under its car as well.
+            record.vin = _car_vin(ctx, [("can-c", "7E0")], timeout_ms)
             result = service.read_module_dtcs(
-                ctx.uds(), bus=body.bus, start=start, end=end, module=module,
-                timeout_ms=timeout_ms, cancel=ctx.cancel,
-                progress=lambda event: ctx.progress(**event),
+                elm, bus=body.bus, start=start, end=end, module=module,
+                timeout_ms=timeout_ms, cancel=ctx.cancel, progress=_named_progress(ctx, body.bus),
             )
+            if not record.vin and not result["cancelled"]:
+                record.status = "ok"  # a Stop from here on only skips the VIN
+                answered = [(row["bus"], row["request_id"]) for row in result["modules"]
+                            if row["status"] in ("ok", "negative")]
+                record.vin = _car_vin(ctx, answered[:4], timeout_ms, agree=2)
+            result["vin"] = record.vin
             if ctx.store is not None:
+                if record.vin:
+                    ctx.store.upsert_vehicle(record.vin, year=year_from_vin(record.vin))
                 for row in result["modules"]:
-                    ctx.store.add_dtcs(record.id, None, row["bus"], row["request_id"],
+                    ctx.store.add_dtcs(record.id, record.vin, row["bus"], row["request_id"],
                                        row["dtcs"], row["raw"], read_status=row["status"])
             return result
 
@@ -118,8 +180,7 @@ async def module_info(request: Request, body: ModuleInfoRequest):
         with ctx.session("module-info", body.model_dump()) as record:
             result = service.module_info(
                 ctx.uds(), bus=body.bus, module=module, start=start, end=end,
-                timeout_ms=timeout_ms, cancel=ctx.cancel,
-                progress=lambda event: ctx.progress(**event),
+                timeout_ms=timeout_ms, cancel=ctx.cancel, progress=_named_progress(ctx, body.bus),
             )
             record.vin = result["vin"]
             if ctx.store is not None:

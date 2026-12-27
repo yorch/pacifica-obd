@@ -8,9 +8,11 @@ the response, in the stored session, in a report, or in a comparison.
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import sys
 import tempfile
+import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -70,6 +72,7 @@ def test_the_demo_tells_one_story_on_every_screen():
         assert dtcs["total_dtcs"] == 1 and dtcs["incomplete"] is True
 
         generic = (await client.get("/api/obd/dtc")).json()
+        assert generic["vin"] == FAKE_VIN, "no way to tell another car"
         assert generic["total"] == 1 and set(generic["read"].values()) == {"ok"}, generic
         assert generic["permanent"][0]["code"] == "P0300"
         scan = await post(client, "/api/obd/scan")
@@ -81,6 +84,7 @@ def test_the_demo_tells_one_story_on_every_screen():
         verdict = await post(client, "/api/pretrip/verdict", {
             "discovery": discovery, "dtcs": dtcs, "generic": generic, "readiness": readiness})
         assert verdict["level"] == "DO_NOT_DRIVE" and any("7E2" in m for m in verdict["missing"])
+        assert "towed" in verdict["next_steps"][0], verdict
 
     run_async(body)
 
@@ -130,6 +134,28 @@ def test_a_dying_adapter_is_a_clear_error_and_not_a_crash():
     run_async(body)
 
 
+def test_a_used_module_does_not_name_the_car():
+    from types import SimpleNamespace
+    from unittest import mock
+
+    from pacifica_obd.web.routes import uds
+
+    donor = "2" * 17
+    ctx = SimpleNamespace(uds=lambda: None, cancelled=lambda: False)
+
+    def named(says: dict, agree: int):
+        with mock.patch.object(uds, "configure_bus"), \
+                mock.patch.object(uds.capture_mod, "open_module", lambda _elm, rid, wait: rid), \
+                mock.patch.object(uds, "read_identifier", lambda *_a, expect_header, **_k: {
+                    "did": "F190", "status": "ok" if says[expect_header] else "negative",
+                    "ascii": says[expect_header]}):
+            return uds._car_vin(ctx, [("can-c", rid) for rid in says], 100, agree=agree)
+
+    assert named({"7E0": FAKE_VIN}, 1) == FAKE_VIN
+    assert named({"744": donor}, 2) is None
+    assert named({"744": donor, "747": FAKE_VIN, "7E1": FAKE_VIN}, 2) == FAKE_VIN
+
+
 def test_a_typed_vin_that_the_car_contradicts_stops_the_capture():
     async def body(app, client):
         await post(client, "/api/uds/capture", {"vin": "TOO SHORT"}, status=400)
@@ -174,6 +200,129 @@ def test_a_dump_can_be_rebuilt_from_what_it_stored():
             assert "Not read:" in html and "the module did not answer" in html
             assert "codes not read" in html and "Past codes, not active now" in html
             assert "Permanent trouble codes" in html and "Pending" in html
+
+    run_async(body)
+
+
+def test_a_code_scan_is_stored_under_the_cars_vin():
+    async def body(app, client):
+        adapter = app.state.worker.backend._adapter
+        original = adapter.cmd
+
+        async def stored():
+            session = await newest_session(client)
+            detail = (await client.get(f"/api/db/dtcs?session_id={session['id']}")).json()
+            return session, {row["vin"] for row in detail["rows"]}
+
+        scan = await post(client, "/api/uds/dtc-all", {"bus": "both"})
+        session, vins = await stored()
+        assert scan["vin"] == session["vin"] == FAKE_VIN and vins == {FAKE_VIN}, (session, vins)
+        scan = await post(client, "/api/uds/dtc-all", {"bus": "can-ihs"})
+        assert scan["vin"] == FAKE_VIN and adapter.bus == "can-ihs", scan
+
+        def no_vin(command, wait=None):
+            if command == "22F190":
+                raise Elm327Error("device not configured")
+            return original(command, wait=wait)
+
+        adapter.cmd = no_vin
+        scan = await post(client, "/api/uds/dtc-all", {"start": "7E0", "end": "7E0"})
+        session, vins = await stored()
+        assert scan["vin"] is None and scan["total_dtcs"] == 1, scan
+        assert session["status"] == "ok" and session["vin"] is None and vins == {None}, session
+
+        sent = []
+
+        def stop_during_the_codes(command, wait=None):
+            sent.append(command)
+            if command == "1902FF":
+                app.state.worker.active.cancel.set()
+            return original(command, wait=wait)
+
+        adapter.cmd = stop_during_the_codes
+        scan = await post(client, "/api/uds/dtc-all", {"start": "7E0", "end": "7E0"})
+        assert scan["cancelled"] is True and sent[-1] == "1902FF", sent
+        # A stopped scan must not pass for another car's either.
+        assert scan["vin"] == (await newest_session(client))["vin"] == FAKE_VIN, scan
+        assert (await newest_session(client))["status"] == "cancelled"
+
+    run_async(body)
+
+
+def test_progress_names_the_network_it_is_on():
+    async def body(app, client):
+        seen = []
+        worker = app.state.worker
+        adapter = worker.backend._adapter
+        original = adapter.cmd
+
+        def watch(command, wait=None):
+            progress = worker.active.progress
+            if progress and (adapter.bus, progress["bus"]) not in seen:
+                seen.append((adapter.bus, progress["bus"]))
+            return original(command, wait=wait)
+
+        adapter.cmd = watch
+        for path in ("/api/uds/dtc-all", "/api/uds/module-info"):
+            for span in ({}, {"start": "783", "end": "790"}):
+                seen.clear()
+                await post(client, path, {"bus": "both", **span})
+                # Only the few commands that switch networks may still carry the old name.
+                assert ("can-c", "can-c") in seen and ("can-ihs", "can-ihs") in seen, (path, seen)
+                # Reading the VIN at the very end goes back to the engine's network.
+                assert ("can-c", "can-ihs") not in seen[:-1], (path, seen)
+
+    run_async(body)
+
+
+def test_every_demo_document_is_marked_as_demo():
+    async def body(app, client):
+        formats = ["json", "xml", "html"]
+        live = await post(client, "/api/reports/dump", {"bus": "both", "formats": formats})
+        saved = await post(client, "/api/reports/from-session",
+                           {"session_id": 1, "formats": formats})
+        for meta in (live, saved):
+            assert meta["demo"] is True and meta["past_codes"] >= 0, meta
+            base = f"/api/reports/{meta['id']}"
+            for path in ("/html", "/html?raw=1", "/download/html"):
+                page = await client.get(base + path)
+                assert "<strong>DEMO.</strong>" in page.text, path
+                assert "read from the car" not in page.text and "@top-center" in page.text, path
+            document = await client.get(base + "/download/json")
+            assert document.json()["demo"] is True and "made-up" in document.json()["notice"]
+            assert "DEMO" in document.headers["content-disposition"]
+            assert "<demo>True</demo>" in (await client.get(base + "/download/xml")).text
+            assert b"DEMO: about a made-up car" in _zip_readme(
+                (await client.get(base + "/zip")).content)
+        assert (await post(client, "/api/reports/compare", {"a": 1, "b": 3}))["demo"] is True
+        # The same server without demo mode still knows a seeded session for what it is.
+        object.__setattr__(app.state.settings, "demo", False)
+        assert (await post(client, "/api/reports/from-session", {"session_id": 1}))["demo"] is True
+        real = await post(client, "/api/reports/dump", {"bus": "both"})
+        page = (await client.get(f"/api/reports/{real['id']}/html")).text
+        assert real["demo"] is False and "DEMO" not in page and "read from the car" in page
+
+    run_async(body)
+
+
+def _zip_readme(data):
+    return zipfile.ZipFile(io.BytesIO(data)).read("README.txt")
+
+
+def test_a_report_tells_the_drive_verdict_from_the_emissions_tests():
+    async def body(app, client):
+        meta = await post(client, "/api/reports/dump", {"bus": "both"})
+        for path in ("html", "html?raw=1"):
+            page = (await client.get(f"/api/reports/{meta['id']}/{path}")).text
+            assert "Check result: Do not drive" in page and "What to do next" in page, path
+            assert "NOT READY" not in page and "Emissions self-tests: <b>not all" in page, path
+            assert "1 past code" in page and "Past codes" in page, path
+        saved = await post(client, "/api/reports/from-session", {"session_id": 1})
+        page = (await client.get(f"/api/reports/{saved['id']}/html")).text
+        assert "Check result" not in page, "a stored session has no self-tests to judge"
+        engine_only = await post(client, "/api/reports/dump", {"uds": False})
+        dump = (await client.get(f"/api/reports/{engine_only['id']}/download/json")).json()
+        assert dump["verdict"]["missing"], dump["verdict"]
 
     run_async(body)
 

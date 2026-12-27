@@ -43,7 +43,9 @@ def _read_codes(ctx, record, conn) -> dict:
 async def dtc(request: Request):
     def job(ctx):
         with ctx.session("dtc") as record:
-            return _read_codes(ctx, record, ctx.obd())
+            codes = _read_codes(ctx, record, ctx.obd())
+            # So a screen can tell that this is another car than the one it still shows.
+            return {**codes, "vin": record.vin}
 
     return await deps.run_job(deps.get_worker(request), "obd-dtc", job, timeout_s=90.0)
 

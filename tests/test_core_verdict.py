@@ -25,7 +25,7 @@ def check(codes=None, *, generic=None, readiness=READINESS, status=None, modules
 
 def test_only_a_full_clean_read_is_ready():
     result = check()
-    assert result == {"level": "READY", "reasons": [], "missing": []}, result
+    assert (result["level"], result["reasons"], result["missing"]) == ("READY", [], []), result
     assert assess()["level"] == "INCOMPLETE", "nothing answered used to be READY"
     assert len(assess()["missing"]) == 4, assess()
 
@@ -139,6 +139,46 @@ def test_a_partly_read_list_still_counts_its_codes():  # SAFE-3
 def test_the_engine_computer_has_a_plain_name():
     result = check({"7E0": [("P0171", "active")]})
     assert result["reasons"][0].endswith("in Engine computer (7E0)"), result
+
+
+def test_every_verdict_says_what_to_do_next():
+    def steps(*args, **parts):
+        return " ".join(check(*args, **parts)["next_steps"])
+
+    assert "towed" in steps({"744": [("B0001", "active")]})
+    assert "airbags" in steps({"744": [("B0001", "active")]})
+    assert "misfire" in steps({"7E0": [("P0300", "active")]})
+    assert "checked soon, before" in steps({"7E0": [("P0171", "active")]})
+    assert "checked soon, before" in steps(readiness={**READINESS, "mil": True})
+    # Past and unconfirmed faults can wait, but not in a safety system.
+    for state in ("history", "pending"):
+        assert "usually wait" in steps({"7BE": [("U0100", state)]}), state
+        assert "usually wait" not in steps({"747": [("C0035", state)]}), state
+    assert "usually wait" not in steps({"7BE": [("U0100", "history")],
+                                        "7E0": [("P0171", "stored")]})
+    # A gap names the module, and says when another try is pointless.
+    assert "(747) could not be read" in steps(status={"747": "no_response"})
+    assert "(747) could not be read" in steps({"744": [("B0001", "active")]},
+                                              status={"747": "no_response"})
+    assert "(75A)" in steps(modules=["744", "747", "7E0"])
+    unsupported = steps(modules=[*SAFETY, "7E0", "753"], status={"753": "not_supported"})
+    assert "A workshop can" in unsupported and "check the car again" not in unsupported
+    for silent in (steps(discovery={"modules": []}, dtcs={"modules": []}),
+                   " ".join(assess()["next_steps"])):
+        assert silent.startswith("Turn the ignition on"), silent
+    everything = [steps(), *(steps({"7E0": [("P0300", state)]}) for state in
+                             ("active", "stored", "pending", "history", "permanent"))]
+    assert all(everything) and not any("safe to drive" in text for text in everything)
+
+
+def test_a_stopped_check_does_not_blame_the_modules():
+    stopped = {"modules": [], "cancelled": True}
+    result = check(discovery=stopped, dtcs=stopped)
+    assert result["level"] == "INCOMPLETE" and "stopped" in " ".join(result["missing"]), result
+    assert "answer" not in " ".join(result["missing"]), result
+    assert result["next_steps"] == ["Check the car again and let the check run to the end."]
+    partly = {"modules": [{"request_id": "744", "status": "ok", "dtcs": []}], "cancelled": True}
+    assert "did not answer" not in " ".join(check(discovery=partly, dtcs=partly)["missing"])
 
 
 if __name__ == "__main__":

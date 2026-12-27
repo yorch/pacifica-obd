@@ -8,7 +8,8 @@
 //      and the icons are inline SVG at 1.5px stroke (no emoji, no webfont).
 
 import { h, clear, mount, on } from "./dom.js";
-import { numberText, statusClass, escapeControls, readText, valueText } from "./format.js";
+import { ADAPTER_LOST_TEXT, countText, escapeControls, isAdapterLost, numberText, readText,
+         statusClass, timeOf, valueText } from "./format.js";
 
 /* ------------------------------------------------------------------ icons */
 
@@ -117,6 +118,23 @@ export function dtcStatePill(dtc) {
 
 export function isCounted(dtc) { return COUNTED.has(dtc.state || "stored"); }
 
+// A fault that happened before and is not there now. It is not in the count, but a
+// module that has one is not "no codes" either.
+export const isPast = (dtc) => dtc.state === "history";
+
+// The codes of one module (or of several together) as [words, tone].
+export function codesLabel(dtcs) {
+  const counted = dtcs.filter(isCounted).length;
+  const past = dtcs.filter(isPast).length;
+  const untested = dtcs.length - counted - past;
+  const words = [counted ? countText(counted, "code") : null,
+    past ? countText(past, "past code") : null].filter(Boolean).join(", ");
+  if (words) {
+    return [words, dtcs.some((d) => d.state === "active") ? "crit" : counted ? "warn" : "idle"];
+  }
+  return untested ? [`No codes, ${untested} not tested`, "idle"] : ["No codes", "ok"];
+}
+
 // The codes of one module or of the engine computer: the ones that count first, the
 // rest behind a disclosure so they are neither hidden nor mistaken for faults.
 export function dtcList(dtcs, { actions = null } = {}) {
@@ -134,11 +152,15 @@ export function dtcList(dtcs, { actions = null } = {}) {
   });
   const counted = dtcs.filter(isCounted);
   const other = dtcs.filter((d) => !isCounted(d));
+  const past = other.filter(isPast).length;
+  const untested = other.length - past;
   return h("div.stack", null,
     counted.length ? table(counted) : null,
-    other.length ? h("details.module", null,
+    other.length ? h("details.module", { open: past > 0 && !counted.length },
       h("summary", null, h("span", {
-        text: `${other.length} not counted: past faults and self-tests that have not run` })),
+        text: [past ? `${countText(past, "past code")}, not active now` : null,
+          untested ? `${untested} listed only because their test has not run` : null]
+          .filter(Boolean).join("; ") })),
       h("div.module-body", null, table(other))) : null);
 }
 
@@ -212,12 +234,15 @@ const LEVELS = {
 export const verdictLevel = (level) => LEVELS[level] || ["warn", String(level)];
 
 export function verdict({ kind = "warn", word, eyebrow = null, meta = null,
-                          reasons = [], body = null, aside = null } = {}) {
+                          steps = [], reasons = [], body = null, aside = null } = {}) {
   return h("div", { class: `verdict verdict--${kind}` },
     h("div", null,
       eyebrow ? h("div.eyebrow", { text: eyebrow }) : null,
       h("div.verdict__word", { text: word }),
       meta ? h("div.verdict__meta", { text: meta }) : null,
+      steps.length ? h("div.verdict__steps", null, h("h3", { text: "What to do next" }),
+        h("ul", null, steps.map((line) => h("li", { text: line })))) : null,
+      steps.length && reasons.length ? h("h3", { text: "Why" }) : null,
       reasons.length ? h("ul", null, reasons.map((line) => h("li", { text: line }))) : null,
       body || null),
     aside ? h("div.verdict__meta", { text: aside }) : null);
@@ -245,6 +270,16 @@ export function errorState(error, { onRetry } = {}) {
   const message = error?.message || String(error);
   const hint = error?.detail?.hint;
   const http = error?.httpStatus;
+  if (isAdapterLost(error)) {
+    return h("div.error-state.error-state--recoverable", null,
+      h("div.error-state__head", null, icon("plug"),
+        h("span.error-state__title", { text: "The adapter is gone" })),
+      h("div", { text: ADAPTER_LOST_TEXT }),
+      h("details", null, h("summary.sub", { text: "Technical details" }),
+        h("div.error-state__msg", { text: escapeControls(message) })),
+      onRetry ? h("div.row", null,
+        h("button.btn.btn--sm", { type: "button", onClick: onRetry, text: "Retry" })) : null);
+  }
   const silent = code === "vehicle_not_answering";
   const recoverable = silent || (typeof http === "number" && http >= 400 && http < 500);
   return h("div", { class: `error-state${recoverable ? " error-state--recoverable" : ""}` },
@@ -369,11 +404,11 @@ export function feed({ placeholder = "Not run yet.", id = null } = {}) {
   return h("div.feed", { id: id || undefined }, h("div.sub", { text: placeholder }));
 }
 
-export function feedRow(node, text, status) {
+export function feedRow(node, text, status, at = Date.now()) {
   if (!node) return null;
   node.querySelector(":scope > .sub")?.remove();      // the "nothing yet" line
   const row = h("div.feed__row", null,
-    h("span.feed__ts", { text: new Date().toLocaleTimeString([], { hour12: false }) }),
+    h("span.feed__ts", { text: timeOf(at) }),
     h("span", { text }),
     status ? pill(status, status) : null);
   node.appendChild(row);
@@ -697,6 +732,20 @@ export function toast(message, kind = "ok", timeout = 4000) {
     }, leave);
   }
   return node;
+}
+
+// Tell screen readers that something finished. The region is made once, before it is
+// needed: one that appears together with its text is often not read out.
+export function mountAnnouncer() {
+  document.body.appendChild(h("div.sr-only", { id: "announcer", role: "status",
+    "aria-live": "polite" }));
+}
+
+export function announce(text) {
+  const region = document.getElementById("announcer");
+  if (!region) return;
+  region.textContent = "";          // the same words twice are two announcements
+  setTimeout(() => { region.textContent = text; }, 100);
 }
 
 export function clearStickyToasts() {

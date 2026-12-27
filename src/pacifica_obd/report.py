@@ -97,6 +97,8 @@ summary .mut{color:var(--mut);font-weight:400}
 footer{margin-top:40px;color:var(--mut);font-size:12px;text-align:center}
 .none{color:var(--ok)}
 .unread{color:var(--warn);font-weight:600}
+.banner{border:1px solid var(--line);border-left:4px solid var(--warn);border-radius:8px;
+  background:var(--panel);padding:10px 14px;margin:14px 0}
 """
 
 
@@ -132,11 +134,67 @@ def _module_codes(module: dict) -> str:
     return html_text
 
 
-def _module_label(module: dict) -> str:
+def _count(number: int, word: str) -> str:
+    return f"{number} {word}{'' if number == 1 else 's'}"
+
+
+def past_codes(dump: dict) -> int:
+    """Codes of faults that happened before and are not there now, in all modules read."""
+    return sum(1 for module in dump.get("modules") or [] if isinstance(module, dict)
+               and module.get("dtc_status", "ok") == "ok"
+               for dtc in module.get("dtcs") or [] if _is_past(dtc))
+
+
+def _is_past(dtc) -> bool:
+    return isinstance(dtc, dict) and dtc.get("state") == "history"
+
+
+def module_label(module: dict) -> str:
+    """``1 code, 2 past codes``: a module that only has a past code is not "0 codes"."""
     if module.get("dtc_status", "ok") != "ok":
         return "codes not read"
-    count = sum(1 for d in module.get("dtcs") or [] if isinstance(d, dict) and is_counted(d))
-    return f"{count} DTC{'' if count == 1 else 's'}"
+    dtcs = [dtc for dtc in module.get("dtcs") or [] if isinstance(dtc, dict)]
+    count, past = sum(map(is_counted, dtcs)), sum(map(_is_past, dtcs))
+    return ", ".join([*([_count(count, "code")] if count or not past else []),
+                      *([_count(past, "past code")] if past else [])])
+
+
+#: The same words as on the Dashboard.
+_LEVEL_TEXT = {"READY": "Ready to drive", "ATTENTION": "Needs attention",
+               "DO_NOT_DRIVE": "Do not drive", "INCOMPLETE": "Not fully checked"}
+
+
+def demo_html(dump: dict) -> str:
+    """The mark on a report about the made-up car; it repeats on every printed page."""
+    if not dump.get("demo"):
+        return ""
+    return ('<style>@page{@top-center{content:"DEMO: a made-up car"}}</style>'
+            '<div class="banner"><strong>DEMO.</strong> This report is about a made-up car. '
+            "Nothing in it was read from a real vehicle.</div>")
+
+
+def verdict_html(dump: dict) -> str:
+    """The pre-trip verdict with its reasons and what to do; empty if there is none."""
+    verdict = dump.get("verdict")
+    if not isinstance(verdict, dict):
+        return ""
+    level = verdict.get("level")
+
+    def listed(title: str, key: str) -> str:
+        lines = "".join(f"<li>{_esc(line)}</li>" for line in verdict.get(key) or [])
+        return f"<h3>{title}</h3><ul>{lines}</ul>" if lines else ""
+
+    return (f"<h2>Check result: {_esc(_LEVEL_TEXT.get(level, level))}</h2>"
+            '<p class="sub">Worked out from the trouble codes that were read. It cannot see '
+            "tyres, brake wear or leaks.</p>"
+            + listed("What to do next", "next_steps") + listed("Why", "reasons")
+            + listed("Could not be checked", "missing"))
+
+
+def self_tests_text(readiness: dict) -> str:
+    """About an emissions inspection only, so it must not read like a drive verdict."""
+    done = "all finished" if readiness.get("ready") else "not all finished"
+    return f"{done} (this matters for an emissions inspection, not for driving)"
 
 
 def _generic_codes(codes: dict, kind: str) -> str:
@@ -220,6 +278,7 @@ def dump_to_html(dump: dict) -> str:
         for k, v in (
             ("Modules", totals.get("modules", len(modules))),
             ("Trouble codes", dtc_total),
+            *((("Past codes", past_codes(dump)),) if past_codes(dump) else ()),
             *((("Modules not read", unread),) if unread else ()),
             ("Readings", totals.get("readings", len(readings))),
         )
@@ -256,7 +315,7 @@ def dump_to_html(dump: dict) -> str:
         )
         module_blocks.append(
             f"<details><summary>{name}{bus} · {req} → {resp} "
-            f"<span class='mut'>({_module_label(module)})</span></summary>"
+            f"<span class='mut'>({module_label(module)})</span></summary>"
             f"<h3>Trouble codes</h3>{_module_codes(module)}"
             f"<h3>Identification</h3>{ident_table}</details>"
         )
@@ -273,8 +332,8 @@ def dump_to_html(dump: dict) -> str:
     )
     readiness_html = (
         f"<p>Ignition: <b>{_esc(readiness.get('ignition_type'))}</b> · "
-        f"MIL: <b>{'ON' if readiness.get('mil') else 'off'}</b> · "
-        f"Verdict: <b>{'READY' if readiness.get('ready') else 'NOT READY'}</b></p>"
+        f"Check-engine light: <b>{'ON' if readiness.get('mil') else 'off'}</b> · "
+        f"Emissions self-tests: <b>{_esc(self_tests_text(readiness))}</b></p>"
         f"<table><thead><tr><th>Monitor</th><th>Status</th></tr></thead><tbody>{monitor_rows}</tbody></table>"
         if readiness and readiness.get("available", True) else _not_read(readiness.get("status"))
     )
@@ -291,7 +350,8 @@ def dump_to_html(dump: dict) -> str:
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Vehicle report — {title_vin}</title><style>{_CSS}</style></head>
+<title>{"DEMO " if dump.get("demo") else ""}Vehicle report — {title_vin}</title>
+<style>{_CSS}</style></head>
 <body><div class="wrap">
 <header class="hero">
   <h1>Vehicle diagnostic report</h1>
@@ -302,7 +362,8 @@ def dump_to_html(dump: dict) -> str:
     · generated {_esc(dump.get('generated_at'))}</div>
   <div class="cards">{cards}</div>
 </header>
-{aborted_html}
+{demo_html(dump)}{aborted_html}
+{verdict_html(dump)}
 
 <h2>Adapter</h2>{kv_table(adapter)}
 <h2>Vehicle</h2>{kv_table(vehicle)}
@@ -312,7 +373,7 @@ def dump_to_html(dump: dict) -> str:
 <h3 style="margin:0">Stored (mode 03)</h3>{_generic_codes(g_dtcs, "stored")}
 <h3 style="margin:0">Pending (mode 07)</h3>{_generic_codes(g_dtcs, "pending")}
 <h3 style="margin:0">Permanent (mode 0A)</h3>{_generic_codes(g_dtcs, "permanent")}
-<h3>Readiness monitors</h3>{readiness_html}
+<h3>Emissions self-tests (readiness)</h3>{readiness_html}
 <h3>Live data (snapshot)</h3>
 {"<table>" + live_rows + "</table>" if live_rows else _not_read()}
 
