@@ -166,9 +166,24 @@ subagent.
 
 ## Commits
 
-Small, focused commits with a descriptive subject and a body explaining *why*
-(and any adversarial findings addressed). Example subjects:
-`P3: read-did (UDS 0x22) and module-info (F186-F191)`.
+Use [Conventional Commits](https://www.conventionalcommits.org/) for commit
+messages **and pull request titles**: `<type>(<scope>): <description>`. Pull
+requests are squash-merged, so the PR title becomes the commit subject on `main`.
+
+- Types: `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`,
+  `revert`.
+- Scope is optional: the area changed, such as `cli`, `tui`, `web`, `ai`, `uds`,
+  `store` or `docs`.
+- Description: imperative, lower case, no full stop.
+- Breaking change (a CLI flag, exit code, JSON key or stored data): add `!` before
+  the colon and a `BREAKING CHANGE:` footer saying what to do about it.
+
+Keep commits small and focused, with a body explaining *why* (and any adversarial
+findings addressed). Examples:
+
+- `feat(cli): add --unlock to write-did`
+- `fix(web): wait for short reads before starting a stream`
+- `feat(cli)!: exit 3 when a read was refused`
 
 ## Safety
 
