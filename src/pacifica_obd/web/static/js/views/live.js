@@ -12,6 +12,7 @@ import {
   field, icon, confirmDialog,
 } from "../components.js";
 import { seriesColorValue, sessionLabel, timeOf, unitText, whenOf } from "../format.js";
+import { adapterIdle } from "../jobs.js";
 import { TimeSeriesChart, smallMultiples } from "../charts.js";
 import { COMMON_PIDS, KNOWN_DIDS, didLabel, pidLabel, rangeFor } from "../vehicle.js";
 import { targetPicker } from "../target.js";
@@ -384,6 +385,8 @@ export function render(root, ctx) {
     setPhase("starting");
     if (!samples.length) renderChart();
     try {
+      await adapterIdle(ctx);
+      if (!ctx.alive()) return;
       const payload = await (source.mode === "did" ? api.monitorStart(body) : api.watchStart(body));
       if (!ctx.alive()) {
         // The user left while it was starting: nobody would see it or stop it.

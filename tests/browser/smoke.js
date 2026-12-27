@@ -127,15 +127,29 @@ async function modules(page) {
   await page.open("/modules");
   await page.getByRole("button", { name: "Find modules" }).click();
   await page.locator("#module-tree details").first().waitFor({ timeout: 30000 });
-  await page.locator("#scan-cancel").waitFor({ state: "hidden", timeout: 30000 }).catch(() => {});
+  await page.locator("#scan-cancel:disabled").waitFor({ timeout: 30000 });
   const tree = await page.locator("#module-tree").innerText();
   check(/not read/i.test(tree) && !/no codes/i.test(tree), "modules say their codes are not read yet");
 }
 
 async function live(page) {
+  // On a real car the first read takes seconds. Here a job list says one is still
+  // running, twice: Start has to wait for it, because the server would refuse.
+  let asked = 0;
+  await page.route("**/api/jobs", (route) => {
+    asked += 1;
+    return asked > 2 ? route.continue() : route.fulfill({ json: { jobs: [
+      { id: "x", name: "obd-pids", state: "running", holds_bus: false }] } });
+  });
+  let early = false;
+  page.on("request", (request) => {
+    if (request.url().endsWith("/live/watch/start") && asked < 3) early = true;
+  });
   await page.open("/live");
   await page.locator("#live-start").click();
   await page.locator(".chart-holder canvas").first().waitFor({ timeout: 15000 });
+  check(!early && asked > 2, "Start waits for a short read instead of failing");
+  await page.unroute("**/api/jobs");
   await page.waitForTimeout(2500);
   const inked = await page.locator(".chart-holder canvas").first().evaluate((canvas) => {
     const { data } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);

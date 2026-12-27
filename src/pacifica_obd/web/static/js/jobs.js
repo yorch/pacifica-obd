@@ -21,6 +21,18 @@ export function scanFraction(progress, { start = "700", end = "7FF", buses = ["c
   return Math.min(1, (bus + Math.max(0, id - low) / span) / buses.length);
 }
 
+// Wait for short reads (such as the ones a screen makes when it opens) to finish. A
+// stream cannot queue behind them, and the first read of a car can take seconds. Returns
+// at once if a stream holds the adapter: the server's answer then says what to stop.
+export async function adapterIdle(ctx, { limitMs = 30000 } = {}) {
+  const end = Date.now() + limitMs;
+  while (ctx.alive() && Date.now() < end) {
+    const active = (await api.jobs()).jobs.filter((job) => LIVE.has(job.state));
+    if (!active.length || active.some((job) => job.holds_bus)) return;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
 export function createTask(ctx, { onProgress = null } = {}) {
   let current = null;         // the job name of the step in flight
   let running = false;
