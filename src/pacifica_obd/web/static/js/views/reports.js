@@ -1,246 +1,267 @@
-// Reports (#/reports) — generate a dump from the vehicle or from a stored
-// session, preview/print/download it (json/xml/html/zip), and compare sessions.
+// Reports (#/reports): make a report from the car or from a saved session, look at it,
+// print or download it, and compare two saved code scans.
 
-import { h, clear, mount, downloadBlob } from "../dom.js";
+import { h, mount, downloadBlob } from "../dom.js";
 import { api, rawResponse } from "../api.js";
 import {
-  card, pill, emptyState, errorState, toast, dataTable, field, select,
-  checkbox, loadingState,
+  card, pill, tonePill, emptyState, errorState, toast, banner, dataTable, field, select,
+  checkbox, loadingState, progressBar, vinConflict,
+  stateText,
 } from "../components.js";
-import { dateTimeOf, timeOf } from "../format.js";
+import { countText, dateTimeOf, sessionLabel, whenOf } from "../format.js";
+import { createTask, scanFraction } from "../jobs.js";
+import { busOptions, didLabel, moduleNamer } from "../vehicle.js";
+
+const FORMATS = ["html", "json", "xml"];
 
 export function render(root, ctx) {
-  const state = { reports: [], sessions: [] };
+  const control = (node) => node.querySelector("select, input");
+  const busField = select({ label: "Network", value: "both", options: busOptions({ both: true }) });
+  const startField = field({ label: "First address", value: "700", mono: true });
+  const endField = field({ label: "Last address", value: "7FF", mono: true });
+  const timeoutField = field({ label: "Wait per address (ms)", value: "100", mono: true,
+    type: "number" });
+  const genericBox = checkbox({ label: "Engine codes and self-tests (OBD-II)", checked: true });
+  const udsBox = checkbox({ label: "Every module (UDS)", checked: true });
+  const formatBoxes = FORMATS.map((format) => checkbox({ label: format.toUpperCase(), checked: true,
+    flush: true }));
+  const progress = progressBar();
+  const progressBox = h("div", { hidden: true }, progress);
+  const vinField = field({ label: "VIN (optional)", mono: true,
+    placeholder: "Read from the car if empty" });
+  const generateNote = h("div");
+  const generateButton = h("button.btn.btn--primary", { type: "button", text: "Make the report",
+    onClick: () => generate() });
+  const cancelButton = h("button.btn.btn--danger", { type: "button", text: "Cancel", disabled: true,
+    onClick: () => task.cancel() });
 
-  const busField = select({ id: "rep-bus", label: "Bus", value: "both", mono: true,
-    options: [{ value: "both", label: "both" }, { value: "can-c", label: "can-c" }, { value: "can-ihs", label: "can-ihs" }] });
-  const startField = field({ id: "rep-start", label: "Start ID", value: "700", mono: true });
-  const endField = field({ id: "rep-end", label: "End ID", value: "7FF", mono: true });
-  const timeoutField = field({ id: "rep-timeout", label: "Timeout (ms)", value: "100", mono: true, type: "number" });
-  const genericBox = checkbox({ id: "rep-generic", label: "Generic pass", checked: true });
-  const udsBox = checkbox({ id: "rep-uds", label: "UDS pass", checked: true });
-  const formats = { json: true, xml: true, html: true };
-  const formatRow = h("div.row", null, ["json", "xml", "html"].map((fmt) =>
-    h("button.chip", { type: "button", "aria-pressed": "true", onClick: (event) => {
-      formats[fmt] = !formats[fmt];
-      event.currentTarget.setAttribute("aria-pressed", formats[fmt] ? "true" : "false");
-    } }, h("span", { text: fmt }))));
+  const waiting = [{ value: "", label: "Loading…" }];
+  const sessionField = select({ label: "Saved session", value: "", options: waiting });
+  const fromSessionButton = h("button.btn", { type: "button", text: "Make a report from it",
+    onClick: fromSession });
+  const compareA = select({ label: "Earlier scan", value: "", options: waiting });
+  const compareB = select({ label: "Later scan", value: "", options: waiting });
+  const compareButton = h("button.btn", { type: "button", id: "compare-run", text: "Compare",
+    onClick: compare });
+  const compareHolder = h("div.stack", { id: "compare-result" });
+  const listHolder = h("div");
+  const previewHolder = h("div", null, emptyState({ icon: "file", title: "No report open",
+    hint: "Make a report, or press Open next to one in the list." }));
 
-  const generateButton = h("button.btn.btn--primary", { type: "button", text: "Generate from vehicle", onClick: generate });
-  const sessionField = select({ id: "rep-session", label: "Stored session", value: "", mono: true, options: [{ value: "", label: "loading…" }] });
-  const fromSessionButton = h("button.btn", { type: "button", text: "From stored session", onClick: fromSession });
-
-  const listHolder = h("div", { id: "rep-list" });
-  const previewHolder = h("div");
-
-  const compareA = select({ id: "cmp-a", label: "Session A", value: "", mono: true, options: [] });
-  const compareB = select({ id: "cmp-b", label: "Session B", value: "", mono: true, options: [] });
-  const compareButton = h("button.btn", { type: "button", text: "Compare", onClick: compare });
-  const compareHolder = h("div");
-
-  const head = h("div.view__head", null,
-    h("div", null, h("h1", { text: "Reports" }),
-      h("div.sub", { text: "A report is written under the tool's data directory and can be previewed, printed to PDF from your browser, downloaded, or zipped." })));
-
-  mount(root, head,
-    card({ eyebrow: "Generate", title: "From the vehicle", body: h("div", null,
-      h("div.row", null, busField, startField, endField, timeoutField, genericBox, udsBox),
-      h("div.row.row--spaced", formatRow, generateButton)) }),
-    card({ eyebrow: "Generate", title: "From a stored session (no adapter)", body: h("div.row", null, sessionField, fromSessionButton) }),
-    card({ eyebrow: "This session", title: "Generated reports", flush: true, body: listHolder }),
-    card({ eyebrow: "Preview", title: "Review report", body: previewHolder }),    card({ eyebrow: "Compare", title: "Structural diff of two sessions", body: h("div", null,
+  mount(root,
+    h("div.view__head", null, h("div", null, h("h1", { text: "Reports" }),
+      h("div.sub", { text: "A document with everything that was read, to keep or to give to your "
+        + "mechanic. It contains the car's VIN. Reports stay on this computer." }))),
+    card({ title: "New report from the car", body: h("div.stack", null,
+      h("div.row", null, busField, genericBox, udsBox, generateButton, cancelButton),
+      h("details.module", null, h("summary", null, h("span",
+        { text: "File types, address range, timing and VIN" })),
+        h("div.module-body", null, h("div.row", null, formatBoxes),
+          h("div.row", null, startField, endField, timeoutField, vinField))),
+      progressBox, generateNote) }),
+    card({ title: "Report from a saved session (works without the car)",
+      body: h("div.row", null, sessionField, fromSessionButton) }),
+    card({ title: "Your reports", flush: true, body: listHolder }),
+    card({ title: "Report", body: previewHolder }),
+    card({ title: "What changed between two scans", body: h("div.stack", null,
       h("div.row", null, compareA, compareB, compareButton), compareHolder) }));
 
-  previewHolder.appendChild(emptyState({ icon: "file", title: "No report to review",
-    hint: "Generate one from the vehicle or from a stored session, then press Preview." }));
-
-  /* ------------------------------------------------------------------ list */
+  /* ---------------------------------------------------------------- list */
 
   async function refreshList() {
-    try {
-      const payload = await api.reports();
-      state.reports = payload.reports;
-      renderList();
-    } catch (error) { toast(error.message, "err", 0); }
-  }
-
-  function renderList() {    clear(listHolder);
-    if (!state.reports.length) {
-      listHolder.appendChild(emptyState({ icon: "file", title: "No reports yet",
-        hint: "Generate a report from the vehicle or from a stored session." }));
-      return;
-    }
-    listHolder.appendChild(dataTable({
+    let reports;
+    try { ({ reports } = await api.reports()); }
+    catch (error) { mount(listHolder, errorState(error, { onRetry: refreshList })); return; }
+    const small = (text, onClick) => h("button.btn.btn--sm.btn--ghost",
+      { type: "button", text, onClick });
+    mount(listHolder, dataTable({
       columns: [
-        { key: "id", label: "ID", mono: true },
-        { key: "source", label: "Source" },
-        { key: "created", label: "Created", render: (row) => dateTimeOf(row.created) },
-        { key: "vin", label: "VIN", mono: true, render: (row) => row.vehicle?.vin || "—" },
-        { key: "totals", label: "Totals", render: (row) => `modules ${row.totals?.modules ?? 0} · DTCs ${row.totals?.dtcs ?? 0}` },
-        { key: "aborted", label: "Partial", render: (row) => row.aborted ? pill("partial", "partial") : pill("complete", "ok") },
-        { key: "actions", label: "", render: (row) => h("span.row", null,
-            h("button.btn.btn--sm", { type: "button", text: "Preview", onClick: () => preview(row) }),
-            h("button.btn.btn--sm", { type: "button", text: "Print", onClick: () => printReport(row) }),
-            row.formats.includes("json") ? h("button.btn.btn--sm.btn--ghost", { type: "button", text: "JSON", onClick: () => save(row, "json") }) : null,
-            row.formats.includes("xml") ? h("button.btn.btn--sm.btn--ghost", { type: "button", text: "XML", onClick: () => save(row, "xml") }) : null,
-            row.formats.includes("html") ? h("button.btn.btn--sm.btn--ghost", { type: "button", text: "HTML", onClick: () => save(row, "html") }) : null,
-            h("button.btn.btn--sm.btn--ghost", { type: "button", text: "ZIP", onClick: () => save(row, "zip") })) },
+        { label: "Made", render: (row) => dateTimeOf(row.created) },
+        { label: "From", render: (row) => (row.source === "live" ? "the car" : "saved session") },
+        { label: "VIN", mono: true, render: (row) => row.vehicle?.vin || "—" },
+        { label: "Contents", render: totalsText },
+        { label: "Complete", render: (row) => (row.aborted ? pill("Partial", "partial")
+          : tonePill("Yes", "ok")) },
+        { label: "", render: (row) => h("span.row", null,
+          h("button.btn.btn--sm", { type: "button", text: "Open", onClick: () => preview(row) }),
+          ...FORMATS.filter((format) => row.formats.includes(format))
+            .map((format) => small(format.toUpperCase(), () => save(row, format))),
+          small("ZIP", () => save(row, "zip"))) },
       ],
-      rows: state.reports, empty: "no reports",
+      rows: reports, emptyTitle: "No reports yet",
+        empty: "Make one from the car or from a saved session.",
     }));
   }
 
-  async function refreshMeta() {
-    try {
-      const payload = await api.reports();
-      state.reports = payload.reports;
-      renderList();
-    } catch (error) { toast(error.message, "err", 0); }
+  function totalsText(row) {
+    const { modules, dtcs, unread_modules: unread } = row.totals || {};
+    return [countText(modules ?? 0, "module"),
+      dtcs === null || dtcs === undefined ? "codes not read" : countText(dtcs, "code"),
+      unread ? `${countText(unread, "module")} not read` : null].filter(Boolean).join(", ");
   }
-  /* -------------------------------------------------------------- generate */
 
-  async function generate() {
-    const selected = Object.entries(formats).filter(([, on_]) => on_).map(([fmt]) => fmt);
-    if (!selected.length) { toast("choose at least one format", "warn"); return; }
+  /* ------------------------------------------------------------ generate */
+
+  const task = createTask(ctx, {
+    onProgress(event) {
+      const bus = control(busField).value;
+      const done = scanFraction(event, { start: control(startField).value,
+        end: control(endField).value,
+        buses: bus === "both" ? ["can-c", "can-ihs"] : [bus] });
+      if (done !== null) progress.update(done);
+    },
+  });
+
+  async function generate({ allowMismatch = false } = {}) {
+    const formats = FORMATS.filter((_, index) => control(formatBoxes[index]).checked);
+    if (!formats.length) { toast("Choose at least one file type", "warn"); return; }
+    task.begin();
     generateButton.disabled = true;
-    generateButton.textContent = "Generating…";
+    cancelButton.disabled = false;
+    progress.update(0);
+    progressBox.hidden = false;
+    mount(generateNote, loadingState("Reading the car. This can take several minutes."));
     try {
-      const meta = await api.reportDump({
-        bus: busField.querySelector("select").value,
-        start: document.getElementById("rep-start").value,
-        end: document.getElementById("rep-end").value,
-        timeout_ms: Number(document.getElementById("rep-timeout").value) || 100,
-        generic: document.getElementById("rep-generic").checked,
-        uds: document.getElementById("rep-uds").checked,
-        formats: selected,
-      });
-      toast(meta.aborted ? `Report written (partial): ${meta.aborted}` : "Report written", meta.aborted ? "warn" : "ok");
-      await refreshMeta();
-      preview(meta);
+      const meta = await task.step("reports-dump", () => api.reportDump({
+        bus: control(busField).value, start: control(startField).value,
+          end: control(endField).value,
+        timeout_ms: Number(control(timeoutField).value) || 100,
+        generic: control(genericBox).checked, uds: control(udsBox).checked, formats,
+        vin: control(vinField).value.trim() || null, allow_vin_mismatch: allowMismatch,
+      }));
+      if (!ctx.alive()) return;
+      mount(generateNote, !meta ? banner("Stopped. No report was made.", "warn")
+        : meta.aborted ? banner(`The report is partial: ${meta.aborted}.`, "warn") : null);
+      if (meta) { preview(meta); refreshList(); loadSessions(); }
     } catch (error) {
-      toast(error.message, "err", 0);
+      if (!ctx.alive()) return;
+      mount(generateNote, error.code === "vin_mismatch" ? vinConflict(error.detail, {
+        useCar: () => { control(vinField).value = ""; generate(); },
+        useTyped: () => generate({ allowMismatch: true }),
+      }) : errorState(error, { onRetry: () => generate() }));
     } finally {
+      task.end();
       generateButton.disabled = false;
-      generateButton.textContent = "Generate from vehicle";
+      cancelButton.disabled = true;
+      progressBox.hidden = true;
     }
   }
 
   async function fromSession() {
-    const id = sessionField.querySelector("select").value;
-    if (!id) { toast("choose a session", "warn"); return; }
+    const id = control(sessionField).value;
+    if (!id) { toast("Choose a session first", "warn"); return; }
     try {
-      const meta = await api.reportFromSession({ session_id: Number(id), formats: ["json", "html"] });
-      toast("Report rebuilt from the stored session");
-      await refreshMeta();
+      const meta = await api.reportFromSession({ session_id: Number(id), formats: FORMATS });
+      if (!ctx.alive()) return;
       preview(meta);
+      refreshList();
     } catch (error) { toast(error.message, "err", 0); }
   }
 
-  // Report documents are addressed by an unguessable id and exempt from the
-  // bearer check (a browser cannot attach a header to an iframe/anchor
-  // navigation). Everything that acts still needs the token; see web/app.py.
-  function reportDocumentUrl(row, kind) {
-    if (kind === "zip") return `/api/reports/${row.id}/zip`;
-    if (kind === "html") return `/api/reports/${row.id}/html`;
-    return `/api/reports/${row.id}/download/${kind}`;
+  // Report documents are addressed by an unguessable id and exempt from the bearer
+  // check (a browser cannot attach a header to an iframe navigation). Everything that
+  // acts still needs the token; see web/app.py.
+  function documentUrl(row, kind) {
+    return `/api/reports/${row.id}/${kind === "zip" || kind === "html" ? kind : `download/${kind}`}`;
   }
 
   function preview(row) {
-    clear(previewHolder);
-    previewHolder.appendChild(h("div.row", null,
-      h("span.mono", { text: row.id }),
-      row.aborted ? pill("partial", "partial") : pill("complete", "ok"),
-      h("a.btn.btn--sm.btn--ghost", { href: reportDocumentUrl(row, "html"), target: "_blank",
-        rel: "noopener", text: "Open in a tab" }),
-      h("button.btn.btn--sm", { type: "button", text: "Print / Save as PDF", onClick: () => printReport(row) })));
-    previewHolder.appendChild(h("iframe", { title: `Report ${row.id}`,
-      class: "report-frame", src: reportDocumentUrl(row, "html") }));
-  }
-
-  function printReport(row) {
-    // window.print() on the report document itself, via a same-origin iframe.
-    const frame = h("iframe", { title: "print", class: "report-frame report-frame--print",
-      src: reportDocumentUrl(row, "html") });
-    frame.addEventListener("load", () => {
-      try { frame.contentWindow.focus(); frame.contentWindow.print(); }
-      catch (error) { toast(`could not print: ${error.message}`, "warn"); }
-      setTimeout(() => frame.remove(), 2000);
-    });
-    document.body.appendChild(frame);
+    const frame = h("iframe", { title: "Report", class: "report-frame",
+      src: documentUrl(row, "html") });
+    mount(previewHolder, h("div.stack", null,
+      h("div.row", null, row.aborted ? pill("Partial", "partial") : null,
+        h("button.btn.btn--sm", { type: "button", text: "Print or save as PDF", onClick: () => {
+          try { frame.contentWindow.focus(); frame.contentWindow.print(); }
+          catch (error) { toast(`Could not print: ${error.message}`, "warn"); }
+        } }),
+        h("a.btn.btn--sm.btn--ghost", { href: documentUrl(row, "html"), target: "_blank",
+          rel: "noopener",
+          text: "Open in a new tab" })), frame));
+    previewHolder.scrollIntoView({ block: "nearest" });
   }
 
   async function save(row, kind) {
-    // Download through fetch so a failure surfaces as a toast, not as a file
-    // containing an error body.
+    // Through fetch, so a failure is a message instead of a file holding an error.
     try {
-      const response = await rawResponse(reportDocumentUrl(row, kind));
-      const extension = kind === "zip" ? "zip" : kind;
-      downloadBlob(`pacifica-report-${row.id}.${extension}`, await response.blob());
-      toast(`${extension.toUpperCase()} downloaded`);
-    } catch (error) {
-      toast(`${error.code || "error"}: ${error.message}`, "err", 0);
-    }
+      const response = await rawResponse(documentUrl(row, kind));
+      downloadBlob(`pacifica-report-${row.id}.${kind}`, await response.blob());
+    } catch (error) { toast(error.message, "err", 0); }
   }
 
-  /* --------------------------------------------------------------- compare */
+  /* ------------------------------------------------------------- compare */
 
   async function loadSessions() {
-    try {
-      const payload = await api.dbTable("sessions", { limit: 50, order: "id", dir: "desc" });
-      state.sessions = payload.rows;
-      for (const node of [sessionField, compareA, compareB]) {
-        const select_ = node.querySelector("select");
-        clear(select_);
-        select_.appendChild(h("option", { value: "", text: payload.rows.length ? "— choose —" : "no sessions" }));
-        for (const row of payload.rows) {
-          select_.appendChild(h("option", { value: row.id, text: `#${row.id} · ${row.command} · ${timeOf(row.started_at)}` }));
-        }
-      }
-      if (payload.rows.length >= 2) {
-        compareB.querySelector("select").value = String(payload.rows[0].id);
-        compareA.querySelector("select").value = String(payload.rows[1].id);
-      }
-    } catch { /* database may be empty */ }
+    let rows = [];
+    try { ({ rows } = await api.dbTable("sessions", { limit: 200, order: "id", dir: "desc" })); }
+    catch { /* the pickers say there is nothing to choose */ }
+    // Only a session that read codes can say a code is gone.
+    const scans = rows.filter((row) => (row.read_codes === undefined
+      ? /^(dtc-all|capture|dump|scan)$/.test(row.command) : row.read_codes));
+    const fill = (node, list, chosen) => {
+      mount(control(node), h("option", { value: "", text: list.length ? "Choose…"
+        : "None saved yet" }),
+        list.map((row) => h("option", { value: row.id, text: sessionLabel(row) })));
+      control(node).value = String(chosen ?? "");
+    };
+    fill(sessionField, rows, null);
+    const comparable = scans.length > 1;
+    fill(compareA, scans, comparable ? scans[1].id : null);
+    fill(compareB, scans, comparable ? scans[0].id : null);
+    compareButton.disabled = !comparable;
+    mount(compareHolder, comparable ? null
+      : h("p.sub", { text: "Needs two saved sessions in which trouble codes were read." }));
   }
+
+  let nameOf = (_bus, id) => id;
+  moduleNamer().then((lookup) => { nameOf = lookup; }).catch(() => {});
 
   async function compare() {
-    const a = compareA.querySelector("select").value;
-    const b = compareB.querySelector("select").value;
-    if (!a || !b) { toast("choose two sessions", "warn"); return; }
-    clear(compareHolder);
-    compareHolder.appendChild(loadingState("Comparing two sessions…"));
+    const a = control(compareA).value;
+    const b = control(compareB).value;
+    if (!a || !b || a === b) { toast("Choose two different sessions", "warn"); return; }
+    mount(compareHolder, loadingState("Comparing…"));
     try {
       const diff = await api.reportCompare(Number(a), Number(b));
-      clear(compareHolder);
-      const section = (label, rows) => h("div", null, h("h3", { text: label }),
-        rows.length ? dataTable({ columns: [
-          { key: "0", label: "Module", mono: true }, { key: "1", label: "Code", mono: true }, { key: "2", label: "Status" },
-        ], rows: rows.map((row) => ({ 0: row[0], 1: row[1], 2: row[2] })), empty: "none" })
-        : h("p.sub", { text: "none" }));
-      compareHolder.appendChild(h("div.row", null,
-        pill(`${diff.dtcs.appeared.length} appeared`, diff.dtcs.appeared.length ? "negative" : "ok"),
-        pill(`${diff.dtcs.cleared.length} cleared`, "ok"),
-        pill(`${diff.dtcs.unchanged} unchanged`, "no_response"),
-        pill(`totals Δ dtcs ${diff.totals_delta.dtcs ?? 0}`, "no_response")));
-      compareHolder.appendChild(section("Codes that appeared (B)", diff.dtcs.appeared));
-      compareHolder.appendChild(section("Codes that cleared (A)", diff.dtcs.cleared));
-      if (diff.identification_changed.length) {
-        compareHolder.appendChild(h("h3", { text: "Identification changed" }));
-        compareHolder.appendChild(dataTable({
-          columns: [
-            { key: "module", label: "Module", mono: true }, { key: "did", label: "DID", mono: true },
-            { key: "before", label: "Before" }, { key: "after", label: "After" },
-          ], rows: diff.identification_changed, empty: "none",
-        }));
-      }
-    } catch (error) {
-      clear(compareHolder);
-      compareHolder.appendChild(errorState(error, { onRetry: compare }));
-    }
+      if (ctx.alive()) renderDiff(diff);
+    } catch (error) { mount(compareHolder, errorState(error, { onRetry: compare })); }
   }
 
-  refreshMeta();
-  loadSessions();
+  function renderDiff(diff) {
+    if (diff.comparable === false) {
+      mount(compareHolder, banner(`These two cannot be compared: ${diff.reason}`, "warn"));
+      return;
+    }
+    const { appeared, cleared, changed: moved = [], unchanged } = diff.dtcs;
+    const section = (title, rows) => (rows.length ? h("div", null, h("h3", { text: title }),
+      dataTable({
+      columns: [
+        { label: "Module", render: (row) => (row.module ? nameOf(row.bus, row.module) : "—") },
+        { label: "Code", mono: true, render: (row) => [row.code, row.failure_type]
+          .filter(Boolean).join("-") },
+        { label: "Meaning", render: (row) => row.description || "—" },
+        { label: "State", render: (row) => (row.before ? `${stateText(row.before)}, now `
+          + stateText(row.after) : stateText(row.state)) }],
+      rows })) : null);
+    const day = (side) => whenOf(side?.started_at || side?.generated_at);
+    const changed = diff.identification_changed || [];
+    mount(compareHolder,
+      h("p", { text: `From ${day(diff.a)} to ${day(diff.b)}.` }),
+      diff.reason ? banner(diff.reason, "warn") : null,
+      h("div.row", null,
+        tonePill(`${appeared.length} new`, appeared.length ? "warn" : "ok"),
+        tonePill(`${cleared.length} gone`, "idle"), moved.length
+          ? tonePill(`${moved.length} in another state`, "info") : null,
+        tonePill(`${unchanged} the same`, "idle")),
+      section("New codes", appeared), section("Codes that are gone", cleared),
+      section("Codes whose state changed", moved),
+      changed.length ? h("div", null, h("h3", { text: "Module identity that changed" }), dataTable({
+        columns: [{ label: "Module", render: (row) => nameOf(row.bus, row.module) },
+          { label: "What", render: (row) => didLabel(row.did) },
+          { key: "before", label: "Before" }, { key: "after", label: "After" }],
+        rows: changed })) : null);
+  }
 
-  return { dispose() {}, resize() {} };
+  refreshList();
+  loadSessions();
+  return {};
 }

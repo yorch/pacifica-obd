@@ -1,118 +1,132 @@
-// Capture (#/capture) — the full snapshot (modules + DTCs + identification).
-// A partial capture is shown as partial, never as a failure.
+// Capture (#/capture): read every module's codes and identity and save it all.
+// A capture that stopped part way is shown as partial, with what it did read.
 
-import { h, clear, mount } from "../dom.js";
+import { h, mount } from "../dom.js";
 import { api } from "../api.js";
-import { card, pill, emptyState, errorState, toast, field, select, progressBar, banner, tonePill, feed, feedRow } from "../components.js";
-import { dateTimeOf } from "../format.js";
+import {
+  card, emptyState, errorState, field, select, progressBar, banner, tonePill, feed, feedRow,
+  isCounted, keyValues, vinConflict,
+} from "../components.js";
+import { countText, dateTimeOf } from "../format.js";
+import { createTask, scanFraction } from "../jobs.js";
+import { busOptions, powertrainText } from "../vehicle.js";
 
 export function render(root, ctx) {
-  const state = { result: null, busy: false, startedAt: null };
-
-  const busField = select({ id: "cap-bus", label: "Bus", value: "both", mono: true,
-    options: [{ value: "both", label: "both" }, { value: "can-c", label: "can-c" }, { value: "can-ihs", label: "can-ihs" }] });
-  const startField = field({ id: "cap-start", label: "Start ID", value: "700", mono: true });
-  const endField = field({ id: "cap-end", label: "End ID", value: "7FF", mono: true });
-  const timeoutField = field({ id: "cap-timeout", label: "Timeout (ms)", value: "100", mono: true, type: "number" });
-  const vinField = field({ id: "cap-vin", label: "VIN tag (optional)", mono: true, placeholder: "optional" });
+  const control = (node) => node.querySelector("select, input");
+  // A capture is a record of the whole car, so it starts on both networks whatever the
+  // default is; the user can narrow it.
+  const busField = select({ label: "Network", value: "both", options: busOptions({ both: true }) });
+  const vinField = field({ label: "VIN (optional)", mono: true,
+    placeholder: "Read from the car if empty" });
+  const startField = field({ label: "First address", value: "700", mono: true });
+  const endField = field({ label: "Last address", value: "7FF", mono: true });
+  const timeoutField = field({ label: "Wait per address (ms)", value: "100", mono: true,
+    type: "number" });
   const progress = progressBar();
-  const feed_ = feed({ placeholder: "No capture yet." });
-  const resultHolder = h("div");
+  const progressBox = h("div", { hidden: true }, progress);
+  const log = feed({ placeholder: "No capture yet." });
+  const summary = h("div.stack", null, emptyState({ icon: "download", title: "Nothing captured yet",
+    hint: "Connect to the car with the ignition on, then press Start capture." }));
+  const runButton = h("button.btn.btn--primary", { type: "button", text: "Start capture",
+    onClick: () => run() });
+  const cancelButton = h("button.btn.btn--danger", { type: "button", text: "Cancel", disabled: true,
+    onClick: () => task.cancel() });
 
-  const runButton = h("button.btn.btn--primary", { type: "button", text: "Start capture", onClick: run });
-  const cancelButton = h("button.btn.btn--danger.btn--sm", { type: "button", text: "Cancel", disabled: true, onClick: cancelActive });
+  mount(root,
+    h("div.view__head", null, h("div", null, h("h1", { text: "Capture" }),
+      h("div.sub", { text: "Reads the trouble codes and identity of every module and saves them, "
+        + "so you can compare or share them later. It only reads, and can take several minutes." }))),
+    card({ title: "Capture the whole car", body: h("div.stack", null,
+      h("div.row", null, busField, vinField, runButton, cancelButton),
+      h("p.sub", { text: "Type the VIN only if the car does not report it by itself." }),
+      h("details.module", null, h("summary", null, h("span", { text: "Address range and timing" })),
+        h("div.module-body", null, h("div.row", null, startField, endField, timeoutField))),
+      progressBox, log) }),
+    card({ title: "Result", body: summary }));
 
-  const head = h("div.view__head", null,
-    h("div", null, h("h1", { text: "Capture" }),
-      h("div.sub", { text: "Discovers every module, reads its DTCs and identification block, and stores everything in the local database. Reads only." })));
+  let buses = [];
+  let lastModule = null;
+  const task = createTask(ctx, {
+    onProgress(event) {
+      const done = scanFraction(event, { start: control(startField).value,
+        end: control(endField).value, buses });
+      if (done !== null) progress.update(done);
+      if (event.kind === "module" && event.request_id !== lastModule) {
+        lastModule = event.request_id;
+        feedRow(log, `Read module ${event.request_id}`);
+      }
+    },
+  });
 
-  mount(root, head,
-    card({ eyebrow: "Snapshot", title: "Full capture", body: h("div", null,
-      h("div.row", null, busField, startField, endField, timeoutField, vinField),
-      h("div.row.row--spaced", runButton, cancelButton),
-      h("div.row--spaced", progress),
-      h("div.row--spaced", feed_)) }),
-    card({ eyebrow: "Result", title: "Summary", body: resultHolder }));
-
-  function log(text, status) {
-    feedRow(feed_, text, status);
-  }
-
-  async function cancelActive() {
-    const id = ctx.status?.status?.job?.holder_id;
-    if (!id) { toast("nothing running", "warn"); return; }
-    try { await api.cancelJob(id); toast("Cancel requested", "warn"); } catch (error) { toast(error.message, "err"); }
-  }
-
-  async function run() {
-    if (state.busy) return;
-    state.busy = true;
-    state.startedAt = new Date().toISOString();
+  async function run({ vin = control(vinField).value.trim() || null, allowMismatch = false } = {}) {
+    if (task.running) return;
+    const bus = control(busField).value;
+    buses = bus === "both" ? ["can-c", "can-ihs"] : [bus];
+    task.begin();
     runButton.disabled = true;
     cancelButton.disabled = false;
-    const tick = setInterval(async () => {
-      try {
-        const { jobs } = await api.jobs();
-        for (const job of jobs.filter((j) => j.state === "running")) {
-          if (job.progress?.modules) progress.update(Math.min(0.95, job.progress.modules / 40));
-          if (job.progress?.request_id) log(`module ${job.progress.request_id}`);
-        }
-      } catch { /* ignore */ }
-    }, 600);
+    progress.update(0);
+    progressBox.hidden = false;
+    feedRow(log, "Capture started");
     try {
-      const result = await api.udsCapture({
-        bus: busField.querySelector("select").value,
-        start: document.getElementById("cap-start").value,
-        end: document.getElementById("cap-end").value,
-        timeout_ms: Number(document.getElementById("cap-timeout").value) || 100,
-        vin: document.getElementById("cap-vin").value || null,
-      });
-      state.result = result;
-      progress.update(1);
-      const dtcs = (result.dtcs || []).reduce((sum, item) => sum + (item.dtcs || []).length, 0);
-      log(`${result.modules.length} module(s), ${dtcs} DTC(s), ${result.readings.length} reading(s)`,
-        result.aborted ? "partial" : "ok");
-      renderResult();
-      toast(result.aborted ? `Partial capture: ${result.aborted}` : "Capture complete", result.aborted ? "warn" : "ok");
+      const result = await task.step("uds-capture", () => api.udsCapture({
+        bus, start: control(startField).value, end: control(endField).value,
+        timeout_ms: Number(control(timeoutField).value) || 100, vin,
+          allow_vin_mismatch: allowMismatch,
+      }));
+      if (!ctx.alive()) return;
+      if (result) renderResult(result);
+      feedRow(log, result && !result.aborted ? "Capture complete" : "Capture stopped",
+        result && !result.aborted ? "ok" : "partial");
     } catch (error) {
-      log(`${error.code || "error"}: ${error.message}`);
-      feed_.appendChild(errorState(error, { onRetry: run }));
-      toast(error.message, "err", 0);
+      if (ctx.alive()) mount(summary, errorState(error, { onRetry: () => run() }));
     } finally {
-      clearInterval(tick);
-      state.busy = false;
+      task.end();
       runButton.disabled = false;
       cancelButton.disabled = true;
-      ctx.refreshStatus();
+      progressBox.hidden = true;
     }
   }
 
-  function renderResult() {
-    clear(resultHolder);
-    const result = state.result;
-    if (!result) {
-      resultHolder.appendChild(emptyState({ icon: "⤓", title: "Nothing captured yet",
-        hint: "Press Start capture to read every module on the selected buses." }));
-      return;
+  function stopReason(result) {
+    const other = result.vin_mismatch;
+    if (other && result.aborted) {
+      return vinConflict(other, {
+        useCar: () => { control(vinField).value = ""; run({ vin: null }); },
+        useTyped: () => run({ vin: other.entered, allowMismatch: true }),
+      });
     }
-    const dtcs = (result.dtcs || []).reduce((sum, item) => sum + (item.dtcs || []).length, 0);
-    resultHolder.appendChild(h("div.stack", null,
-      result.aborted
-        ? banner(`Partial capture — the adapter stopped mid-run: ${result.aborted}`, "warn")
-        : null,
+    if (result.cancelled) return banner("Partial: you stopped the capture. What was read is saved.",
+      "warn");
+    if (result.aborted) return banner(`Partial: ${result.aborted}. What was read is saved.`,
+      "warn");
+    return null;
+  }
+
+  // "No codes" is only good news when every module had its turn.
+  function codesPill(modules, codes, aborted) {
+    if (!modules) return tonePill("Codes not read", "idle");
+    if (codes) return tonePill(countText(codes, "trouble code"), "warn");
+    return aborted ? tonePill("No codes so far", "idle") : tonePill("No trouble codes", "ok");
+  }
+
+  function renderResult(result) {
+    const records = result.dtcs || [];
+    const read = records.filter((item) => (item.status || "ok") === "ok");
+    const codes = read.reduce((sum, item) => sum + (item.dtcs || []).filter(isCounted).length, 0);
+    const unread = records.length - read.length;
+    mount(summary, stopReason(result),
       h("div.row", null,
-        tonePill(`${result.modules.length} modules`, "info"),
-        tonePill(`${dtcs} DTCs`, dtcs ? "crit" : "ok"),
-        tonePill(`${result.readings.length} readings`, "idle"),
-        result.vin ? h("span.mono", { text: result.vin }) : null,
-        result.powertrain ? pill(result.powertrain, "ok") : null,
-        h("span.sub", { text: `captured ${dateTimeOf(state.startedAt || new Date().toISOString())}` }))));
-    resultHolder.appendChild(h("div.row.row--spaced",
-      h("a.btn.btn--sm", { href: "#/db?table=dtcs", text: "Open DTCs in the database" }),
-      h("a.btn.btn--sm", { href: "#/reports", text: "Build a report" }),
-      h("a.btn.btn--sm.btn--ghost", { href: "#/modules", text: "See the module tree" })));
+        tonePill(countText(result.modules.length, "module"), "info"),
+        codesPill(read.length, codes, result.aborted),
+        unread ? tonePill(`${countText(unread, "module")} did not give codes`, "warn") : null),
+      keyValues([["VIN", result.vin || "not known"],
+        ["Drive system", powertrainText(result.powertrain) || "not known"],
+        ["Finished", dateTimeOf(new Date().toISOString())]], { sans: true }),
+      h("div.row", null,
+        h("a.btn.btn--sm", { href: "#/reports", text: "Make a report" }),
+        h("a.btn.btn--sm", { href: "#/db?table=dtcs", text: "See the saved codes" })));
   }
 
-  renderResult();
-  return { dispose() {}, resize() {} };
+  return {};
 }

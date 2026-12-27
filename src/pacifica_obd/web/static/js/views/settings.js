@@ -5,8 +5,11 @@ import { h, clear, mount, on } from "../dom.js";
 import { api } from "../api.js";
 import {
   card, pill, emptyState, errorState, toast, banner, select, checkbox,
-  field, keyValues, loadingState, tonePill, dataTable,
+  field, keyValues, loadingState, tonePill, dataTable, confirmDialog,
 } from "../components.js";
+import { article, configState, providerShort, savedProviders } from "../ai.js";
+import { readText } from "../format.js";
+import { busOptions } from "../vehicle.js";
 
 export function render(root, ctx) {
   const adapterHolder = h("div", null, loadingState("Reading adapter info…"));
@@ -19,18 +22,20 @@ export function render(root, ctx) {
 
   const head = h("div.view__head", null,
     h("div", null, h("h1", { text: "Settings" }),
-      h("div.sub", { text: "Adapter and bus configuration, the bundled dataset summary, where local data lives, the safety posture and the AI layer." })));
+      h("div.sub", { text: "The connection to the car, the AI assistant, and where your data is "
+        + "kept." })));
 
   mount(root, head,
-    card({ eyebrow: "Safety", title: "Safety posture", body: safetyHolder }),
-    card({ eyebrow: "AI", title: "Assistant provider", body: aiHolder }),
-    card({ eyebrow: "Adapter", title: "Connection", actions: h("div.row", null,
-      h("button.btn.btn--sm", { type: "button", text: "Read info", onClick: readInfo }),
+    card({ title: "Safety", body: safetyHolder }),
+    card({ title: "AI assistant", body: aiHolder }),
+    card({ title: "Adapter", actions: h("div.row", null,
+      h("button.btn.btn--sm", { type: "button", text: "Read details", onClick: readInfo }),
       h("button.btn.btn--sm", { type: "button", text: "Connect", onClick: () => connect(true) }),
-      h("button.btn.btn--sm.btn--ghost", { type: "button", text: "Disconnect", onClick: () => connect(false) })),
+      h("button.btn.btn--sm.btn--ghost", { type: "button", text: "Disconnect",
+        onClick: () => connect(false) })),
       body: adapterHolder }),
-    card({ eyebrow: "Bus", title: "Default bus", body: busHolder }),
-    card({ eyebrow: "Host", title: "Serial ports (passive enumeration)", body: portsHolder }),
+    card({ title: "Default network", body: busHolder }),
+    card({ title: "Serial ports on this computer", body: portsHolder }),
     card({ eyebrow: "Dataset", title: "Bundled pacifica.json", body: datasetHolder }),
     card({ eyebrow: "Data", title: "Local files", body: dataHolder }));
 
@@ -39,21 +44,30 @@ export function render(root, ctx) {
   async function loadSafety() {
     try {
       const info = await api.settings();
-      const toggle = checkbox({ id: "strict-seed", label: "Strict 0x27 seed re-read (opt-in)",
+      const toggle = checkbox({ id: "strict-seed",
+        label: "Ask for the seed again before sending an unlock key",
         checked: info.strict_seed_reread });
       clear(safetyHolder);
       safetyHolder.appendChild(h("div.stack", null,
-        h("div.row", null, pill(info.read_only ? "read-only" : "writes enabled", info.read_only ? "ok" : "warn")),
-        h("p.sub", { text: `Enabled by: ${info.safety?.enabled_by || "—"}` }),
+        h("div.row", null, pill(info.read_only ? "Read-only" : "Writing enabled", info.read_only
+          ? "ok" : "warn")),
+        h("p.sub", { text: info.read_only
+          ? "Nothing in the car can be changed. Only restarting the server with --allow-writes "
+          + "turns writing on."
+          : "The server was started with --allow-writes. Every write still asks for a typed "
+          + "confirmation." }),
         h("p.sub", { text: info.safety?.sgw || "" }),
         toggle,
-        h("p.sub", { text: "Strict mode re-reads the seed and compares it before sending. It spends a second seed request, which can advance some ECUs' bad-attempt counter — enable it only for a module whose seed is known to be stable." }),
+        h("p.sub", { text: "Leave this off unless you know the module gives the same seed twice. "
+          + "A second request can count as a failed attempt on some modules." }),
         h("button.btn.btn--sm", { type: "button", text: "Apply", onClick: async () => {
           const checked = safetyHolder.querySelector("#strict-seed").checked;
-          try { await api.putSettings({ strict_seed_reread: checked }); toast("Safety setting updated"); }
+          try { await api.putSettings({ strict_seed_reread: checked }); toast("Safety setting "
+            + "updated"); }
           catch (error) { toast(error.message, "err"); }
         } })));
-    } catch (error) { clear(safetyHolder); safetyHolder.appendChild(errorState(error, { onRetry: loadSafety })); }
+    } catch (error) { clear(safetyHolder); safetyHolder.appendChild(errorState(error,
+      { onRetry: loadSafety })); }
   }
 
   /* ------------------------------------------------------------------ AI */
@@ -68,6 +82,10 @@ export function render(root, ctx) {
     max_live_reads_per_turn: [0, 50],
   };
 
+  // What was typed for a provider whose key was saved while another one is in use. The
+  // key belongs to that address, so "Use X instead" has to switch to it as well.
+  let draft = null;
+
   async function loadAI(pendingProvider = null) {
     try {
       const [config, listing] = await Promise.all([api.aiConfig(), api.aiProviders()]);
@@ -77,33 +95,10 @@ export function render(root, ctx) {
       const view = aiCard(config, providers, byId, pendingProvider);
       aiHolder.appendChild(view.root);
       await view.init();
-      // Deterministic deep link for screenshot automation, matching the other
-      // views (`?auto=`, `?start=`): `?ai=test` or `?ai=refresh`.
-      const auto = ctx.params?.get("ai");
-      if (auto === "test") view.runTest();
-      else if (auto === "refresh") view.refresh();
     } catch (error) {
       clear(aiHolder);
-      aiHolder.appendChild(errorState(error, { onRetry: loadAI }));
+      aiHolder.appendChild(errorState(error, { onRetry: () => loadAI() }));
     }
-  }
-
-  // A provider's human name without the parenthetical ("Anthropic (Claude)" ->
-  // "Anthropic"), for a sentence and a one-click button.
-  function shortLabel(config, provider) {
-    const label = config?.provider_labels?.[provider] || provider || "provider";
-    return String(label).replace(/\s*\(.*\)\s*$/, "");
-  }
-
-  function article(name) {
-    return /^(LM|LLM|[AEIOU])/i.test(String(name)) ? "An" : "A";
-  }
-
-  function savedProviders(config) {
-    if (Array.isArray(config.saved_key_providers)) return config.saved_key_providers;
-    return Object.entries(config.keys || {})
-      .filter(([, info]) => info?.configured)
-      .map(([id]) => id);
   }
 
   function aiCard(config, providers, byId, pendingProvider = null) {
@@ -133,7 +128,8 @@ export function render(root, ctx) {
     const modelField = field({
       id: "ai-model", label: "Model", mono: true, list: "ai-model-list",
       value: config.model || "", placeholder: preset?.default_model || "model id",
-      hint: "Type any model id, even one the list does not show — a pinned snapshot or a gateway-only name.",
+      hint: "Type any model id, even one the list does not show — a pinned snapshot or a "
+        + "gateway-only name.",
     });
     const modelInput = modelField.querySelector("input");
     modelField.appendChild(modelList);
@@ -142,7 +138,8 @@ export function render(root, ctx) {
       id: "ai-base", label: "Base URL", mono: true,
       value: config.base_url || "",
       placeholder: "https://… or http://127.0.0.1:PORT/v1",
-      hint: "Must be https:// unless it is a loopback host; put credentials in the key field, never the URL.",
+      hint: "Must be https:// unless it is a loopback host; put credentials in the key field, "
+        + "never the URL.",
     });
     const baseInput = baseField.querySelector("input");
 
@@ -157,11 +154,11 @@ export function render(root, ctx) {
     const keyState = h("div.chips.chips--picker", { id: "ai-key-state" });
 
     const toggleDefs = [
-      ["send-remote", "Send bus data to a remote model", config.send_bus_data_to_remote],
-      ["redact-vin", "Redact VIN before egress", config.redact_vin],
-      ["live-bus", "Allow the assistant to read the live bus", config.allow_live_bus],
-      ["persist", "Save conversations locally (opt-in)", config.persist_conversations],
-      ["local-only", "Local models only (block remote providers)", config.force_local_only],
+      ["send-remote", "Send car data to an online model", config.send_bus_data_to_remote],
+      ["redact-vin", "Hide the VIN before sending", config.redact_vin],
+      ["live-bus", "Let the assistant read the car live", config.allow_live_bus],
+      ["persist", "Save conversations on this computer", config.persist_conversations],
+      ["local-only", "Only allow models on this computer", config.force_local_only],
     ];
     const toggles = h("div.grid.grid--form", { id: "ai-toggles" },
       toggleDefs.map(([id, label, checked]) => checkbox({ id, label, checked })));
@@ -177,9 +174,10 @@ export function render(root, ctx) {
       max_live_reads_per_turn: numberField("ai-max-live", "Max live reads / turn",
         config.max_live_reads_per_turn, 0, 50),
     };
-    const advanced = h("details", { id: "ai-advanced" },
-      h("summary", { text: "Advanced: cost and rate caps" }),
-      h("div.grid.grid--form", null, Object.values(caps).map((cap) => cap.node)));
+    const advanced = h("details.module", { id: "ai-advanced" },
+      h("summary", null, h("span", { text: "Limits on size, speed and cost" })),
+      h("div.module-body", null, h("div.grid.grid--form", null,
+        Object.values(caps).map((cap) => cap.node))));
 
     const formError = h("p.sub", { id: "ai-form-error" });
 
@@ -213,14 +211,18 @@ export function render(root, ctx) {
       baseField, keyField, keyRequirement,
       h("div.row", null, saveKeyBtn, removeKeyBtn),
       keyState,
+      config.key_notice ? banner(`The ${providerShort(config, config.provider)} key is not used: `
+        + `${config.key_notice}.`, "warn") : null,
       toggles, advanced,
       h("div.row", null, testBtn, saveBtn, clearBtn),
       formError,
-      h("p.sub", { text: "Test uses the saved key. If a key is stored and you change Base URL, Save AI settings first so the key is only sent to the saved endpoint." }),
+      h("p.sub", { text: "Test uses the saved key. If a key is stored and you change Base URL, "
+        + "Save AI settings first so the key is only sent to the saved endpoint." }),
       testHolder,
       h("div.row", null, h("button.btn.btn--sm.btn--danger", { type: "button",
         text: "Delete saved conversations", onClick: deleteConversations })),
-      h("p.sub", { text: "Reads are cache-first; live reads need the setting above, an idle bus and a per-turn cap. The assistant's tools are read-only." }));
+      h("p.sub", { text: "Reads are cache-first; live reads need the setting above, an idle bus "
+        + "and a per-turn cap. The assistant's tools are read-only." }));
 
     on(providerControl, "change", () => {
       pending = null;
@@ -280,7 +282,7 @@ export function render(root, ctx) {
     // so the banner never claims "ready" for a provider with no key.
     function setupState() {
       const id = providerControl.value;
-      if (id === (config.provider || "") && config.state) return config.state;
+      if (id === (config.provider || "")) return configState(config);
       const row = byId.get(id) || null;
       if (!id) return savedProviders(config).length ? "key_without_provider" : "unconfigured";
       if (row && row.requires_key && !(config.keys || {})[id]?.configured) {
@@ -299,35 +301,41 @@ export function render(root, ctx) {
         // The owner's trap: a key exists, but no provider was ever selected, so
         // "no provider configured" was technically true and completely useless.
         const id = config.suggested_provider || savedProviders(config)[0];
-        const label = shortLabel(config, id);
+        const label = providerShort(config, id);
         statusBanner.appendChild(banner(
           `${article(label)} ${label} key is saved, but no provider is selected.`, "warn",
           h("button.btn.btn--sm", { type: "button", text: `Use ${label}`,
             onClick: () => chooseProvider(id) })));
       } else if (state === "provider_without_key") {
-        const label = shortLabel(config, providerControl.value || config.provider);
+        const label = providerShort(config, providerControl.value || config.provider);
         statusBanner.appendChild(banner(
           `${label} is selected but has no key — paste one below and press Save key.`, "warn"));
       } else if (state === "invalid") {
         statusBanner.appendChild(banner(
-          `The saved AI configuration is incomplete — ${config.state_reason || "check the provider, model and base URL"}.`,
+          `The saved AI configuration is incomplete — `
+            + `${config.state_reason || "check the provider, model and base URL"}.`,
           "warn"));
       } else {
         let kind = "info";
         let text;
         if (state === "unconfigured") {
           kind = "warn";
-          text = "No provider configured. Pick a provider and paste a key, or point Base URL at a local model.";
+          text = "No provider configured. Pick a provider and paste a key, or point Base URL at a "
+            + "local model.";
         } else if (local) {
           text = "Local model: vehicle data does not leave this machine.";
         } else if (flag("local-only")) {
           kind = "warn";
-          text = "Local models only is on: this remote provider will be refused. Turn that setting off or choose a local provider.";
+          text = "'Only allow models on this computer' is on, so this provider will be refused. "
+            + "Turn that "
+            + "setting off or choose a local provider.";
         } else if (!flag("send-remote")) {
           kind = "warn";
-          text = "Remote model: enable 'Send bus data to a remote model' before a task can attach vehicle data.";
+          text = "Online model: turn on 'Send car data to an online model' before a task can attach "
+            + "vehicle data.";
         } else {
-          text = `Remote model: bus data will be sent to ${effectiveBase || "the configured endpoint"}.`;
+          text = `Online model: car data will be sent to `
+            + `${effectiveBase || "the configured endpoint"}.`;
         }
         statusBanner.appendChild(banner(text, kind));
       }
@@ -335,8 +343,8 @@ export function render(root, ctx) {
       // instead of pretending the save changed the configured provider. (With no
       // provider configured the state banner above already offers the switch.)
       if (pending && config.provider && pending !== config.provider) {
-        const label = shortLabel(config, pending);
-        const current = shortLabel(config, config.provider);
+        const label = providerShort(config, pending);
+        const current = providerShort(config, config.provider);
         statusBanner.appendChild(banner(
           `${label} key saved, but ${current} is still selected.`, "warn",
           h("button.btn.btn--sm", { type: "button", text: `Use ${label} instead`,
@@ -352,13 +360,18 @@ export function render(root, ctx) {
         providerControl.value = id;
         applyPreset(true);
       }
+      const typed = draft?.provider === id && (draft.base_url || draft.model) ? draft : null;
+      if (typed?.base_url) baseInput.value = typed.base_url;
       try {
-        const updated = await api.aiSelectProvider(id);
-        const label = shortLabel(config, id);
+        if (typed) await api.aiSetConfig({ ...typed, model: typed.model || modelInput.value });
+        const updated = typed ? await api.aiConfig() : await api.aiSelectProvider(id);
+        draft = null;
+        const label = providerShort(config, id);
         // An environment override can keep another provider effective; name it
         // rather than claiming the selection took effect.
         if (updated && updated.provider && updated.provider !== id) {
-          toast(`Saved ${label}; ${shortLabel(updated, updated.provider)} is set by the environment`, "warn", 0);
+          toast(`Saved ${label}; ${providerShort(updated, updated.provider)} is set by the `
+            + `environment`, "warn", 0);
         } else {
           toast(`${label} selected`);
         }
@@ -407,12 +420,13 @@ export function render(root, ctx) {
           `PACIFICA_OBD_AI_KEY_${String(providerControl.value || "").toUpperCase()}`,
           ...((row && row.key_env) || []),
         ])];
-        keyRequirement.textContent = `${row ? row.label : providerControl.value} is set by environment`
-          + ` (${names.join(", ")}) — remove the env var to change it.`;
+        keyRequirement.textContent = `${row ? row.label : providerControl.value} is set by `
+          + `environment (${names.join(", ")}) — remove the env var to change it.`;
       } else if (row && row.requires_key && !(info && info.configured)) {
         keyRequirement.textContent = `no API key is configured for ${row.label}`;
       } else if (row && row.requires_key) {
-        keyRequirement.textContent = "A saved key is required; Test uses it, not a key typed but not saved.";
+        keyRequirement.textContent = "A saved key is required; Test uses it, not a key typed but "
+          + "not saved.";
       } else {
         keyRequirement.textContent = "No key needed for this provider (one is optional).";
       }
@@ -429,7 +443,7 @@ export function render(root, ctx) {
       for (const name of ids) {
         const info = keys[name] || {};
         const selected = name === providerControl.value;
-        const label = shortLabel(config, name);
+        const label = providerShort(config, name);
         const text = info.configured
           ? `${label}: configured ${info.hint || "…"}${info.source ? ` (${info.source})` : ""}`
           : `${label}: no key`;
@@ -464,7 +478,8 @@ export function render(root, ctx) {
       clear(modelsNote);
       if (reload) {
         refreshBtn.disabled = true;
-        modelsNote.appendChild(loadingState(`Asking ${row ? row.label : "the provider"} for its models…`));
+        modelsNote.appendChild(loadingState(`Asking ${row ? row.label : "the provider"} for its `
+          + `models…`));
       }
       let payload;
       try {
@@ -579,7 +594,8 @@ export function render(root, ctx) {
       if (payload.supported === false) {
         const reason = payload.reason || "this endpoint does not advertise a model list";
         modelsNote.appendChild(h("p.sub", {
-          text: `${label} has no model list to offer (${reason}). Type the model id you want — free text is always accepted.`,
+          text: `${label} has no model list to offer (${reason}). Type the model id you want — `
+            + `free text is always accepted.`,
         }));
       } else if (!discovered.length) {
         modelsNote.appendChild(h("p.sub", {
@@ -604,7 +620,8 @@ export function render(root, ctx) {
       return h("div.stack", null,
         banner(`${code}: ${message}`, "err"),
         hint ? h("p.sub", { text: hint }) : null,
-        row ? h("p.sub", { text: `Suggestions for ${row.label} are still available in the model field.` }) : null);
+        row ? h("p.sub",
+          { text: `Suggestions for ${row.label} are still available in the model field.` }) : null);
     }
 
     /* --- save / clear --------------------------------------------------- */
@@ -666,7 +683,8 @@ export function render(root, ctx) {
         }
         if (parsed.protocol === "http:" && !AI_LOCAL_HOSTS.has(parsed.hostname)) {
           return { field: baseInput,
-            message: "an http:// base_url is only allowed for a loopback host; use https:// for a remote endpoint" };
+            message: "an http:// base_url is only allowed for a loopback host; use https:// for a "
+              + "remote endpoint" };
         }
       } else if (id && row && row.format !== "fake" && !row.default_base_url) {
         return { field: baseInput, message: "base_url is required for this provider" };
@@ -753,19 +771,22 @@ export function render(root, ctx) {
       const value = keyInput.value;
       if (!id) { toast("Choose a provider before saving a key", "warn"); return; }
       if (!value) { toast("Paste a key first", "warn"); keyInput.focus(); return; }
-      const label = shortLabel(config, id);
+      const label = providerShort(config, id);
       // Values typed but not yet saved: a key save reloads the card, so carry a
       // non-empty model/base URL over instead of silently discarding the draft.
       const draftModel = modelInput.value.trim();
       const draftBase = baseInput.value.trim() || null;
       try {
-        const result = await api.aiSetKey({ provider: id, key: value });
+        const result = await api.aiSetKey({ provider: id, key: value,
+          // The key is only ever sent to the address it was saved for.
+          base_url: draftBase || undefined });
         keyInput.value = "";
         const hint = result.key?.hint || "hidden";
         // The backend selects the saved provider when none was configured, and
         // reports why it did not switch an existing one. The unselected case
         // reloads with `pending`, which renders an actionable "Use X instead".
         if (result.selected === false) {
+          draft = { provider: id, model: draftModel, base_url: draftBase };
           toast(`Key saved (${hint}) — ${result.reason || "not selected"}`, "warn", 0);
           // Nothing was selected before, so this draft *is* the user configuring
           // this provider (a custom endpoint with no preset defaults, say):
@@ -795,25 +816,37 @@ export function render(root, ctx) {
       }
     }
 
-    async function removeKey() {
+    function removeKey() {
       const id = providerControl.value;
       if (!id) return;
-      try {
-        await api.aiDeleteKey(id);
-        toast("Key removed");
-        await loadAI();
-      } catch (error) {
-        toast(`${error.code || "error"}: ${error.message}`, "err", 0);
-      }
+      confirmDialog({
+        title: `Remove the ${providerShort(config, id)} key?`,
+        text: "The assistant stops working with this provider until you paste a key again.",
+        confirmLabel: "Remove",
+        onConfirm: async () => {
+          try { await api.aiDeleteKey(id); toast("Key removed"); await loadAI(); }
+          catch (error) { toast(error.message, "err", 0); }
+        },
+      });
     }
 
     async function deleteConversations() {
+      let count = 0;
       try {
-        await api.aiDeleteConversations();
-        toast("Saved conversations deleted");
-      } catch (error) {
-        toast(`${error.code || "error"}: ${error.message}`, "err");
-      }
+        const listing = await api.aiConversations();
+        count = (listing.conversations || []).length;      // the list stops at 50
+      } catch (error) { toast(error.message, "err", 0); return; }
+      if (!count) { toast("There are no saved conversations", "warn"); return; }
+      confirmDialog({
+        title: count === 1 ? "Delete the saved conversation?"
+          : `Delete all ${count >= 50 ? "50 or more" : count} saved conversations?`,
+        text: "They are removed from this computer and cannot be brought back.",
+        confirmLabel: "Delete",
+        onConfirm: async () => {
+          try { await api.aiDeleteConversations(); toast("Saved conversations deleted"); }
+          catch (error) { toast(error.message, "err", 0); }
+        },
+      });
     }
 
     /* --- test connection ------------------------------------------------ */
@@ -897,7 +930,7 @@ export function render(root, ctx) {
           `${error.code || "error"}: ${error.message || "the test failed"}`, "err"));
         const hint = hintFor(error.code, (result && result.base_url) || baseInput.value.trim());
         if (hint) testHolder.appendChild(h("p.sub", { text: hint }));
-        if (error.code === "no_key") keyInput.focus();
+        if (["no_key", "key_for_other_address"].includes(error.code)) keyInput.focus();
       }
       if (models.length) {
         testHolder.appendChild(h("p.sub", { text: "Click a discovered model to use it:" }));
@@ -909,7 +942,8 @@ export function render(root, ctx) {
         testHolder.appendChild(dataTable({
           columns: [
             { label: "Check", key: "name", mono: true },
-            { label: "Result", render: (row) => pill(row.ok ? "ok" : "failed", row.ok ? "ok" : "crit") },
+            { label: "Result", render: (row) => pill(row.ok ? "ok" : "failed", row.ok ? "ok"
+              : "crit") },
             { label: "Detail", render: (row) => h("span.sub", { text: row.detail || "—" }) },
           ],
           rows: checks,
@@ -929,7 +963,13 @@ export function render(root, ctx) {
     function hintFor(code, endpoint) {
       switch (code) {
         case "no_key":
-          return "Save a key above, then Test again — the test uses the saved key, not one typed but unsaved.";
+          return "Save a key above, then Test again — the test uses the saved key, not one typed "
+            + "but unsaved.";
+        case "endpoint_not_saved":
+          return "Save the settings, then enter the key again for this address.";
+        case "key_for_other_address":
+          return "Paste the key again and press Save key: a key is only sent to the address it was "
+            + "saved for.";
         case "auth":
           return "The provider rejected the key — check it, then Save key again.";
         case "network":
@@ -958,9 +998,10 @@ export function render(root, ctx) {
       const info = await api.info();
       clear(adapterHolder);
       adapterHolder.appendChild(keyValues([
-        ["Port", info.port], ["Status", info.status], ["Protocol", info.protocol],
+        ["Port", info.port], ["Status", readText(info.status)], ["Protocol", info.protocol],
         ["Adapter", info.adapter],
-        ["Voltage", info.voltage ? `${info.voltage.value ?? info.voltage} ${info.voltage.unit || ""}` : "—"],
+        ["Voltage", info.voltage
+          ? `${info.voltage.value ?? info.voltage} ${info.voltage.unit || ""}` : "—"],
         ["VIN", info.vin || "—"],
       ]));
     } catch (error) {
@@ -987,21 +1028,33 @@ export function render(root, ctx) {
           hint: "Plug in the vLinker FS and check `ls /dev/cu.usb*`." }));
         return;
       }
-      portsHolder.appendChild(h("div.row", null, payload.ports.map((port) => tonePill(port, "idle"))));
-    } catch (error) { clear(portsHolder); portsHolder.appendChild(errorState(error, { onRetry: loadPorts })); }
+      portsHolder.appendChild(h("div.row", null, payload.ports.map((port) => tonePill(port,
+        "idle"))));
+    } catch (error) { clear(portsHolder); portsHolder.appendChild(errorState(error,
+      { onRetry: loadPorts })); }
   }
 
   /* ------------------------------------------------------------------ bus */
 
-  const busSelect = select({ id: "set-bus", label: "Default bus", value: "can-c", mono: true,
-    options: [{ value: "can-c", label: "can-c (HS 500k, pins 6/14)" }, { value: "can-ihs", label: "can-ihs (MS 125k, pins 3/11)" }] });
-  busHolder.appendChild(h("div.stack", null,
-    h("div.row", null, busSelect,
-      h("button.btn.btn--sm", { type: "button", text: "Apply", onClick: async () => {
-        try { await api.bus(busSelect.querySelector("select").value); toast("Bus updated"); ctx.refreshStatus(); }
-        catch (error) { toast(error.message, "err"); }
-      } })),
-    h("p.sub", { text: "Reads use an ATCRA receive filter pointing at the responder; ISO-TP flow control is always left automatic." })));
+  async function loadBus() {
+    try {
+      const { bus } = await api.settings();
+      const busSelect = select({ id: "set-bus", label: "Network", value: bus,
+        options: busOptions({ both: true }) });
+      mount(busHolder, h("div.stack", null, h("div.row", null, busSelect,
+        h("button.btn", { type: "button", text: "Save", onClick: async () => {
+          try {
+            await api.putSettings({ bus: busSelect.querySelector("select").value });
+            toast("Default network saved");
+            ctx.refreshStatus();
+          } catch (error) { toast(error.message, "err", 0); }
+        } })),
+      h("p.sub", { text: "What each screen starts with. The car has two cable networks: main "
+        + "(CAN-C, pins "
+        + "6 and 14) and comfort (CAN-IHS, pins 3 and 11). Screens that need one network use the "
+        + "main one when this is set to both." })));
+    } catch (error) { mount(busHolder, errorState(error, { onRetry: loadBus })); }
+  }
 
   /* -------------------------------------------------------------- dataset */
 
@@ -1011,11 +1064,13 @@ export function render(root, ctx) {
       clear(datasetHolder);
       datasetHolder.appendChild(keyValues([
         ["Path", info.path], ["Modules", info.modules], ["Buses", (info.buses || []).join(", ")],
-        ["Powertrains", (info.powertrains || []).join(", ")], ["ECUs with DIDs", info.ecus_with_dids],
+        ["Powertrains", (info.powertrains || []).join(", ")],
+          ["ECUs with DIDs", info.ecus_with_dids],
         ["DIDs", info.dids], ["Adaptations", info.adaptations], ["DTC texts", info.dtc_texts],
         ["seed_key", info.seed_key ? "present" : "absent"],
       ]));
-    } catch (error) { clear(datasetHolder); datasetHolder.appendChild(errorState(error, { onRetry: loadDataset })); }
+    } catch (error) { clear(datasetHolder); datasetHolder.appendChild(errorState(error,
+      { onRetry: loadDataset })); }
   }
 
   /* ----------------------------------------------------------------- data */
@@ -1027,21 +1082,28 @@ export function render(root, ctx) {
       dataHolder.appendChild(keyValues([
         ["Database", schema.db_path || "—"],
         ["Available", schema.available ? "yes" : "no"],
-        ["Tables", (schema.tables || []).map((table) => `${table.name} (${table.rows})`).join(", ") || "—"],
+        ["Tables", (schema.tables || []).map((table) => `${table.name} (${table.rows})`).join(", ")
+          || "—"],
         ["Server", `${location.origin} · v${info?.version || "?"}`],
         ["Write surface", info?.write_enabled ? "enabled" : "read-only"],
         ["Auth", info?.auth_required ? "bearer token required" : "none (loopback only)"],
       ]));
-      dataHolder.appendChild(h("p.sub", { text: "The database browser opens SQLite read-only (mode=ro) and issues SELECTs only." }));
-    } catch (error) { clear(dataHolder); dataHolder.appendChild(errorState(error, { onRetry: loadData })); }
+      dataHolder.appendChild(h("p.sub",
+        { text: "The database browser opens SQLite read-only (mode=ro) and issues SELECTs only." }));
+    } catch (error) { clear(dataHolder); dataHolder.appendChild(errorState(error,
+      { onRetry: loadData })); }
   }
 
-  readInfo();
+  // Reading the details opens the adapter, so do it unasked only when it is open.
+  if (ctx.status?.health?.adapter?.attached) readInfo();
+  else mount(adapterHolder,
+    h("p.sub", { text: "Not connected. Press Connect to open the adapter." }));
+  loadBus();
   loadPorts();
   loadDataset();
   loadData();
   loadSafety();
   loadAI();
 
-  return { dispose() {}, resize() {} };
+  return {};
 }

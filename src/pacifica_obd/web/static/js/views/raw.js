@@ -33,11 +33,11 @@ export function render(root, ctx) {
     allowlist: h("div"),
   };
   const history = [];
+  let confirmSend = null;
 
   const input = h("input.mono", {
     id: "raw-command", type: "text", autocomplete: "off", spellcheck: "false",
     placeholder: "22F190 or ATI", value: params.get("command") || "",
-    "aria-label": "raw command",
   });
   const sendButton = h("button.btn.btn--primary", {
     type: "button", text: "Send", onClick: () => send(),
@@ -64,25 +64,29 @@ export function render(root, ctx) {
   mount(root,
     h("div.view__head", null,
       h("div", null, h("h1", { text: "Raw console" }),
-        h("div.sub", { text: "Send one bounded command to the adapter. Every command is classified before it is sent; a deny never reaches the bus." }))),
+        h("div.sub", { text: "Sends one command to the adapter, for people who know the protocol. "
+          + "Each command is checked first; one that is marked deny is never sent." }))),
     banner(writesEnabled
-      ? "Write mode: the confirm tier sends only after a typed acknowledgement. Read-tier commands send immediately."
-      : "Read-only: only the read-tier commands send. Anything the server classifies as confirm or deny is refused.",
+      ? "Write mode: the confirm tier sends only after a typed acknowledgement. Read-tier "
+      + "commands send immediately."
+      : "Read-only: only the read-tier commands send. Anything the server classifies as confirm "
+      + "or deny is refused.",
       writesEnabled ? "warn" : "info"),
-    card({ eyebrow: "Command", title: "Send a raw command", body: fieldNode() }),
-    card({ eyebrow: "Response", title: "Adapter lines and parsed frames", body: holders.result }),
-    card({ eyebrow: "Session", title: "History", body: holders.history }),
-    card({ eyebrow: "Reference", title: "Tiers", body: holders.allowlist }));
+    card({ title: "Send a raw command", body: fieldNode() }),
+    card({ title: "Reply", body: holders.result }),
+    card({ title: "History", body: holders.history }),
+    card({ title: "What is allowed", body: holders.allowlist }));
 
   mount(holders.result, emptyState({
-    icon: "»", title: "Nothing sent yet",
-    hint: "Type a command above and press Send. A 22 <DID> read needs the header set first (ATSH 7E0).",
+    icon: "terminal", title: "Nothing sent yet",
+    hint: "Type a command above and press Send. A 22 <DID> read needs the header set first (ATSH "
+      + "7E0).",
   }));
   renderHistory();
   loadAllowlist();
   updateTier();
 
-  return { dispose() {}, resize() {} };
+  return {};
 
   /* ------------------------------------------------------------- tier badge */
   async function updateTier() {
@@ -143,15 +147,18 @@ export function render(root, ctx) {
   }
 
   function previewCard(result) {
+    // The token works once, so the button goes with the first send.
+    confirmSend = h("button.btn.btn--danger", { type: "button", text: "Confirm and send",
+      disabled: writesEnabled ? undefined : true, onClick: () => openConfirm(result) });
     return h("div", null,
       tierPill("confirm"),
       h("div.wirerequest", null,
         h("div.eyebrow", { text: "exact bytes (nothing sent yet)" }),
         h("code.mono.code-line", { text: result.request })),
       h("p.sub", { text: escapeControls(result.note || result.reason || "") }),
-      h("p.sub", { text: `Token expires in ${result.expires_in_s || 120}s. The bytes are held server-side.` }),
-      h("button.btn.btn--danger", { type: "button", text: "Confirm and send",
-        disabled: writesEnabled ? undefined : true, onClick: () => openConfirm(result) }));
+      h("p.sub", { text: `Token expires in ${result.expires_in_s || 120}s. The bytes are held `
+        + `server-side.` }),
+      confirmSend);
   }
 
   function openConfirm(result) {
@@ -161,7 +168,7 @@ export function render(root, ctx) {
       module: result.acknowledgement,
       warning: result.warning || "The exact bytes go to the adapter and cannot be undone.",
       hint: `Type the exact bytes (${result.acknowledgement}) to send them.`,
-      onConfirm: (close) => { close(); runConfirm(result); },
+      onConfirm: (close) => { close(); confirmSend.disabled = true; runConfirm(result); },
     });
   }
 
@@ -178,7 +185,8 @@ export function render(root, ctx) {
       mount(holders.result, errorState(error));
       pushHistory({ command: result.command, tier: "confirm",
         outcome: error instanceof ApiError ? error.code : "error" });
-      toast(error instanceof ApiError ? `${error.code}: ${error.message}` : String(error), "err", 0);
+      toast(error instanceof ApiError ? `${error.code}: ${error.message}` : String(error), "err",
+        0);
     }
   }
 
@@ -211,13 +219,15 @@ export function render(root, ctx) {
 
   function renderHistory() {
     if (!history.length) {
-      mount(holders.history, emptyState({ icon: "terminal", title: "No commands sent in this session",
+      mount(holders.history, emptyState({ icon: "terminal",
+        title: "No commands sent in this session",
         hint: "Every command you send is listed here with its tier and outcome." }));
       return;
     }
     mount(holders.history, dataTable({
       columns: [
-        { key: "at", label: "Time", render: (row) => row.at.toLocaleTimeString([], { hour12: false }) },
+        { key: "at", label: "Time", render: (row) => row.at.toLocaleTimeString([],
+          { hour12: false }) },
         { key: "command", label: "Command", mono: true },
         { key: "tier", label: "Tier", render: (row) => tierPill(row.tier) },
         { key: "outcome", label: "Outcome", mono: true },
@@ -242,12 +252,16 @@ export function render(root, ctx) {
     const deny = payload.deny || {};
     return h("div.stack", null,
       h("div", null,
-        h("div.row", null, tierPill("read"), h("span.sub", { text: "allowed with no confirmation" })),
+        h("div.row", null, tierPill("read"), h("span.sub",
+          { text: "allowed with no confirmation" })),
         h("p.sub", null, codeList((read.obd_modes || []).map((row) => `${row.code} ${row.label}`))),
-        h("p.sub", null, codeList((read.uds_services || []).map((row) => `0x${row.code} ${row.label}`))),
-        h("p.sub", null, "AT: ", codeList([...(read.at_exact || []), ...(read.at_argument || [])]))),
+        h("p.sub", null, codeList((read.uds_services
+          || []).map((row) => `0x${row.code} ${row.label}`))),
+        h("p.sub", null, "AT: ", codeList([...(read.at_exact || []),
+          ...(read.at_argument || [])]))),
       h("div", null,
-        h("div.row", null, tierPill("confirm"), h("span.sub", { text: "typed acknowledgement + confirm token" })),
+        h("div.row", null, tierPill("confirm"), h("span.sub",
+          { text: "typed acknowledgement + confirm token" })),
         h("p.sub", { text: (payload.confirm || {}).rule || "" })),
       h("div", null,
         h("div.row", null, tierPill("deny"), h("span.sub", { text: "never sent, in any mode" })),

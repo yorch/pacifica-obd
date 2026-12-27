@@ -22,6 +22,15 @@ const STATUS_CLASS = {
   ambiguous: "pill--warn",
   unmapped: "pill--idle",
   partial: "pill--warn",
+  cancelled: "pill--warn",
+  vin_mismatch: "pill--warn",
+  session_lapsed: "pill--warn",
+  not_sent: "pill--warn",
+  active: "pill--crit",
+  history: "pill--idle",
+  not_tested: "pill--idle",
+  not_read: "pill--idle",
+  not_supported: "pill--idle",
   stored: "pill--crit",
   permanent: "pill--crit",
 };
@@ -60,6 +69,31 @@ export function valueText(value) {
   return String(value);
 }
 
+// How a read ended, in words. The machine status stays in the pill's tooltip.
+const READ_TEXT = {
+  ok: "Read", no_response: "No answer", negative: "Refused", not_read: "Not read",
+  not_supported: "Not supported", cancelled: "Stopped", error: "Failed",
+};
+
+export function readText(status) {
+  return READ_TEXT[status] || String(status || "Not read").replace(/_/g, " ");
+}
+
+// The server passes unit names through from its libraries ("degC", "percent").
+const UNIT_TEXT = {
+  degc: "°C", degree_celsius: "°C", celsius: "°C", "|c": "°C", degf: "°F",
+  percent: "%", revolutions_per_minute: "rpm", kph: "km/h", kilometer_per_hour: "km/h",
+  "kilometer / hour": "km/h", volt: "V", volts: "V", ampere: "A", kilopascal: "kPa",
+  grams_per_second: "g/s", gps: "g/s", second: "s", minute: "min", kilometer: "km",
+  degree: "°", liters_per_hour: "L/h", count: "",
+};
+
+export function unitText(unit) {
+  if (unit === null || unit === undefined) return "";
+  const known = UNIT_TEXT[String(unit).toLowerCase()];
+  return known === undefined ? String(unit) : known;
+}
+
 export function unitOf(value) {
   if (value && typeof value === "object" && "unit" in value) return value.unit || "";
   return "";
@@ -88,22 +122,32 @@ export function dateTimeOf(ts) {
   return date.toLocaleString([], { hour12: false });
 }
 
-export function agoOf(ts) {
-  if (!ts) return "";
+// Date and minute: enough to tell two sessions apart in a list.
+export function whenOf(ts) {
+  if (!ts) return "—";
   const date = new Date(ts);
-  const seconds = (Date.now() - date.getTime()) / 1000;
-  if (!Number.isFinite(seconds)) return "";
-  if (seconds < 1) return "now";
-  if (seconds < 60) return `${seconds.toFixed(1)} s ago`;
-  if (seconds < 3600) return `${Math.round(seconds / 60)} min ago`;
-  if (seconds < 86400) return `${Math.round(seconds / 3600)} h ago`;
-  return `${Math.round(seconds / 86400)} d ago`;
+  if (Number.isNaN(date.getTime())) return String(ts);
+  return date.toLocaleString([], { hour12: false, year: "numeric", month: "short",
+                                   day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
-export function msText(ms) {
-  if (ms === null || ms === undefined) return "—";
-  if (ms < 1000) return `${ms} ms`;
-  return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} s`;
+const COMMAND_TEXT = {
+  watch: "Live recording", monitor: "Module recording", "dtc-all": "Code scan",
+  modules: "Module search", capture: "Full capture", dump: "Report", pids: "Value list",
+  dtc: "Engine codes", readiness: "Readiness", freeze: "Freeze frame", scan: "Quick scan",
+  "battery-read": "Battery read", "battery-sweep": "Battery search",
+  "module-info": "Module identity", "read-did": "Identifier read",
+};
+
+export function countText(count, one, many = `${one}s`) {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+export function commandText(command) { return COMMAND_TEXT[command]
+  || String(command || "session"); }
+
+export function sessionLabel(row) {
+  return `${whenOf(row.started_at || row.ts)} · ${commandText(row.command)} (#${row.id})`;
 }
 
 // Escape-free by construction: this only ever builds text nodes, and callers use
@@ -121,10 +165,6 @@ export function escapeControls(text) {
     const code = ch.charCodeAt(0).toString(16).padStart(2, "0");
     return `\\x${code}`;
   });
-}
-
-export function seriesColor(index) {
-  return `var(--series-${(index % 8) + 1})`;
 }
 
 export function seriesColorValue(index) {

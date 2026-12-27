@@ -1,84 +1,95 @@
-// Help (#/help) — the CLI↔screen map, the protocol glossary and what "no
-// response" means. Fully offline.
+// Help (#/help): where to do what, what the words mean, and what a result means.
+// Works offline and needs no car.
 
-import { h, clear } from "../dom.js";
+import { h, mount } from "../dom.js";
 import { card, dataTable } from "../components.js";
 
-const CLI_MAP = [
-  ["ports", "#/settings", "serial port list (passive enumeration)"],
-  ["info", "#/settings", "adapter identity + voltage"],
-  ["vin", "#/", "VIN (mode 09 02, then UDS F190)"],
-  ["dtc", "#/live", "generic stored/pending/permanent codes"],
-  ["live / watch", "#/live", "live PIDs, streaming with a chart"],
-  ["readiness", "#/", "readiness monitors in the pre-trip check"],
-  ["freeze", "#/live", "freeze-frame snapshot"],
-  ["scan", "#/", "VIN + DTC + PID summary"],
-  ["modules", "#/modules", "UDS module discovery"],
-  ["dtc-all", "#/modules", "DTCs from every responding module"],
-  ["read-did", "#/dids", "arbitrary DID reads"],
-  ["module-info", "#/dids", "the F186–F191 identification block"],
-  ["capture", "#/capture", "full snapshot, stored"],
-  ["monitor", "#/live", "UDS DID monitor stream"],
-  ["history / show / vehicles", "#/db", "the database browser"],
-  ["dump", "#/reports", "multi-format report"],
-  ["module-map", "#/modules", "known module addresses (offline)"],
-  ["security / write-did / routine", "#/security · #/writes", "guarded 0x27 unlock, 0x2E write and 0x31 routine"],
-  ["assistant", "#/assistant", "read-only AI over the stored data (bring your own key)"],
+const TASKS = [
+  ["Is my car all right before a trip?", "#/", "Dashboard", "Press Check the car."],
+  ["The engine light is on", "#/", "Dashboard",
+    "Shows the engine codes (stored, pending and permanent) and "
+    + "the values from the moment the fault was set."],
+  ["Which modules have a fault?", "#/modules", "Modules", "Scan, then read the codes."],
+  ["Watch or record a value while driving", "#/live", "Live",
+    "Choose values, press Start. Let a passenger do it."],
+  ["Is the hybrid battery healthy?", "#/battery", "Hybrid battery", "Plug-in hybrids only."],
+  ["Something to give to a mechanic", "#/reports", "Reports", "Make, print or download a report."],
+  ["Did the repair work?", "#/reports", "Reports",
+    "Compare a scan from before with one from after."],
+  ["Find an old scan or recording", "#/db", "Database", "Everything that was saved."],
+  ["Have a result explained", "#/assistant", "Assistant",
+    "Needs your own AI key, set up in Settings."],
 ];
 
-const GLOSSARY = [
-  ["ATCRA", "The adapter's receive-address filter. Reads point it at the responder so multi-frame replies complete. Manual flow control is never used on a read path."],
-  ["ISO-TP", "ISO 15765-2 transport. A first frame is a full 8-byte classic-CAN frame; consecutive frames are sequence-checked."],
-  ["SGW", "Security Gateway. On 2018+ vehicles it blocks writes; reads pass."],
-  ["NRC", "Negative Response Code, e.g. 0x11 service-not-supported or 0x78 response-pending."],
-  ["MIL", "Malfunction Indicator Lamp (the check-engine light)."],
-  ["DID", "Data Identifier read with UDS service 0x22."],
-  ["FTB", "Failure Type Byte — the sub-code that qualifies a DTC."],
+const WORDS = [
+  ["Trouble code (DTC)", "A fault a module noticed and wrote down, such as P0301."],
+  ["Active", "The fault is there now."],
+  ["Pending", "Seen once and not confirmed yet. It may go away by itself."],
+  ["Stored", "Confirmed earlier. It may or may not still be there."],
+  ["Permanent",
+    "An emissions fault that only the car itself can remove, once its own test passes."],
+  ["History, not tested", "Old or never checked. These do not count as faults."],
+  ["Freeze frame", "The engine's values at the moment a code was set."],
+  ["Readiness",
+    "The car's own emissions self-tests. After a repair they need some driving to finish."],
+  ["Module", "One of the small computers in the car: engine, brakes, airbags and so on."],
+  ["Networks (CAN-C, CAN-IHS)", "The two cable networks the modules sit on: main and comfort."],
+  ["VIN", "The car's 17-character serial number."],
+  ["DID", "The number of one value a module can report. Read with UDS service 0x22."],
+  ["Security Gateway (SGW)",
+    "A lock in 2018 and newer cars. Reading works; it blocks most writes."],
+  ["NRC", "The reason code a module gives when it refuses a request."],
 ];
 
-const STATES = [
-  ["ok", "The module answered with the expected positive response."],
-  ["no response", "Nothing came back: wrong bus, ignition off, or the module does not serve the request."],
-  ["negative", "The module refused (a negative response with an NRC)."],
-  ["malformed", "Something came back that is not a valid response of the expected shape."],
-  ["wrong responder", "A different module answered than the one addressed; the value is discarded."],
-  ["partial", "A capture stopped mid-run; whatever was read is kept and labelled."],
+const RESULTS = [
+  ["Not read", "Nobody asked yet. It says nothing about the car."],
+  ["No answer",
+    "The module stayed silent: ignition off, the other network, or it does not know the question. "
+    + "It does not mean the module is fine."],
+  ["Refused", "The module answered, but declined."],
+  ["Not supported", "The car does not offer this value."],
+  ["Wrong module answered", "The answer came from somewhere else, so it was thrown away."],
+  ["Partial", "Stopped before the end. What was read up to then is kept."],
+];
+
+const COMMANDS = [
+  ["ports, info", "#/settings", "Settings"], ["vin, readiness, dtc, freeze, scan", "#/",
+    "Dashboard"],
+  ["live, watch, monitor", "#/live", "Live"], ["modules, dtc-all, module-map", "#/modules",
+    "Modules"],
+  ["read-did, module-info", "#/dids", "DIDs / module info"], ["capture", "#/capture", "Capture"],
+  ["history, show, vehicles", "#/db", "Database"], ["dump", "#/reports", "Reports"],
+  ["security", "#/security", "Security access"], ["write-did, routine", "#/writes",
+    "Guarded writes"],
 ];
 
 export function render(root) {
-  // Help builds its page by appending, so it must first drop the router's
-  // loading placeholder.
-  clear(root);
-  root.appendChild(h("div.view__head", null,
-    h("div", null, h("h1", { text: "Help" }),
-      h("div.sub", { text: "Every screen maps to a CLI command; the vocabulary is the CLI's, verbatim." }))));
-
-  root.appendChild(card({ eyebrow: "Parity", title: "CLI ↔ screen map", flush: true,
-    body: dataTable({
-      columns: [
-        { key: "0", label: "CLI", mono: true }, { key: "1", label: "Screen", mono: true },
-        { key: "2", label: "What it does" },
-      ],
-      rows: CLI_MAP.map(([cli, screen, what]) => ({ 0: cli, 1: screen, 2: what })), empty: "none",
-    }) }));
-
-  root.appendChild(card({ eyebrow: "Glossary", title: "Protocol terms", flush: true,
-    body: dataTable({
-      columns: [{ key: "0", label: "Term", mono: true }, { key: "1", label: "Meaning" }],
-      rows: GLOSSARY.map(([term, meaning]) => ({ 0: term, 1: meaning })), empty: "none",
-    }) }));
-
-  root.appendChild(card({ eyebrow: "Reading the results", title: "What the statuses mean", flush: true,
-    body: dataTable({
-      columns: [{ key: "0", label: "Status", mono: true }, { key: "1", label: "Meaning" }],
-      rows: STATES.map(([state, meaning]) => ({ 0: state, 1: meaning })), empty: "none",
-    }) }));
-
-  root.appendChild(card({ eyebrow: "Streams", title: "Cancel and Stop",
-    body: h("div", null,
-      h("p.sub", { text: "One owner talks to the adapter at a time. Starting a second bus operation while a stream is running is refused (409 bus_busy) rather than interleaved." }),
-      h("p.sub", { text: "Stop cancels the active job cooperatively — the same points the TUI checks its cancel flag. A partial scan keeps everything it read; a cancelled capture is reported as partial, never as a failure." }),
-      h("p.sub", { text: "A live recording continues until you press Stop, even if you close the tab, so a log is never silently ended. Reconnect to the stream with the same id to resume." })) }));
-
-  return { dispose() {}, resize() {} };
+  const list = (title, labels, rows) => card({ title, flush: true, body: dataTable({ rows,
+    columns: labels.map((label, index) => ({ label, render: (row) => row[index] })) }) });
+  const link = (target, text) => h("a", { href: target, text });
+  mount(root,
+    h("div.view__head", null, h("div", null, h("h1", { text: "Help" }),
+      h("div.sub", { text: "What to open for what, and what the words mean. Nothing here needs "
+        + "the car." }))),
+    list("I want to…", ["Question", "Open", "Then"],
+      TASKS.map(([what, target, name, then]) => [what, link(target, name), then])),
+    card({ title: "Before you start", body: h("ul", null,
+      h("li", { text: "Plug the adapter into the car and this computer, and turn the ignition on." }),
+      h("li", { text: "Close other programs that use the adapter. Only one can talk to the car at "
+        + "a time." }),
+      h("li", { text: "Reading changes nothing in the car. Nothing is cleared or written unless "
+        + "the server was started for writing and you confirm each step." })) }),
+    list("What the words mean", ["Word", "Meaning"], WORDS),
+    list("What a result means", ["Result", "Meaning"], RESULTS),
+    card({ title: "Stopping and recording", body: h("ul", null,
+      h("li", { text: "Stop at the top of the page ends whatever is talking to the car. What was "
+        + "read is kept." }),
+      h("li", { text: "A recording that is saved to the database goes on when you leave Live or "
+        + "close the page, "
+        + "until you press Stop or it reaches its time limit." }),
+      h("li", { text: "Values you only watch stop shortly after you leave Live." })) }),
+    list("Command line and screens", ["Command", "Screen"],
+      COMMANDS.map(([command, target, name]) => [h("code.mono", { text: command }),
+        link(target, name)])));
+  return {};
 }

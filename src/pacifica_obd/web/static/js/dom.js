@@ -57,12 +57,6 @@ function append(node, children) {
   }
 }
 
-export function frag(...children) {
-  const f = document.createDocumentFragment();
-  append(f, children);
-  return f;
-}
-
 export function clear(node) {
   while (node && node.firstChild) node.removeChild(node.firstChild);
   return node;
@@ -77,28 +71,6 @@ export function mount(root, ...children) {
 export function on(node, event, fn, options) {
   node.addEventListener(event, fn, options);
   return node;
-}
-
-export function $ (selector, root = document) { return root.querySelector(selector); }
-export function $$ (selector, root = document) { return [...root.querySelectorAll(selector)]; }
-
-// A tiny keyed-list renderer: reuses existing rows when the key is unchanged.
-export function list(container, items, keyFn, renderFn) {
-  const existing = new Map(
-    [...container.children].filter((c) => c.dataset.key).map((c) => [c.dataset.key, c]),
-  );
-  const next = [];
-  for (const item of items) {
-    const key = String(keyFn(item));
-    let node = existing.get(key);
-    if (node) existing.delete(key);
-    else node = renderFn(item);
-    node.dataset.key = key;
-    next.push(node);
-  }
-  clear(container);
-  for (const node of next) container.appendChild(node);
-  return container;
 }
 
 export function debounce(fn, ms = 200) {

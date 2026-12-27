@@ -1,374 +1,410 @@
-// AI assistant — #/assistant
-//
-// A read-only diagnostics copilot. Tokens stream over SSE; the tool timeline
-// shows each read-only call; the cost meter shows tokens and an estimate. There
-// is no write affordance anywhere on this screen, and the badge says so.
+// AI assistant (#/assistant): questions about the car, answered by the model the user
+// chose from what this tool has read. It has no way to write to the car, and a link or
+// a suggestion only fills in the message: sending is always the user's own click.
 
 import { h, clear, mount, on } from "../dom.js";
-import { api, post, ApiError } from "../api.js";
+import { api } from "../api.js";
 import { postStream } from "../stream.js";
-import { card, pill, banner, toast, modal, untrustedBadge, emptyState, keyValues, checkbox } from "../components.js";
+import {
+  card, pill, banner, toast, modal, untrustedBadge, emptyState, keyValues, checkbox,
+  loadingState, select, verdict, verdictLevel,
+} from "../components.js";
+import { whenOf } from "../format.js";
+import { lastPretrip } from "../vehicle.js";
+import { article, configState, providerShort, savedProviders } from "../ai.js";
 
-const SUGGESTED = [
-  ["Pre-trip health check", "pretrip"],
-  ["Explain the codes on this car", "diagnose"],
-  ["What changed between my last two sessions?", "compare"],
-  ["Write a report for my mechanic", "report"],
+// Each task tells the server which stored data to attach to the question.
+const TASKS = [
+  ["", "General question", ""],
+  ["pretrip", "Is the car all right for a trip?", "Is my car all right for a trip?"],
+  ["diagnose", "Explain the codes on this car",
+    "Explain the trouble codes on my car in plain words."],
+  ["compare", "What changed since the last scan?", "What changed between my last two code scans?"],
+  ["report", "Write a report for my mechanic", "Write a short report for my mechanic."],
 ];
 
-const READ_ONLY_BADGE = "This assistant can read; it cannot write.";
-
 export function render(root, ctx) {
-  const transcript = h("div.transcript", { "aria-live": "polite" });
-  const timeline = h("div.timeline");
-  const meter = h("div.meter");
+  let config = null;
+  let stream = null;
+  let conversation = null;     // the server keeps the history under this id
+  let answer = null;           // {body, foot, text} of the bubble being written
+  let frame = null;
+
+  const settingsLink = (text = "Open Settings") => h("a.btn.btn--sm", { href: "#/settings", text });
   const chipRow = h("div.chips");
   const notice = h("div");
-  let stream = null;
-  let conversation = null;
-  let buffer = "";
-  let frame = null;
-  let stopButton = null;
-  const state = { assistant: null };
+  const transcript = h("div.transcript", { role: "log", "aria-live": "off",
+    "aria-label": "Conversation" });
+  const announce = h("span.sr-only", { role: "status" });
+  const timeline = h("div.timeline");
+  const meter = h("div.meter");
+
+  const taskField = select({ label: "Kind of question", value: "",
+    options: TASKS.map(([value, label]) => ({ value, label })) });
+  const task = taskField.querySelector("select");
+  const inputField = h("div.field", null, h("label",
+    { for: "assistant-message", text: "Your question" }));
+  const input = h("textarea", { id: "assistant-message", class: "composer__input", rows: 3,
+    placeholder: "For example: what does code P0420 mean, and is it urgent?" });
+  inputField.appendChild(input);
+  const toolsField = checkbox({ flush: true,
+    label: "Let it look things up while answering (read-only)" });
+  const tools = toolsField.querySelector("input");
+  const sendButton = h("button.btn.btn--primary", { type: "submit", text: "Send" });
+  const stopButton = h("button.btn.btn--danger", { type: "button", text: "Stop", hidden: true,
+    onClick: stop });
+  const composer = h("form.stack", null, taskField, inputField,
+    h("div.row.row--between", null, toolsField, h("div.row", null,
+      h("button.btn", { type: "button", text: "Show what will be sent", onClick: preview }),
+      stopButton, sendButton)));
 
   mount(root,
-    h("div.view__head", null,
-      h("div", null, h("h1", { text: "Assistant" }),
-        h("div.sub", { text: "A diagnostics copilot over this tool's read-only data. Bring your own key or run a local model." })),
-      h("div.row", null, pill("read-only", "ok"), h("span.sub", { text: READ_ONLY_BADGE }))),
-    chipRow,
-    notice,
-    card({ eyebrow: "Conversation", title: "Ask about this vehicle",
-      actions: h("div.row", null,
-        h("button.btn.btn--sm.btn--ghost", { type: "button", text: "What will be sent", onClick: previewEgress }),
-        stopButton = h("button.btn.btn--sm.btn--danger", { type: "button", text: "Stop", disabled: true, onClick: stop }),
-        h("button.btn.btn--sm", { type: "button", text: "New", onClick: reset })),
-      body: h("div", null, transcript) }),
+    h("div.view__head", null, h("div", null, h("h1", { text: "Assistant" }),
+      h("div.sub", { text: "Ask about your car in your own words. It answers from what this tool "
+        + "has read and saved. It can read; it cannot change anything in the car." }))),
+    chipRow, notice,
+    card({ title: "Conversation", actions: h("button.btn.btn--sm", { type: "button",
+      text: "New conversation", onClick: reset }), body: h("div", null, transcript, announce) }),
+    card({ title: "Ask", body: composer }),
+    card({ title: "Suggestions", body: h("div.chips", null,
+      TASKS.slice(1).map(([value, label, text]) =>
+      h("button.chip", { type: "button", text: label, onClick: () => fill(text, value) }))) }),
     h("div.grid.grid--2", null,
-      card({ eyebrow: "Cost", title: "Token meter", body: meter }),
-      card({ eyebrow: "Tools", title: "Activity (read-only)", body: timeline })),
-    card({ eyebrow: "Start", title: "Suggested starts",
-      body: h("div.chips", null, SUGGESTED.map(([label, task]) =>
-        h("button.chip", { type: "button", text: label,
-          onClick: () => send("", task) }))) }),
-    composer());
+      card({ title: "What it looked up", body: timeline }),
+      card({ title: "Usage and cost", body: meter })));
 
-  timeline.appendChild(emptyState({ icon: "sparkles", title: "No tool calls yet",
-    hint: "Turn on the bounded tool loop and ask a question; every read-only call is listed here." }));
-
-  loadChips();
-  renderMeter(null);
-  renderNotice();
-  showEmptyTranscript();
-
-  // Deterministic deep link for screenshots: ask a question on load.
-  const ask = ctx.params?.get("ask");
-  if (ask) setTimeout(() => send(ask, ctx.params?.get("task") || null), 60);
-
-  return { dispose: stop, resize() {} };
-
-  function composer() {
-    const input = h("textarea.composer__input", { rows: 3, placeholder: "Ask a question about the codes, a module, a DID or your stored sessions…" });
-    const toolsBox = checkbox({ id: "assistant-tools", flush: true,
-      label: "Use the bounded tool loop (opt-in; read-only tools)" });
-    const toolsToggle = toolsBox.querySelector("input");
-    return card({ eyebrow: "Prompt", title: "Message", body: h("div.stack", null,
-      input,
-      h("div.row.row--between", null, toolsBox,
-        h("button.btn.btn--primary", { type: "button", text: "Send", onClick: () => send(input.value, null, toolsToggle.checked) })),
-      h("p.sub", { text: "Vehicle data is fenced as untrusted before it reaches any model." })) });
+  function fill(text, value) {
+    input.value = text;
+    task.value = TASKS.some(([id]) => id === value) ? value : "";
+    input.focus();
   }
 
-  function showEmptyTranscript() {
-    if (transcript.children.length) return;
-    mount(transcript, emptyState({
-      icon: "sparkles", title: "No messages yet",
-      hint: "Ask about the codes, a module or your stored sessions — or start from one of the suggestions below. The assistant can read; it cannot write.",
-    }));
+  function placeholders() {
+    mount(transcript, emptyState({ icon: "sparkles", title: "No messages yet",
+      hint: "Type a question below, or start from a suggestion." }));
+    mount(timeline, emptyState({ icon: "layers", title: "Nothing looked up",
+      hint: "When you let it look things up, every read is listed here." }));
+    renderMeter(null);
   }
 
-  async function loadChips() {
-    clear(chipRow);
-    try {
-      const config = await api.aiConfig();
-      const state = configState(config);
-      const saved = savedProviders(config);
-      const presetLabel = config.preset?.label || null;
-      const model = config.effective_model || config.model || "—";
-      const chips = [
-        `provider: ${presetLabel || config.provider || "none"}`,
-        `model: ${model}`,
-        config.is_local ? "local model" : (config.provider ? "remote model" : "no model"),
-        config.redact_vin ? "VIN redacted" : "VIN visible",
-        config.persist_conversations ? "history saved" : "history off",
-      ];
-      // A saved key is not a configured provider: name the key instead of letting
-      // the "provider: none" chip imply there is nothing to act on.
-      if (state === "key_without_provider" && saved.length) {
-        chips.splice(1, 0, `key saved: ${saved.map((id) => providerShort(config, id)).join(", ")}`);
-      }
-      for (const text of chips) chipRow.appendChild(pill(text, "idle"));
-    } catch {
-      chipRow.appendChild(pill("AI configuration unavailable", "idle"));
+  /* ------------------------------------------------------- configuration */
+
+  async function loadConfig() {
+    try { config = await api.aiConfig(); } catch { config = null; }
+    if (!ctx.alive()) return;
+    if (!config) { mount(chipRow, pill("AI settings unavailable", "idle")); return; }
+    const saved = savedProviders(config).map((id) => providerShort(config, id));
+    mount(chipRow, [
+      config.provider
+        ? `Provider: ${config.preset?.label || providerShort(config, config.provider)}`
+        : "No provider chosen",
+      !config.provider && saved.length ? `Key saved: ${saved.join(", ")}` : null,
+      config.provider ? `Model: ${config.effective_model || config.model || "none"}` : null,
+      config.provider ? (config.is_local ? "Runs on this computer"
+        : "Runs on the provider's servers") : null,
+      config.redact_vin ? "VIN hidden" : "VIN included",
+      config.persist_conversations ? "Conversations saved" : "Conversations not saved",
+    ].filter(Boolean).map((text) => pill(text, "idle")));
+    renderNotice();
+  }
+
+  // Why a question cannot be sent right now, or null. A missing provider is said as
+  // such, instead of letting the request fail on whatever the server checks first.
+  function setupProblem() {
+    if (!config) return null;
+    const state = configState(config);
+    if (state === "key_without_provider") {
+      const provider = config.suggested_provider || savedProviders(config)[0];
+      const label = providerShort(config, provider);
+      const usable = config.model || config.defaults?.models?.[provider];
+      return [`${article(label)} ${label} key is saved, but no provider is chosen.`,
+        usable ? h("button.btn.btn--sm", { type: "button", text: `Use ${label}`,
+          onClick: () => chooseProvider(provider) }) : settingsLink()];
     }
-  }
-
-  // The server sends an explicit `state`; derive it from the payload when talking
-  // to an older server so a saved key is never misreported as "no provider".
-  function configState(config) {
-    if (config.state) return config.state;
-    const saved = savedProviders(config);
-    if (!config.provider) return saved.length ? "key_without_provider" : "unconfigured";
-    if (config.requires_key && !config.keys?.[config.provider]?.configured) {
-      return "provider_without_key";
+    if (config.key_notice && config.requires_key) {
+      return [`The ${providerShort(config, config.provider)} key cannot be used: `
+        + `${config.key_notice}.`, settingsLink("Fix the key")];
     }
-    return "ready";
+    if (state === "provider_without_key") {
+      return [`${providerShort(config, config.provider)} is chosen but has no key.`,
+        settingsLink("Add key")];
+    }
+    if (state === "invalid") {
+      return [`The AI settings are incomplete: `
+        + `${config.state_reason || "open Settings to fix them"}.`, settingsLink()];
+    }
+    if (state === "unconfigured") {
+      return ["The assistant needs a model. Add a provider key, or use a model on this computer.",
+        settingsLink("Set up")];
+    }
+    if (config.force_local_only && !config.is_local) {
+      return ["Only local models are allowed, but the chosen one is remote. Choose a local model or "
+        + "change the setting.", settingsLink()];
+    }
+    return null;
   }
 
-  function savedProviders(config) {
-    if (Array.isArray(config.saved_key_providers)) return config.saved_key_providers;
-    return Object.entries(config.keys || {})
-      .filter(([, info]) => info?.configured)
-      .map(([id]) => id);
-  }
-
-  function providerShort(config, provider) {
-    const label = config?.provider_labels?.[provider] || provider || "provider";
-    return String(label).replace(/\s*\(.*\)\s*$/, "");
-  }
-
-  function article(name) {
-    return /^(LM|LLM|[AEIOU])/i.test(String(name)) ? "An" : "A";
-  }
+  const carDataBlocked = () => Boolean(config?.provider && !config.is_local
+    && !config.send_bus_data_to_remote);
 
   function renderNotice() {
-    clear(notice);
-    api.aiConfig().then((config) => {
-      const state = configState(config);
-      if (state === "key_without_provider") {
-        const provider = config.suggested_provider || savedProviders(config)[0];
-        const label = providerShort(config, provider);
-        // Selecting needs a model; a custom endpoint with no default model is
-        // sent to Settings where the model field lives. An existing saved model
-        // wins over the preset default, matching the server's preserve-nonempty
-        // selection rule.
-        const model = config.model || config.defaults?.models?.[provider] || "";
-        const action = model
-          ? h("button.btn.btn--sm", { type: "button", text: `Use ${label}`,
-              onClick: () => selectSavedProvider(config, provider) })
-          : h("a.btn.btn--sm", { href: "#/settings", text: "Open Settings" });
-        notice.appendChild(banner(
-          `${article(label)} ${label} key is saved, but no provider is selected — Use ${label}.`,
-          "warn", action));
-        return;
-      }
-      if (state === "provider_without_key") {
-        const label = providerShort(config, config.provider);
-        notice.appendChild(banner(`${label} is selected but has no key — add one.`, "warn",
-          h("a.btn.btn--sm", { href: "#/settings", text: "Add key" })));
-        return;
-      }
-      if (state === "invalid") {
-        notice.appendChild(banner(
-          `The AI configuration is incomplete — ${config.state_reason || "open Settings to fix it"}.`,
-          "warn", h("a.btn.btn--sm", { href: "#/settings", text: "Open Settings" })));
-        return;
-      }
-      if (state === "unconfigured") {
-        notice.appendChild(banner("No provider is configured. Open Settings → AI to add a key or point at a local model.", "warn",
-          h("a.btn.btn--sm", { href: "#/settings", text: "Open Settings" })));
-        return;
-      }
-      // Ready, but two policy facts can still stop a request: local-only mode
-      // refuses a remote provider outright, and remote tasks need consent.
-      if (config.force_local_only && !config.is_local) {
-        notice.appendChild(banner("Local models only is on: this remote provider will be refused. Choose a local model or turn the setting off.", "warn",
-          h("a.btn.btn--sm", { href: "#/settings", text: "Open Settings" })));
-      } else if (!config.is_local && !config.send_bus_data_to_remote) {
-        notice.appendChild(banner("Remote model: enable 'send bus data to a remote model' before a task can attach vehicle data.", "info",
-          h("a.btn.btn--sm", { href: "#/settings", text: "Open Settings" })));
-      }
-    }).catch(() => {});
+    const problem = setupProblem();
+    if (problem) mount(notice, banner(problem[0], "warn", problem[1]));
+    else if (carDataBlocked()) {
+      mount(notice,
+        banner("The assistant does not see your car's data: sending it to a remote model is "
+        + "off. General questions work.", "info", settingsLink("Change")));
+    } else clear(notice);
   }
 
-  async function selectSavedProvider(config, provider) {
+  async function chooseProvider(provider) {
     try {
-      // Only the id: the server fills preset defaults and preserves any model or
-      // base URL already saved, so a redacted display value is never written back.
+      // Only the id: the server keeps the model and address already saved, so a
+      // redacted display value is never written back.
       const updated = await api.aiSelectProvider(provider);
-      const label = providerShort(config, provider);
-      // An environment override can keep another provider effective; say so
-      // instead of claiming the click took effect.
-      if (updated && updated.provider && updated.provider !== provider) {
-        toast(`Saved ${label}; ${providerShort(updated, updated.provider)} is set by the environment`, "warn", 0);
-      } else {
-        toast(`${label} selected`);
-      }
-      loadChips();
-      renderNotice();
-    } catch (error) { showError(error); }
+      if (updated?.provider && updated.provider !== provider) {
+        toast(`Saved, but ${providerShort(updated, updated.provider)} is set by the environment`,
+          "warn", 0);
+      } else toast(`${providerShort(config, provider)} chosen`);
+      loadConfig();
+    } catch (error) { toast(error.message, "err", 0); }
   }
 
-  function bubble(role) {
-    const body = h("div.bubble__body");
-    const node = h("div", { class: `bubble bubble--${role}` },
-      h("div.bubble__role", { text: role === "user" ? "You" : "Assistant" }), body);
-    transcript.appendChild(node);
+  /* ---------------------------------------------------------------- turn */
+
+  function bubble(role, text = "") {
+    const body = h("div.bubble__body", { text });
+    const foot = h("div.sub");
+    transcript.querySelector(".empty")?.remove();
+    transcript.appendChild(h("div", { class: `bubble bubble--${role}` },
+      h("div.bubble__role", { text: role === "user" ? "You" : "Assistant" }), body, foot));
     transcript.scrollTop = transcript.scrollHeight;
-    return body;
+    return { body, foot, text: "" };
   }
 
-  function flush() {
-    frame = null;
-    const target = state.assistant;
-    if (target) {
-      target.textContent = buffer;
-      transcript.scrollTop = transcript.scrollHeight;
+  // The request as it stands in the form; the preview and Send use the same one.
+  async function request() {
+    const kind = task.value;
+    const body = { message: input.value.trim(), tools: tools.checked,
+      conversation_id: conversation };
+    if (kind === "compare") {
+      const { rows } = await api.dbTable("sessions", { limit: 200, order: "id", dir: "desc" });
+      const scans = rows.filter((row) => (row.read_codes === undefined
+        ? /^(dtc-all|capture|dump)$/.test(row.command) : row.read_codes));
+      if (scans.length < 2) throw new Error("There are not two saved code scans to compare yet.");
+      body.b = scans[0].id;
+      body.a = scans[1].id;
     }
+    if (kind === "pretrip" && lastPretrip.checks) body.checks = lastPretrip.checks;
+    return { kind, body };
   }
 
-  function send(text, task, tools = false) {
-    if (stream) { toast("A turn is already running", "warn"); return; }
-    // Only the placeholder is cleared: a running conversation accumulates.
-    if (transcript.querySelector(".empty")) clear(transcript);
-    if (text) bubble("user").textContent = text;
-    const assistant = bubble("assistant");
-    state.assistant = assistant;
-    buffer = "";
-    clear(timeline);
-    startButtonState(true);
-    const payload = text ? { message: text, tools } : { tools };
-    const path = task ? `/api/ai/tasks/${task}` : "/api/ai/chat";
-    // `collect=1` is a non-streaming drain of the same engine, used by headless
-    // screenshot automation (a streaming fetch body is not pumped under
-    // `--virtual-time-budget`). The live UI always streams.
-    if (ctx.params?.get("collect") === "1") {
-      post(`${path}?collect=1`, payload).then((result) => {
-        for (const item of result.events || []) handleEvent(item.event, item.data);
-        stream = null;
-        startButtonState(false);
-        flushNow();
-      }).catch((error) => { showError(error); startButtonState(false); });
+  on(composer, "submit", async (event) => {
+    event.preventDefault();
+    if (stream || sendButton.disabled) return;
+    if (!input.value.trim()) { toast("Type a question first", "warn"); input.focus(); return; }
+    const problem = setupProblem();
+    if (problem) { renderNotice(); toast(problem[0], "warn"); return; }
+    if (carDataBlocked() && (task.value || tools.checked)) {
+      toast("This needs your car's data, and sending that to a remote model is off in Settings.",
+        "warn", 8000);
       return;
     }
-    stream = postStream(path, payload, {
-      onEvent: (event, data) => handleEvent(event, data),
-      onError: (error) => { showError(error); },
-      onClose: () => { stream = null; startButtonState(false); flushNow(); },
+    sendButton.disabled = true;
+    let prepared;
+    try { prepared = await request(); }
+    catch (error) { toast(error.message, "err"); sendButton.disabled = false; return; }
+    if (!ctx.alive()) return;
+    const { kind, body } = prepared;
+    bubble("user", body.message);
+    answer = bubble("assistant");
+    mount(answer.body, loadingState("Thinking…"));
+    input.value = "";
+    task.value = "";
+    clear(timeline);
+    stopButton.hidden = false;
+    stream = postStream(kind ? `/api/ai/tasks/${kind}` : "/api/ai/chat", body, {
+      onEvent: handleEvent, onError: fail, onClose: finish,
     });
+  });
+  on(input, "keydown", (event) => {
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) composer.requestSubmit();
+  });
+
+  const nearEnd = () => transcript.scrollHeight - transcript.scrollTop
+    - transcript.clientHeight < 80;
+  // Follow the text while it grows, unless the user has scrolled up to read.
+  function grow(change) {
+    const pinned = nearEnd();
+    change();
+    if (pinned) transcript.scrollTop = transcript.scrollHeight;
   }
+
+  const remark = (node) => grow(() => answer.foot.appendChild(node));
+  const note = (text) => remark(h("div", { text }));
 
   function handleEvent(event, data) {
     if (event === "meta") {
-      conversation = data.conversation_id;
-      clear(timeline);
-      timeline.appendChild(h("div.sub", { text: `context: ${data.context} · tools: ${data.tools ? "on" : "off"} · ${data.redact_vin ? "VIN redacted" : "VIN visible"}` }));
+      conversation = data.conversation_id || conversation;
+      const used = data.evidence;
+      note(used?.session_id
+        ? `Based on the codes read on ${whenOf(used.started_at)} (session #${used.session_id})`
+        : data.context === "withheld" ? "Answered without your car's data"
+          : "No saved code scan was available");
+      if (data.conversation_reset) {
+        note("The earlier conversation is no longer kept, so this answer starts a new one.");
+      }
+      if (data.history_withheld) {
+        note("Your earlier messages were not sent: they contain car data, and sending that to a "
+          + "remote model is off.");
+      }
+      if (data.key_notice) note(`About your key: ${data.key_notice}.`);
+      renderChecked(data.verdict, data.safety_flags || []);
     } else if (event === "token") {
-      buffer += data.text || "";
-      if (!frame) frame = setTimeout(flush, 16);
+      answer.text += data.text || "";
+      frame ||= setTimeout(flush, 16);
     } else if (event === "tool_call") {
-      timeline.appendChild(h("div.tool", null,
-        h("span.mono", { text: data.name }), " ",
+      timeline.appendChild(h("div.tool", null, h("span.mono", { text: data.name }), " ",
         h("span.sub.mono", { text: JSON.stringify(data.args || {}) })));
     } else if (event === "tool_result") {
-      const host = timeline.querySelector(".tool:last-child");
-      const line = h("div.tool__result", null,
-        h("span.sub", { text: data.summary || "" }), " ", untrustedBadge());
-      (host || timeline).appendChild(line);
+      (timeline.lastElementChild || timeline).appendChild(h("div.tool__result", null,
+        h("span.sub", { text: data.summary || "" }), " ", untrustedBadge()));
     } else if (event === "usage") {
       renderMeter(data);
     } else if (event === "warning") {
-      notice.appendChild(banner(data.message || data.code, "warn"));
+      if (data.code === "verdict_conflict") {
+        remark(banner("This answer sounds more reassuring than the check. Go by "
+          + "the check's own result and warnings above, not by the answer.", "warn"));
+      } else if (data.code !== "invalid_citations") note(data.message || data.code);
     } else if (event === "error") {
-      showError(data);
+      fail(data);
     } else if (event === "done") {
-      renderMeter(data);
-      if (data.invalid_citations && data.invalid_citations.length) {
-        notice.appendChild(banner(`The model cited evidence that was not attached: ${data.invalid_citations.join(", ")}`, "warn"));
+      if (data.total_tokens !== undefined) renderMeter(data);
+      if (data.finish_reason === "length") {
+        note("This answer was cut off at the length limit. Ask it to continue, or raise the limit "
+          + "in Settings.");
+      } else if (data.truncated && !answer.failed) note("This answer is not complete.");
+      if (data.invalid_citations?.length) {
+        note(`It referred to evidence it was not given (${data.invalid_citations.join(", ")}). `
+          + `Check this answer.`);
       }
     }
   }
 
-  function renderMeter(usage) {
-    clear(meter);
-    if (!usage) {
-      mount(meter, emptyState({ icon: "gauge", title: "No usage yet",
-        hint: "Token counts and an estimated cost appear after the first answer." }));
-      return;
-    }
-    meter.appendChild(keyValues([
-      ["Input tokens", usage.input_tokens], ["Output tokens", usage.output_tokens],
-      ["Total", usage.total_tokens],
-      ["Est. USD", typeof usage.usd_estimate === "number" ? usage.usd_estimate.toFixed(4) : "—"],
-      ["Requests", usage.requests],
-    ]));
-    meter.appendChild(h("p.sub", { text: "An estimate, not a bill. Local models are free." }));
+  // Worked out by this tool, not by the model, so it stands above the answer.
+  function renderChecked(result, flags) {
+    if (!result && !flags.length) return;
+    const [kind, word] = result ? verdictLevel(result.level) : ["warn", "Check these first"];
+    const missing = result?.missing || [];
+    grow(() => answer.body.before(verdict({ kind, word, eyebrow: "Worked out by this tool, not by the AI",
+      reasons: [...new Set([...(result?.reasons || []), ...flags])],
+      meta: missing.length ? `Not checked: ${missing.join("; ")}` : null })));
   }
 
-  function showError(error) {
-    let code = error instanceof ApiError ? error.code : error?.code;
-    let message = error instanceof ApiError ? `${error.code}: ${error.message}`
-      : (error?.message || String(error));
-    let retry = error?.detail?.retry_after_s || error?.retry_after_s;
-    // postStream surfaces a non-2xx body as a plain Error whose message is the
-    // raw error envelope; decode it so a no_key/no_provider failure is recognised.
-    if (!code && typeof message === "string" && message.trim().startsWith("{")) {
-      try {
-        const parsed = JSON.parse(message);
-        if (parsed && parsed.error) {
-          code = parsed.error.code;
-          message = `${parsed.error.code}: ${parsed.error.message}`;
-          retry = parsed.error.detail?.retry_after_s || retry;
-        }
-      } catch { /* not an envelope: keep the raw text */ }
-    }
-    // A missing provider or key is a setup problem, not a failure of this turn:
-    // point at Settings instead of leaving a bare error with no next step.
-    const needsSetup = code === "no_key" || code === "no_provider";
-    const text = retry ? `${message} (retry in ${retry}s)` : message;
-    notice.appendChild(banner(text, needsSetup ? "warn" : "err",
-      needsSetup ? h("a.btn.btn--sm", { href: "#/settings", text: "Open Settings" }) : null));
-    toast(text, needsSetup ? "warn" : "err", 0);
+  function flush() {
+    clearTimeout(frame);
+    frame = null;
+    if (!answer) return;
+    grow(() => { answer.body.textContent = answer.text; });
   }
 
-  function startButtonState(running) {
-    if (stopButton) stopButton.disabled = !running;
+  // The failure is shown where the answer would have been, with the way to fix it.
+  function fail(error) {
+    if (!answer) return;
+    const wait = error.detail?.retry_after_s || error.retry_after_s;
+    const setup = ["no_key", "no_provider", "key_for_other_address", "endpoint_not_saved",
+      "remote_context_not_allowed",
+      "local_only"].includes(error.code);
+    answer.failed = true;
+    answer.foot.appendChild(banner(`${error.message || error.code}${wait ? ` Try again in ${wait} s.` : ""}`,
+      setup || error.code === "nothing_to_compare" ? "warn" : "err", setup ? settingsLink()
+        : null));
+    transcript.scrollTop = transcript.scrollHeight;
+  }
+
+  function finish() {
+    if (!answer) return;
+    flush();
+    if (!answer.text) answer.body.textContent = answer.failed ? "No answer."
+      : "The model sent an empty answer.";
+    announce.textContent = answer.failed ? "The assistant could not answer."
+      : "The assistant has answered.";
+    answer = null;
+    stream = null;
+    stopButton.hidden = true;
+    sendButton.disabled = false;
+    if (!timeline.children.length) mount(timeline, h("p.sub",
+      { text: "Nothing was looked up for this answer." }));
   }
 
   function stop() {
-    if (stream) { stream.close(); stream = null; toast("Stopped", "warn"); }
-    startButtonState(false);
+    if (!stream) return;
+    stream.close();
+    note("Stopped.");
+    answer.failed = !answer.text;
+    finish();
   }
 
   function reset() {
     stop();
-    clear(transcript); clear(timeline); clear(notice);
     conversation = null;
-    renderMeter(null);
-    showEmptyTranscript();
+    placeholders();
+    input.focus();
   }
 
-  function flushNow() {
-    if (frame) { clearTimeout(frame); frame = null; }
-    flush();
+  function renderMeter(usage) {
+    mount(meter, usage ? h("div", null, keyValues([
+      ["Words sent (input tokens)", usage.input_tokens],
+        ["Words received (output tokens)", usage.output_tokens],
+      ["Estimated cost", typeof usage.usd_estimate === "number"
+        ? `$${usage.usd_estimate.toFixed(4)}` : "unknown"],
+      ["Requests", usage.requests],
+    ]), h("p.sub", { text: "An estimate, not a bill. Unknown means there is no price on file "
+      + "for this model." }))
+      : emptyState({ icon: "gauge", title: "Nothing used yet",
+        hint: "The size and estimated cost of each answer appear here." }));
   }
 
-  async function previewEgress() {
+  async function preview() {
     try {
-      const preview = await api.aiWhatWillBeSent("(next message)");
-      const body = h("div", null,
+      const { kind, body } = await request();
+      const sent = await api.aiWhatWillBeSent({ message: body.message, task: kind,
+        tools: body.tools ? 1 : 0, conversation_id: conversation, a: body.a, b: body.b });
+      const block = (title, text) => [h("h3", { text: title }), h("pre.code-block", { text })];
+      const names = (sent.tools || []).map((item) => item.name
+        || item.function?.name).filter(Boolean);
+      modal({ title: "What will be sent", content: h("div", null,
         keyValues([
-          ["Provider", preview.provider_label || preview.provider],
-          ["Model", preview.model], ["Local", preview.local ? "yes" : "no"],
-          ["VIN redaction", preview.redact_vin ? "on" : "off"],
-          ["Remote bus data", preview.send_bus_data_to_remote ? "allowed" : "off"],
+          ["To", `${sent.provider_label || sent.provider || "no provider chosen"}${sent.local ? " (this computer)" : ""}`],
+          ["Model", sent.model || "—"], ["VIN", sent.redact_vin ? "hidden" : "included"],
         ], { sans: true }),
-        h("div.eyebrow", { text: "system prompt" }),
-        h("pre.code-block", { text: preview.system }),
-        h("div.eyebrow", { text: "user message" }),
-        h("pre.code-block", { text: preview.user }),
-        h("p.sub", { text: `${(preview.tools || []).length} read-only tool schemas are attached. Tool results are fetched later.` }));
-      modal({ title: "What will be sent", content: body });
-    } catch (error) { showError(error); }
+        sent.problem ? banner(`This would fail now: ${sent.problem}`, "warn") : null,
+        body.checks ? h("p.sub", { text: "The results of the check you ran on the Dashboard are "
+          + "sent too." }) : null,
+        block("Your question", sent.user || "(empty)"),
+        block("Car data", sent.context_pack
+          || (sent.context_withheld ? "None: sending car data to a remote model is off."
+            : "None.")),
+        sent.history_withheld ? h("p.sub", { text: "The earlier messages are not sent: they "
+          + "contain car data." })
+          : sent.history_messages ? h("p.sub", { text: `${sent.history_messages} earlier messages `
+            + "of this conversation are sent too." }) : null,
+        block("Instructions to the model", sent.system || ""),
+        sent.messages?.length ? h("details.module", null,
+          h("summary", null, h("span", { text: "The exact messages" })),
+          h("div.module-body", null, h("pre.code-block", { text: sent.messages
+            .map((item) => `[${item.role}]\n${item.content}`).join("\n\n") }))) : null,
+        h("p.sub", { text: body.tools
+          ? `It may also look things up while answering, using ${names.length} read-only tools: `
+          + `${names.join(", ")}.`
+          : "It cannot look anything else up: that option is off." })) });
+    } catch (error) { toast(error.message, "err"); }
   }
+
+  placeholders();
+  loadConfig();
+  const ask = ctx.params.get("ask");
+  if (ask) fill(ask, ctx.params.get("task") || "");
+
+  return { dispose() { clearTimeout(frame); stream?.close(); } };
 }

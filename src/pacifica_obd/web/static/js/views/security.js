@@ -1,213 +1,148 @@
-// Security (0x27) — #/security
-//
-// Explain → read seed → preview the key (wire bytes shown) → typed confirm →
-// send. The server holds one seed under a 30 s lease; the page never causes a
-// second seed request unless the operator turned on strict seed re-read.
+// Security access, UDS 0x27 (#/security): choose the algorithm offline, preview the
+// key against a real seed, then send that key after a typed confirmation.
+// The server holds the previewed seed for a short time; this page never asks for a
+// second one by itself, and a link can fill in the form but never start a step.
 
-import { h, mount, on } from "../dom.js";
-import { api, ApiError } from "../api.js";
+import { h, mount } from "../dom.js";
+import { api } from "../api.js";
 import {
-  card, pill, banner, errorState, toast, dataTable, typedConfirm, field, keyValues, loadingState,
+  card, pill, banner, errorState, dataTable, field, keyValues, loadingState,
 } from "../components.js";
+import { confirmSend, outcomeCard } from "../outcome.js";
+import { targetPicker } from "../target.js";
 
-const NUM = (value) => (value === null || value === undefined ? "—" : String(value));
+const NOTICE = "Experimental: unlock-then-write follows the UDS standard but has not been "
+  + "verified on a vehicle.";
 
 export function render(root, ctx) {
-  const params = ctx.params || new URLSearchParams();
-  const [health, status] = [ctx.status?.health, ctx.status?.status];
-  const writesEnabled = health ? !health.read_only : false;
-
-  const hold = {
-    explain: h("p.sub", { text: "Offline: picks the algorithm for this target from the bundled selector table. Reads nothing from the vehicle." }),
-    seed: h("p.sub", { text: "Reads the seed (0x27 <level>): a session request and the seed request go to the module. No key is sent." }),
-    preview: h("p.sub", { text: "Reads the seed, computes the key and shows the exact wire bytes. Still nothing sent." }),
-    result: h("p.sub", { text: "The reviewed key is sent here, after a typed confirmation." }),
+  const { params } = ctx;
+  const writesEnabled = ctx.status?.health?.read_only === false;
+  const picker = targetPicker(ctx, { module: params.get("module") || "", bus: params.get("bus") });
+  const input = (label, value, options = {}) => {
+    const node = field({ label, value, mono: true, ...options });
+    return { node, get: () => node.querySelector("input").value.trim() };
   };
+  const level = input("Level (odd number)", params.get("level") || "1", { type: "number" });
+  const device = input("Device ID (optional)", params.get("device_id") || "",
+    { placeholder: "e.g. 11871" });
+  const variant = input("Variant (optional)", params.get("variant") || "",
+    { placeholder: "e.g. 64" });
+  const supplier = input("Supplier (optional)", params.get("supplier") || "",
+    { placeholder: "e.g. 00C3" });
+  const timeout = input("Timeout (ms)", params.get("timeout_ms") || "100", { type: "number" });
 
-  const fields = {
-    module: input("module", "Module request ID", "744", params.get("module") || "744"),
-    level: input("level", "Level (odd)", "1", params.get("level") || "1", "number"),
-    device: input("device-id", "Device ID (optional)", "11871", params.get("device_id") || ""),
-    variant: input("variant", "Variant (optional)", "64",
-      params.has("variant") ? (params.get("variant") || "") : "64"),
-    supplier: input("supplier", "Supplier (optional)", "00C3", params.get("supplier") || ""),
-    timeout: input("timeout", "Timeout (ms)", "100", params.get("timeout_ms") || "100", "number"),
-  };
+  const hint = (text) => h("div", null, h("p.sub", { text }));
+  const explainBox = hint("Works without the car. Shows which algorithm the bundled table gives "
+    + "for this module.");
+  const seedBox = hint("Asks the module for its challenge (the seed). No key is sent.");
+  const previewBox = hint("Reads the seed, computes the key and shows the exact bytes. The key is "
+    + "not sent.");
+  const resultBox = hint(writesEnabled
+    ? "The result appears here after you confirm a previewed key."
+    : "This server is read-only, so a key cannot be sent.");
+  const step = (text, onClick) => h("button.btn.btn--sm", { type: "button", text, onClick });
 
-  const head = h("div.view__head", null,
-    h("div", null, h("h1", { text: "Security access 0x27" }),
-      h("div.sub", { text: "One seed, held under a short lease; a key is computed and shown before it is sent. A wrong key can lock a module." })));
+  mount(root,
+    h("div.view__head", null, h("div", null, h("h1", { text: "Security access (0x27)" }),
+      h("div.sub", { text: "Unlocks a module so that a protected value can be written. A wrong "
+        + "key can lock the module for some time." }))),
+    banner(writesEnabled ? NOTICE
+      : `${NOTICE} This server is read-only: everything except sending works.`,
+      writesEnabled ? "warn" : "info"),
+    card({ title: "1. Choose the module and its algorithm", actions: step("Explain", explain),
+      body: h("div.stack", null, h("div.grid.grid--form", null, picker.fields, level.node,
+        device.node, variant.node, supplier.node, timeout.node), explainBox) }),
+    card({ title: "2. Read the seed (optional)", actions: step("Read seed", readSeed),
+      body: seedBox }),
+    card({ title: "3. Preview the key", actions: step("Preview key", preview), body: previewBox }),
+    card({ title: "4. Send the key", body: resultBox }));
 
-  mount(root, head,
-    banner(writesEnabled
-      ? "Writes enabled. Explain and seed are always read-only; the send step needs a typed confirmation."
-      : "Read-only: explain and seed work; the send step is disabled on this server.", writesEnabled ? "warn" : "info"),
-    card({ eyebrow: "Target", title: "Explain the algorithm choice (offline)", actions:
-      h("button.btn.btn--sm", { type: "button", text: "Explain", onClick: explain }),
-      body: h("div.stack", null, form(Object.values(fields)), hold.explain) }),
-    card({ eyebrow: "Read", title: "Read the seed (no key is sent)", actions:
-      h("button.btn.btn--sm", { type: "button", text: "Read seed", onClick: readSeed }),
-      body: hold.seed }),
-    card({ eyebrow: "Review", title: "Compute the key and show the wire bytes", actions:
-      h("button.btn.btn--sm", { type: "button", text: "Preview key", onClick: preview }),
-      body: hold.preview }),
-    card({ eyebrow: "Send", title: "Send the reviewed key", body: hold.result }));
-
-  if (params.get("auto") === "explain") explain();
-  if (params.get("auto") === "preview") preview();
-
-  return { dispose() {}, resize() {} };
-
-  /* ---------------------------------------------------------------- forms */
-  function form(entries) {
-    return h("div.grid.grid--form", null, entries.map((field) => field.node));
-  }
-
-  function input(id, label, placeholder, value, type = "text") {
-    const node = field({ id: `sec-${id}`, label, value: value || "", placeholder, mono: true, type });
-    return { id, node, get: () => node.querySelector("input").value.trim() };
-  }
-
-  function target() {
-    const body = {
-      module: fields.module.get(),
-      level: Number(fields.level.get() || "1"),
-      bus: status?.bus || "can-c",
-      timeout_ms: Number(fields.timeout.get() || "100"),
-    };
-    const device = fields.device.get();
-    const variant = fields.variant.get();
-    const supplier = fields.supplier.get();
-    if (device) body.device_id = device;
-    if (variant) body.variant_id = variant;
-    if (supplier) body.supplier = supplier;
+  function target({ offline = false } = {}) {
+    const { module, bus } = picker.require();
+    const body = { module, level: Number(level.get() || "1") };
+    if (!offline) Object.assign(body, { bus, timeout_ms: Number(timeout.get() || "100") });
+    if (device.get()) body.device_id = device.get();
+    if (variant.get()) body.variant_id = variant.get();
+    if (supplier.get()) body.supplier = supplier.get();
     return body;
   }
 
-  function note(holder, node) { mount(holder, node); }
-
-  /* ------------------------------------------------------------- explain */
-  async function explain() {
-    note(hold.explain, loadingState("Explaining the algorithm choice…"));
+  async function show(box, text, call, view) {
+    mount(box, loadingState(text));
     try {
-      const body = target();
-      delete body.bus;
-      delete body.timeout_ms;
-      const info = await api.securityExplain(body);
-      note(hold.explain, explainCard(info));
-    } catch (error) { note(hold.explain, errorState(error, { onRetry: explain })); }
+      const result = await call();
+      if (ctx.alive()) mount(box, view(result));
+    } catch (error) { if (ctx.alive()) mount(box, errorState(error)); }
+  }
+
+  function explain() {
+    return show(explainBox, "Looking up the algorithm…",
+      async () => api.securityExplain(target({ offline: true })), explainCard);
   }
 
   function explainCard(info) {
-    const status = info.status;
-    if (status === "resolved") {
-      return h("div", null,
-        pill("resolved", "ok"),
-        keyValues([
-          ["ECU", info.ecu], ["Request ID", info.request_id], ["Algorithm", info.algorithm],
-        ]));
+    const ignored = info.ignored_ids?.length
+      ? banner(`Not used for the choice, because the table does not know them: `
+      + `${info.ignored_ids.join(", ")}.`, "warn")
+      : null;
+    if (info.status === "resolved") {
+      return h("div.stack", null, ignored, h("div.row", null, pill("resolved", "ok")),
+        keyValues([["Module", info.ecu], ["Request ID", info.request_id],
+          ["Algorithm", info.algorithm]]));
     }
-    const rows = (info.candidates || []).map((candidate) => ({
-      algorithm: candidate.algorithm,
-      selectors: (candidate.selectors || []).map((s) => `${s.field}=${s.value}`).join(", "),
-    }));
-    return h("div", null,
-      pill(status, "warn"),
-      h("p.sub", { text: info.reason || "no single algorithm could be chosen" }),
-      rows.length ? dataTable({
-        columns: [{ key: "algorithm", label: "Candidate algorithm", mono: true },
-                  { key: "selectors", label: "Selectors", mono: true }],
-        rows, empty: "no candidates",
-      }) : null,
-      h("p.sub", { text: "Refusing: no key is computed or sent while the choice is unresolved." }));
+    const candidates = (info.candidates || []).map((item) => ({ algorithm: item.algorithm,
+      selectors: (item.selectors || []).map((one) => `${one.field}=${one.value}`).join(", ") }));
+    return h("div.stack", null, ignored,
+      banner(`${reasonOf(info)}. No key is computed until exactly one algorithm fits.`, "warn"),
+      candidates.length ? dataTable({ rows: candidates, columns: [
+        { key: "algorithm", label: "Possible algorithm", mono: true },
+        { key: "selectors", label: "Applies when", mono: true }] }) : null);
   }
 
-  /* ---------------------------------------------------------------- seed */
-  async function readSeed() {
-    note(hold.seed, loadingState("Reading the seed (no key is sent)…"));
-    try {
-      const result = await api.securitySeed(target());
-      note(hold.seed, resultCard(result));
-    } catch (error) { note(hold.seed, errorState(error, { onRetry: readSeed })); }
+  // The reason names command-line options; here they are the fields above.
+  function reasonOf(info) {
+    const text = (info.reason || "No single algorithm fits this module").replace(/ \(--[a-z-]+\)/g, "");
+    return text.charAt(0).toUpperCase() + text.slice(1);
   }
 
-  /* ------------------------------------------------------------- preview */
-  async function preview() {
-    note(hold.preview, loadingState("Reading the seed and computing the key…"));
-    try {
-      const result = await api.securityPreview(target());
-      note(hold.preview, previewCard(result));
-    } catch (error) { note(hold.preview, errorState(error, { onRetry: preview })); }
+  function readSeed() {
+    return show(seedBox, "Asking for the seed…", async () => api.securitySeed(target()), (result) =>
+      (result.status === "ok" ? keyValues([["Module", result.module], ["Seed", result.seed],
+        ["Raw reply", result.raw]]) : outcomeCard(result)));
+  }
+
+  function preview() {
+    return show(previewBox, "Reading the seed and computing the key…",
+      async () => api.securityPreview(target()), previewCard);
   }
 
   function previewCard(result) {
-    if (!result.confirm_token) return explainCard(result);
-    const send = h("button.btn.btn--danger", {
-      type: "button", text: "Confirm and send", disabled: !writesEnabled ? true : undefined,
-      onClick: () => ask(result),
-    });
-    return h("div.stack", null,
-      pill(result.status, "warn"),
-      keyValues([
-        ["Algorithm", result.algorithm], ["Seed", result.seed], ["Key", result.key],
-      ]),
-      h("div.wirerequest", null,
-        h("div.eyebrow", { text: "exact wire request (nothing sent yet)" }),
-        h("code.mono.code-line", { text: result.request })),
-      h("p.sub", { text: `Token expires in ${result.expires_in_s || 30}s; the seed is held, not re-read.` }),
-      h("div.row", null, send,
-        h("button.btn.btn--ghost.btn--sm", { type: "button", text: "Re-read seed",
-          onClick: readSeed })));
-  }
-
-  function ask(result) {
-    typedConfirm({
-      title: "Send the reviewed key?",
-      request: result.request,
-      module: result.module,
-      warning: "A wrong key can lock the ECU. The Security Gateway usually blocks writes on 2018+ vehicles.",
-      hint: result.strict
-        ? `Type ${result.module} to send the key that was previewed. The seed is re-read first; if it changed, nothing is sent.`
-        : `Type ${result.module} to send the key that was previewed. The held seed is not re-read — a wrong key can lock a module.`,
-      onConfirm: (close) => { close(); send(result); },
-    });
-  }
-
-  async function send(result) {
-    note(hold.result, loadingState("Sending the reviewed key…"));
-    try {
-      const response = await api.securityUnlock({
-        confirm_token: result.confirm_token, acknowledgement: result.module,
-      });
-      note(hold.result, unlockCard(response));
-      toast(response.unlocked ? "Security access granted" : `Key result: ${response.status}`,
-        response.unlocked ? "ok" : "warn");
-    } catch (error) {
-      const message = error instanceof ApiError ? `${error.code}: ${error.message}` : String(error);
-      note(hold.result, errorState(error));
-      toast(message, "err", 0);
+    if (!result.confirm_token) {
+      return result.status === "ambiguous" || result.candidates?.length || !result.module
+        ? explainCard(result) : outcomeCard(result);
     }
+    return h("div.stack", null,
+      keyValues([["Algorithm", result.algorithm], ["Seed", result.seed], ["Key", result.key]]),
+      h("div.wirerequest", null, h("div.eyebrow", { text: "Exact request, not sent yet" }),
+        h("code.mono.code-line", { text: result.request })),
+      writesEnabled ? confirmSend(ctx, result, { seconds: 30, onSend: () => send(result),
+        title: "Send this key?",
+        warning: "A wrong key can lock the module. On 2018 and newer cars the Security Gateway "
+          + "usually blocks this.",
+        hint: `Type ${result.module} to send the key you previewed.` }) : null);
   }
 
-  function unlockCard(result) {
-    const ok = result.unlocked === true;
-    return h("div", null,
-      pill(result.status, ok ? "ok" : "warn"),
-      keyValues([
-        ["Module", result.module], ["Level", result.level], ["Unlocked", ok ? "yes" : "no"],
-        ["Seed now", result.seed], ["Raw", result.raw],
-        ["Strict re-read", result.re_read ? "yes" : "no"],
-      ]),
-      !ok && result.sent ? h("p.sub", { text: "The key was refused. The module is not left unlocked." }) : null);
+  function send(result) {
+    return show(resultBox, "Sending the key…", async () => api.securityUnlock({
+      confirm_token: result.confirm_token, acknowledgement: result.module }), (response) =>
+      h("div.stack", null, outcomeCard(response, [["Level", response.level]]),
+        response.unlocked && response.hold_remaining_s ? h("p.sub", null,
+          `It stays unlocked for about ${Math.round(response.hold_remaining_s)} s, as long as `
+            + `only this `
+          + "module is used. ",
+          h("a", { href: `#/writes?module=${response.module}&bus=${response.bus}`,
+            text: "Go to Guarded writes" })) : null));
   }
 
-  // The seed-only card: no key was computed, so none is claimed.
-  function resultCard(result) {
-    return h("div", null,
-      pill(result.status, result.status === "ok" || result.status === "no_key_provider" ? "warn" : "crit"),
-      keyValues([
-        ["Module", result.module], ["Seed", result.seed], ["Raw", result.raw],
-        ["Note", "seed dumped only; no key was computed or sent"],
-      ]));
-  }
+  return {};
 }

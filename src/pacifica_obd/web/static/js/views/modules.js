@@ -1,336 +1,340 @@
-// Modules & DTCs (#/modules) — discovery, the module tree, all-module DTCs and
-// the offline module map. Reads only: no clear-DTC affordance exists here.
+// Modules & codes (#/modules): find the car's control modules, read their trouble
+// codes and identity, and list what the bundled data knows. Reads only: there is no
+// way to clear a code here.
 
-import { h, clear, mount, on } from "../dom.js";
+import { h, mount, on } from "../dom.js";
 import { api } from "../api.js";
 import {
-  card, pill, emptyState, errorState, toast, dataTable, field, select,
-  checkbox, progressBar, cellWithCopy, untrustedBadge, tonePill, feed, feedRow,
+  card, cardBody, pill, readPill, emptyState, errorState, toast, dataTable, dtcList, dtcStatePill,
+  isCounted, field, select, checkbox, progressBar, cellWithCopy, untrustedBadge,
+  tonePill, feed, feedRow,
 } from "../components.js";
-import { escapeControls, statusClass } from "../format.js";
+import { countText, escapeControls, readText, timeOf } from "../format.js";
+import { createTask, scanFraction } from "../jobs.js";
+import { busLabel, busOptions, defaultBus, didLabel, loadModuleMap, moduleNamer } from "../vehicle.js";
+
+const STEPS = {
+  modules: { job: "uds-modules", text: "Looking for modules" },
+  codes: { job: "uds-dtc-all", text: "Reading trouble codes" },
+  identity: { job: "uds-module-info", text: "Reading part numbers and VIN" },
+};
 
 export function render(root, ctx) {
-  const timers = [];
-  const state = {
-    modules: null, dtc: null, info: null, map: null,
-    filter: { text: "", bus: "", status: "", hasDtc: false },
-    busy: false,
-  };
+  // Each result keeps the buses it was read on, so changing the picker afterwards
+  // cannot relabel it.
+  const state = { modules: null, codes: null, identity: null, codesAt: null, partial: false };
+  const filter = { text: "", bus: "", codes: "", faulty: false };
+  let nameOf = (bus, id) => `Module ${id}`;
 
-  const busField = select({ id: "disc-bus", label: "Bus", value: "can-c", mono: true,
-    options: [{ value: "can-c", label: "can-c (HS 500k)" }, { value: "can-ihs", label: "can-ihs (MS 125k)" }] });
-  const startField = field({ id: "disc-start", label: "Start ID", value: "700", mono: true });
-  const endField = field({ id: "disc-end", label: "End ID", value: "7FF", mono: true });
-  const timeoutField = field({ id: "disc-timeout", label: "Timeout (ms)", value: "100", mono: true, type: "number", min: 1, max: 65535 });
-  const identifyBox = checkbox({ id: "disc-identify", label: "Identify (VIN/part)" });
+  const control = (node) => node.querySelector("select, input");
+  const busField = select({ label: "Network", value: ctx.params.get("bus")
+    || defaultBus(ctx, { both: true }),
+    options: busOptions({ both: true }) });
+  const startField = field({ label: "First address", value: "700", mono: true });
+  const endField = field({ label: "Last address", value: "7FF", mono: true });
+  const timeoutField = field({ label: "Wait per address (ms)", value: "100", mono: true,
+    type: "number", min: 1, max: 65535 });
+  const identifyBox = checkbox({ label: "Also ask each module for its VIN and part number" });
   const progress = progressBar();
-  const feed_ = feed({ placeholder: "No scan yet." });
+  const progressBox = h("div", { hidden: true }, progress);
+  const log = feed({ placeholder: "Nothing has been read yet." });
 
-  const discoverButton = h("button.btn.btn--primary", { type: "button", text: "Discover", onClick: () => run("modules") });
-  const dtcButton = h("button.btn", { type: "button", text: "All-module DTCs", onClick: () => run("dtc") });
-  const infoButton = h("button.btn", { type: "button", text: "Identification", onClick: () => run("info") });
-  const scanButton = h("button.btn", { type: "button", text: "Scan everything", onClick: () => run("all") });
-  const cancelButton = h("button.btn.btn--danger.btn--sm", { type: "button", text: "Cancel", disabled: true, onClick: cancelActive });
+  const action = (text, steps, primary = false) => h(`button.btn${primary ? ".btn--primary" : ""}`,
+    { type: "button", text, onClick: () => run(steps) });
+  const buttons = [
+    action("Scan everything", ["modules", "codes", "identity"], true),
+    action("Find modules", ["modules"]), action("Read trouble codes", ["codes"]),
+    action("Read part numbers", ["identity"]),
+  ];
+  const cancelButton = h("button.btn.btn--danger", { type: "button", id: "scan-cancel",
+    text: "Cancel",
+    disabled: true, onClick: () => task.cancel() });
 
-  const filterText = field({ id: "mod-filter", label: "Filter", placeholder: "module, code, name…" });
-  const filterBus = select({ id: "mod-bus", label: "Bus", value: "", mono: true,
-    options: [{ value: "", label: "all" }, { value: "can-c", label: "can-c" }, { value: "can-ihs", label: "can-ihs" }] });
-  const filterStatus = select({ id: "mod-status", label: "Status", value: "", mono: true,
-    options: [{ value: "", label: "any" }, { value: "ok", label: "ok" }, { value: "no_response", label: "no response" },
-      { value: "negative", label: "negative" }, { value: "malformed", label: "malformed" }] });
-  const filterDtc = checkbox({ id: "mod-hasdtc", label: "has DTC only" });
+  const filterText = field({ label: "Find", placeholder: "Name, code or address" });
+  const filterBus = select({ label: "Network", value: "",
+    options: [{ value: "", label: "All" }, ...busOptions()] });
+  const filterCodes = select({ label: "Code read", value: "", options: [
+    { value: "", label: "Any" }, { value: "ok", label: "Read" },
+    { value: "failed", label: "Could not be read" }, { value: "not_read", label: "Not read" }] });
+  const filterFaulty = checkbox({ label: "Only modules with codes" });
 
-  const treeHolder = h("div");
-  const mapHolder = h("div");
+  const summary = h("span.sub", { id: "mod-summary" });
+  const tree = h("div", { id: "module-tree" });
+  const flatCard = card({ title: "All codes in one list", flush: true });
+  const mapCard = card({ title: "Known modules (works without a car)", meta:
+    "Every module this tool knows for the Pacifica. Your car has only some of them.",
+    actions: h("button.btn.btn--sm", { type: "button", text: "Show the list",
+      onClick: showMap }) });
+  cardBody(mapCard).hidden = true;
 
-  const head = h("div.view__head", null,
-    h("div", null, h("h1", { text: "Modules & DTCs" }),
-      h("div.sub", { text: "Probe the CAN buses for UDS modules, then read each module's trouble codes and identification block. Every target is kept, including the ones that did not answer." })));
+  mount(root,
+    h("div.view__head", null, h("div", null, h("h1", { text: "Modules & codes" }),
+      h("div.sub", { text: "Your car has dozens of small computers (modules). Find them and read "
+        + "the trouble codes (DTCs) each one has stored. Nothing is cleared or changed." }))),
+    card({ title: "Scan the car", body: h("div.stack", null,
+      h("div.row", null, busField, buttons, cancelButton),
+      h("details.module", null,
+        h("summary", null, h("span", { text: "Address range and timing" })),
+        h("div.module-body", null, h("div.row", null, startField, endField, timeoutField,
+          identifyBox))),
+      progressBox, log) }),
+    card({ title: "Modules", actions: summary, body: h("div.stack", null,
+      h("div.row", null, filterText, filterBus, filterCodes, filterFaulty), tree) }),
+    flatCard, mapCard);
 
-  const formCard = card({ eyebrow: "UDS discovery", title: "Scan", body: h("div", null,
-    h("div.row", null, busField, startField, endField, timeoutField, identifyBox),
-    h("div.row.row--spaced", discoverButton, dtcButton, infoButton, scanButton, cancelButton),
-    h("div.row--spaced", progress),
-    h("div.row--spaced", feed_)) });
+  /* ------------------------------------------------------------- actions */
 
-  const filterCard = card({ eyebrow: "Filter", title: "Results", body: h("div.row", null,
-    filterText, filterBus, filterStatus, filterDtc),
-    actions: h("span.sub", { id: "mod-summary", text: "nothing scanned" }) });
+  let buses = ["can-c"];
+  const task = createTask(ctx, {
+    onProgress(event) {
+      const done = scanFraction(event, { start: control(startField).value,
+        end: control(endField).value, buses });
+      if (done !== null) progress.update(done);
+    },
+  });
 
-  const mapCard = card({ eyebrow: "Offline", title: "Module map (bundled dataset)",
-    body: mapHolder,
-    actions: h("button.btn.btn--sm", { type: "button", text: "Load map", onClick: loadMap }) });
-  mapHolder.appendChild(emptyState({ icon: "layers", title: "No module map loaded",
-    hint: "Press Load map to list the module addresses the bundled dataset knows." }));
-
-  mount(root, head, formCard, filterCard, card({ eyebrow: "Tree", title: "Modules & codes", body: treeHolder }),
-    mapCard, card({ eyebrow: "DTCs", title: "Flat list", flush: true, body: h("div", { id: "dtc-flat" }) }));
-
-  /* ---------------------------------------------------------------- actions */
-
-  function params() {
-    return {
-      bus: busField.querySelector("select").value,
-      start: document.getElementById("disc-start").value,
-      end: document.getElementById("disc-end").value,
-      timeout_ms: Number(document.getElementById("disc-timeout").value) || 100,
-      identify: document.getElementById("disc-identify").checked,
+  async function run(steps) {
+    if (task.running) return;
+    const bus = control(busField).value;
+    buses = bus === "both" ? ["can-c", "can-ihs"] : [bus];
+    const params = {
+      bus, start: control(startField).value, end: control(endField).value,
+      timeout_ms: Number(control(timeoutField).value) || 100,
     };
-  }
-
-  async function cancelActive() {
-    const id = ctx.status?.status?.job?.holder_id;
-    if (!id) { toast("nothing running", "warn"); return; }
-    try { await api.cancelJob(id); toast("Cancel requested", "warn"); } catch (error) { toast(error.message, "err"); }
-  }
-
-  function log(text, status) {
-    feedRow(feed_, text, status);
-  }
-
-  function pollProgress() {
-    const tick = setInterval(async () => {
-      try {
-        const { jobs } = await api.jobs();
-        for (const job of jobs.filter((j) => j.state === "running")) {
-          if (job.progress?.request_id) {
-            progress.update((Number(String(job.progress.request_id).slice(-2), 16) || 0) / 255);
-          }
-        }
-      } catch { /* ignore */ }
-    }, 500);
-    timers.push(tick);
-    return () => clearInterval(tick);
-  }
-
-  async function run(which) {
-    if (state.busy) return;
-    state.busy = true;
-    const stopPolling = pollProgress();
-    for (const button of [discoverButton, dtcButton, infoButton, scanButton]) button.disabled = true;
+    task.begin();
+    for (const button of buttons) button.disabled = true;
     cancelButton.disabled = false;
-    const p = params();
+    progressBox.hidden = false;
     try {
-      if (which === "modules" || which === "all") {
-        log(`discovering ${p.bus} ${p.start}–${p.end}…`);
-        state.modules = await api.udsModules(p);
-        log(`${state.modules.modules.length} module(s) responded`, state.modules.modules.length ? "ok" : "no_response");
+      for (const name of steps) {
+        progress.update(0);
+        feedRow(log, `${STEPS[name].text}…`);
+        const result = await task.step(STEPS[name].job, () => ({
+          modules: () => api.udsModules({ ...params, identify: control(identifyBox).checked }),
+          codes: () => api.udsDtcAll(params),
+          identity: () => api.udsModuleInfo(params),
+        })[name]());
+        if (!ctx.alive()) return;
+        if (result) keep(name, bus, result);
+        if (task.cancelled) break;
       }
-      if (which === "dtc" || which === "all") {
-        log("reading DTCs (UDS 0x19 0x02)…");
-        state.dtc = await api.udsDtcAll(p);
-        log(`${state.dtc.total_dtcs} DTC(s) across ${state.dtc.modules.length} module(s)`,
-          state.dtc.total_dtcs ? "negative" : "ok");
-      }
-      if (which === "info" || which === "all") {
-        log("reading the identification block (F186–F191)…");
-        state.info = await api.udsModuleInfo(p);
-        log(`${state.info.modules.length} identification rows`);
-      }
-      progress.update(1);
-      renderTree();
+      if (task.cancelled) feedRow(log, "Stopped. The results below are incomplete.", "cancelled");
+      state.partial = task.cancelled;
     } catch (error) {
-      log(`${error.code || "error"}: ${error.message}`);
-      feed_.appendChild(errorState(error, { onRetry: () => run(which) }));
-      toast(error.message, "err", 0);
+      if (!ctx.alive()) return;
+      state.partial = true;
+      log.appendChild(errorState(error, { onRetry: () => run(steps) }));
+      log.scrollTop = log.scrollHeight;
     } finally {
-      stopPolling();
-      state.busy = false;
+      task.end();
+      for (const button of buttons) button.disabled = false;
       cancelButton.disabled = true;
-      for (const button of [discoverButton, dtcButton, infoButton, scanButton]) button.disabled = false;
-      ctx.refreshStatus();
+      progressBox.hidden = true;
+      if (ctx.alive()) renderResults();
     }
   }
 
-  async function loadMap() {
-    try {
-      state.map = await api.moduleMap();
-      renderMap();
-    } catch (error) { toast(error.message, "err", 0); }
-  }
-
-  /* ----------------------------------------------------------------- render */
-
-  function mergedModules() {
-    const byId = new Map();
-    const push = (bus, request_id, extra) => {
-      const key = `${bus}:${request_id}`;
-      const row = byId.get(key) || { bus, request_id, dtcs: [], status: null, identification: {} };
-      Object.assign(row, extra);
-      byId.set(key, row);
-      return row;
-    };
-    for (const module of state.modules?.modules || []) {
-      push(params().bus, module.request_id, { response_id: module.response_id, kind: module.kind, vin: module.vin, part_number: module.part_number });
-    }
-    for (const record of state.dtc?.modules || []) {
-      const row = push(record.bus, record.request_id, { response_id: record.response_id });
-      row.status = record.status;
-      row.dtcs = record.dtcs || [];
-      row.raw = record.raw;
-    }
-    for (const record of state.info?.modules || []) {
-      const row = push(record.bus, record.module, {});
-      row.identification[record.did] = record;
-    }
-    return [...byId.values()];
-  }
-
-  function passFilter(row) {
-    const { text, bus, status, hasDtc } = state.filter;
-    if (bus && row.bus !== bus) return false;
-    if (status && row.status && row.status !== status) return false;
-    if (hasDtc && !(row.dtcs || []).length) return false;
-    if (text) {
-      const haystack = [row.request_id, row.response_id, row.status,
-        ...(row.dtcs || []).map((d) => `${d.code} ${d.description || ""}`),
-        ...Object.entries(row.identification).map(([did, rec]) => `${did} ${rec.name || ""} ${rec.ascii || ""}`)]
-        .join(" ").toLowerCase();
-      if (!haystack.includes(text.toLowerCase())) return false;
-    }
-    return true;
-  }
-
-  function renderTree() {
-    const rows = mergedModules();
-    const summary = document.getElementById("mod-summary");
-    if (summary) summary.textContent = rows.length ? `${rows.length} target(s)` : "nothing scanned";
-    clear(treeHolder);
-    if (!rows.length) {
-      treeHolder.appendChild(emptyState({ icon: "⌗", title: "No modules scanned yet",
-        hint: "Press Discover. If nothing answers, check the ignition is ON, the bus is right, and the SGW is not blocking.",
-        action: h("button.btn.btn--primary", { type: "button", text: "Discover", onClick: () => run("modules") }) }));
-      clear(document.getElementById("dtc-flat"));
-      return;
-    }
-    const visible = rows.filter(passFilter);
-    const byBus = new Map();
-    for (const row of visible) {
-      if (!byBus.has(row.bus)) byBus.set(row.bus, []);
-      byBus.get(row.bus).push(row);
-    }
-    for (const [bus, busRows] of [...byBus.entries()].sort()) {
-      const group = h("div", null, h("h3", { text: `${bus} · ${busRows.length} module(s)` }));
-      for (const row of busRows.sort((a, b) => a.request_id.localeCompare(b.request_id))) {
-        group.appendChild(moduleNode(row));
-      }
-      treeHolder.appendChild(group);
-    }
-    renderFlatDtc(rows);
-  }
-
-  function moduleNode(row) {
-    const dtcCount = (row.dtcs || []).length;
-    const details = h("details.module", { open: dtcCount > 0 },
-      h("summary", null,
-        h("span.mono", { text: `${row.request_id} → ${row.response_id || "?"}` }),
-        " ", h("span.sub", { text: row.kind || "module" }),
-        " ", row.status ? pill(row.status, row.status) : null,
-        " ", tonePill(`${dtcCount} DTC`, dtcCount ? "crit" : "ok")));
-    const body = h("div.module-body");
-    if (row.dtcs?.length) {
-      body.appendChild(dataTable({
-        columns: [
-          { key: "code", label: "Code", mono: true, render: (dtc) => h("span", null,
-            h("b", { text: dtc.code }), dtc.failure_type ? `-${dtc.failure_type}` : "") },
-          { key: "description", label: "Description", render: (dtc) => dtc.description || h("span.sub", { text: "no dataset text" }) },
-          { key: "status", label: "Status", render: (dtc) => pill(dtc.status, dtc.status) },
-          { key: "flags", label: "Flags", render: (dtc) => h("span", null,
-            (dtc.flags || []).map((flag) => pill(flag))) },
-          { key: "action", label: "AI", render: (dtc) => h("a.pill.pill--ghost", {
-            title: "ask the read-only assistant", text: "explain",
-            href: `#/assistant?ask=${encodeURIComponent(`Explain DTC ${dtc.code} in one or two sentences.`)}` }) },
-        ],
-        rows: row.dtcs,
-      }));
+  function keep(name, bus, result) {
+    state[name] = { bus, rows: result.modules || [] };
+    const count = state[name].rows.length;
+    if (name === "modules") {
+      feedRow(log, count ? `${count} modules answered` : "No module answered", count ? "ok"
+        : "no_response");
+    } else if (name === "codes") {
+      state.codesAt = Date.now();
+      const failed = state.codes.rows.filter((row) => row.status !== "ok").length;
+      const total = result.total_dtcs;
+      feedRow(log, total === null || total === undefined ? "No module's codes could be read"
+        : `${countText(total, "trouble code")} in ${countText(count - failed, "module")}`
+          + `${failed ? `; ${failed} could not be read` : ""}`,
+        total === null || total === undefined ? "no_response" : null);
     } else {
-      body.appendChild(h("p.sub", { text: row.status === "no_response" ? "No response from this module." : "No codes." }));
+      feedRow(log, `${count} answers`);
     }
-    if (Object.keys(row.identification).length) {
-      body.appendChild(h("h3", { text: "Identification" }));
-      body.appendChild(dataTable({
-        columns: [
-          { key: "did", label: "DID", mono: true },
-          { key: "name", label: "Name" },
-          { key: "hex", label: "Hex", render: (rec) => cellWithCopy(rec.hex || "") },
-          { key: "ascii", label: "ASCII", render: (rec) => h("span", null,
-            h("span.mono", { text: escapeControls(rec.ascii || "") }), " ", untrustedBadge()) },
-          { key: "status", label: "Status", render: (rec) => pill(rec.status, rec.status) },
-        ],
-        rows: Object.values(row.identification),
-      }));
-    }
-    details.appendChild(body);
-    return details;
+    renderResults();
   }
 
-  function renderFlatDtc(rows) {
-    const holder = document.getElementById("dtc-flat");
-    clear(holder);
-    const flat = [];
-    for (const row of rows.filter(passFilter)) {
-      for (const dtc of row.dtcs || []) {
-        flat.push({ ...dtc, module: row.request_id, bus: row.bus, status: dtc.status || row.status });
-      }
+  async function showMap(event) {
+    event.currentTarget.disabled = true;
+    const body = cardBody(mapCard);
+    body.hidden = false;
+    try {
+      const map = await loadModuleMap();
+      const table = (rows, name) => dataTable({
+        columns: [
+          { label: "Module", render: (row) => row[name] || row.ecu },
+          { key: "ecu", label: "Short name", mono: true },
+          { key: "request", label: "Request ID", mono: true },
+          { key: "response", label: "Response ID", mono: true },
+          { label: "Fitted to", render: (row) => (row.powertrain === "phev" ? "Plug-in hybrid only"
+            : "All") },
+        ],
+        rows, empty: "None",
+      });
+      mount(body, Object.entries(map.bundled || {}).sort().map(([bus, rows]) =>
+        h("div", null, h("h3", { text: `${busLabel(bus)} · ${rows.length}` }),
+          table(rows, "module"))),
+        map.external ? h("div", null, h("h3", { text: `From ${map.external.path}` }),
+          table(map.external.modules, "name")) : null);
+    } catch (error) {
+      mount(body, errorState(error));
+      event.target.disabled = false;
     }
-    if (!flat.length) {
-      holder.appendChild(emptyState({ icon: "✓", title: "No trouble codes",
-        hint: rows.length ? "Neither stored nor pending codes were reported by the modules that answered." : "Run a scan first." }));
+  }
+
+  /* ------------------------------------------------------------- results */
+
+  function merged() {
+    const rows = new Map();
+    const row = (record, bus, id) => {
+      const where = record.bus || bus;
+      const key = `${where}:${id}`;
+      if (!rows.has(key)) {
+        rows.set(key, { bus: where, id, response: null, status: "not_read", dtcs: [],
+          identity: [] });
+      }
+      const target = rows.get(key);
+      target.response ||= record.response_id || null;
+      return target;
+    };
+    for (const record of state.modules?.rows || []) {
+      const target = row(record, state.modules.bus, record.request_id);
+      target.vin = record.vin;
+      target.part = record.part_number;
+    }
+    for (const record of state.codes?.rows || []) {
+      const target = row(record, state.codes.bus, record.request_id);
+      target.status = record.status || "not_read";
+      target.dtcs = target.status === "ok" ? record.dtcs || [] : [];
+    }
+    for (const record of state.identity?.rows || []) {
+      row(record, state.identity.bus, record.module || record.request_id).identity.push(record);
+    }
+    return [...rows.values()].sort((a, b) => a.bus.localeCompare(b.bus)
+      || a.id.localeCompare(b.id));
+  }
+
+  const count = (row) => row.dtcs.filter(isCounted).length;
+
+  function matches(row) {
+    if (filter.bus && row.bus !== filter.bus) return false;
+    if (filter.codes === "failed" && (row.status === "ok"
+      || row.status === "not_read")) return false;
+    if ((filter.codes === "ok" || filter.codes === "not_read")
+      && row.status !== filter.codes) return false;
+    if (filter.faulty && !count(row)) return false;
+    if (!filter.text) return true;
+    return [nameOf(row.bus, row.id), row.id, row.response, row.vin, row.part,
+      ...row.dtcs.map((d) => `${d.code} ${d.description || ""}`),
+      ...row.identity.map((rec) => `${rec.did} ${rec.name || ""} ${rec.ascii || ""}`)]
+      .join(" ").toLowerCase().includes(filter.text);
+  }
+
+  // Three different facts that must never look alike: no codes, not asked, no answer.
+  function codesPill(row) {
+    if (row.status === "not_read") return pill("Codes not read", "not_read");
+    if (row.status !== "ok") return pill("Could not read codes", row.status);
+    const number = count(row);
+    if (!number) return tonePill("No codes", "ok");
+    return tonePill(`${number} code${number === 1 ? "" : "s"}`,
+      row.dtcs.some((d) => d.state === "active") ? "crit" : "warn");
+  }
+
+  function renderResults() {
+    const rows = merged();
+    const visible = rows.filter(matches);
+    summary.textContent = !rows.length ? "Nothing scanned yet"
+      : [visible.length === rows.length ? countText(rows.length, "module")
+      : `${visible.length} of ${rows.length} modules`,
+        state.codesAt ? `codes read at ${timeOf(state.codesAt)}` : "codes not read",
+        state.partial ? "INCOMPLETE" : null].filter(Boolean).join(" · ");
+    renderFlat(visible, rows.length);
+    if (!rows.length) {
+      mount(tree, emptyState({ icon: "layers", title: "No modules scanned yet",
+        hint: "Connect to the car with the ignition on, then press Scan everything." }));
       return;
     }
-    holder.appendChild(dataTable({
+    const open = new Set([...tree.querySelectorAll("details[open]")].map((node) => node.dataset.key));
+    const first = !tree.querySelector("details");
+    mount(tree, visible.length ? null : h("p.sub", { text: "No module matches the filter." }),
+      ["can-c", "can-ihs"].map((bus) => {
+        const group = visible.filter((row) => row.bus === bus);
+        return group.length ? h("div", null, h("h3",
+          { text: `${busLabel(bus)} · ${group.length}` }),
+          group.map((row) => moduleNode(row, first ? count(row) > 0
+            : open.has(`${row.bus}:${row.id}`)))) : null;
+      }));
+  }
+
+  function moduleNode(row, open) {
+    const explain = (d) => h("a", { text: "Explain",
+      title: "Put a question about this code in the assistant",
+      href: `#/assistant?${new URLSearchParams({ task: "diagnose",
+        ask: `Explain trouble code ${d.code} in the ${nameOf(row.bus, row.id)} in plain words.` })}` });
+    return h("details.module", { open, dataset: { key: `${row.bus}:${row.id}` } },
+      h("summary", null, h("strong", { text: nameOf(row.bus, row.id) }),
+        h("span.sub.mono", { text: `${row.id} → ${row.response || "?"}`,
+          title: "request ID → response ID" }),
+        codesPill(row)),
+      h("div.module-body", null,
+        row.vin || row.part ? h("p.sub", { text: [row.vin ? `VIN ${escapeControls(row.vin)}` : null,
+          row.part ? `part ${escapeControls(row.part)}` : null].filter(Boolean).join(" · ") })
+            : null,
+        row.dtcs.length ? dtcList(row.dtcs, { actions: explain })
+          : h("p.sub", { text: row.status === "ok"
+          ? "This module answered and has no trouble codes."
+            : row.status === "not_read"
+            ? "This module's codes have not been read. Press Read trouble codes."
+              : `This module's codes could not be read (${readText(row.status).toLowerCase()}), `
+              + `so it may have some.` }),
+        row.identity.length ? h("div", null, h("h3", { text: "Identity" }), dataTable({
+          columns: [
+            { label: "What", render: (rec) => rec.name || didLabel(rec.did) },
+            { key: "did", label: "DID", mono: true },
+            { label: "Value", render: (rec) => (rec.ascii ? h("span", null,
+              h("span.mono", { text: escapeControls(rec.ascii) }), " ", untrustedBadge()) : "—") },
+            { label: "Hex", render: (rec) => (rec.hex ? cellWithCopy(rec.hex) : "—") },
+            { label: "Result", render: (rec) => readPill(rec.status) },
+          ],
+          rows: row.identity,
+        })) : null));
+  }
+
+  function renderFlat(rows, scanned) {
+    const codes = rows.flatMap((row) => row.dtcs.map((d) => ({ ...d, row })));
+    codes.sort((a, b) => Number(isCounted(b)) - Number(isCounted(a)));
+    const read = rows.filter((row) => row.status === "ok").length;
+    mount(cardBody(flatCard), codes.length ? dataTable({
       columns: [
-        { key: "bus", label: "Bus" },
-        { key: "module", label: "Module", mono: true },
-        { key: "code", label: "Code", mono: true, render: (d) => h("b", { text: d.code }) },
-        { key: "failure_type", label: "FTB", mono: true },
-        { key: "description", label: "Description", render: (d) => d.description || "—" },
-        { key: "status", label: "Status", render: (d) => pill(d.status, d.status) },
-        { key: "flags", label: "Flags", render: (d) => (d.flags || []).join(", ") || "—" },
+        { label: "Module", render: (d) => nameOf(d.row.bus, d.row.id) },
+        { key: "code", label: "Code", mono: true },
+        { label: "What it means", render: (d) => d.description || "No description for this code" },
+        { label: "State", render: dtcStatePill },
       ],
-      rows: flat, empty: "No codes.",
-      rowClass: (d) => statusClass(d.status) === "pill--crit" ? "row--crit" : "",
-    }));
+      rows: codes,
+      rowClass: (d) => (d.state === "active" ? "row--crit" : isCounted(d) ? "row--warn" : ""),
+    }) : read ? emptyState({ icon: "check", title: "No trouble codes",
+      hint: `${read} of the ${rows.length} modules shown were read, and none of those has a code.` })
+      : emptyState({ icon: "table", title: "Codes not read yet",
+        hint: scanned ? "Press Read trouble codes to ask these modules."
+          : "Scan the car first." }));
   }
 
-  function renderMap() {
-    clear(mapHolder);
-    if (!state.map) return;
-    for (const [bus, rows] of Object.entries(state.map.bundled || {}).sort()) {
-      mapHolder.appendChild(h("h3", { text: `${bus} · ${rows.length} known module(s)` }));
-      mapHolder.appendChild(dataTable({
-        columns: [
-          { key: "module", label: "Module" }, { key: "ecu", label: "ECU", mono: true },
-          { key: "request", label: "Request", mono: true }, { key: "response", label: "Response", mono: true },
-          { key: "powertrain", label: "Powertrain" },
-        ],
-        rows, empty: "none",
-      }));
-    }
-    if (state.map.external) {
-      mapHolder.appendChild(h("h3", { text: `external ECU DB · ${state.map.external.path}` }));
-      mapHolder.appendChild(dataTable({
-        columns: [
-          { key: "ecu", label: "ECU" }, { key: "name", label: "Name" }, { key: "bus", label: "Bus" },
-          { key: "request", label: "Request", mono: true }, { key: "response", label: "Response", mono: true },
-        ],
-        rows: state.map.external.modules, empty: "none",
-      }));
-    }
-  }
+  /* -------------------------------------------------------------- wiring */
 
-  on(document.getElementById("mod-filter"), "input", (event) => { state.filter.text = event.target.value; renderTree(); });
-  on(filterBus.querySelector("select"), "change", (event) => { state.filter.bus = event.target.value; renderTree(); });
-  on(filterStatus.querySelector("select"), "change", (event) => { state.filter.status = event.target.value; renderTree(); });
-  on(filterDtc.querySelector("input"), "change", (event) => { state.filter.hasDtc = event.target.checked; renderTree(); });
+  on(control(filterText), "input",
+    (event) => { filter.text = event.target.value.trim().toLowerCase(); renderResults(); });
+  on(control(filterBus), "change",
+    (event) => { filter.bus = event.target.value; renderResults(); });
+  on(control(filterCodes), "change",
+    (event) => { filter.codes = event.target.value; renderResults(); });
+  on(control(filterFaulty), "change",
+    (event) => { filter.faulty = event.target.checked; renderResults(); });
 
-  renderTree();
+  renderResults();
+  moduleNamer().then((lookup) => { nameOf = lookup; if (ctx.alive()) renderResults(); });
+  if (ctx.params.has("auto")) toast("Press Scan everything to start; a link cannot start a scan.",
+    "info");
 
-  // Deep link: #/modules?auto=1 runs discovery + DTCs + identification on load.
-  if (ctx.params.get("auto") === "1") run("all");
-
-  return {
-    dispose() { for (const timer of timers) clearInterval(timer); },
-    resize() {},
-  };
+  return {};
 }
