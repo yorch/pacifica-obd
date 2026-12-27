@@ -344,8 +344,8 @@ async function reconnected(browser) {
   await polled();
   check(await page.getByText("was reconnected").count() === 0, "no doubt while it stays connected");
   attached = false;
-  await polled();
-  await polled();
+  // Not by counting answers: those on their way can still be from before the unplugging.
+  await page.locator('[data-action="connect"]').waitFor({ timeout: 12000 });
   attached = true;
   await page.getByText("not certain that all of this is from the same car").waitFor({ timeout: 12000 });
   check(/no longer current/i.test(await page.locator(".verdict").innerText()),
@@ -366,8 +366,13 @@ async function stoppedWithoutVin(browser) {
       dtcs: [{ code: "P0420", state: "active", status: 9 }] }] } }));
   await page.open("/modules");
   await page.getByRole("button", { name: "Read trouble codes" }).click();
-  await page.getByText("not certain that all of this is from the same car").waitFor();
-  check(true, "a stopped scan without a VIN is not silently merged with the last car's codes");
+  const doubt = page.getByText("not certain that all of this is from the same car");
+  await page.locator("#scan-cancel:disabled").waitFor();
+  // The status still names the car that was connected first; that proves nothing.
+  for (let poll = 0; poll < 2; poll += 1) await page.waitForResponse(/api\/status/);
+  await page.waitForTimeout(200);
+  check(await doubt.isVisible(),
+    "a stopped scan without a VIN is not silently merged with the last car's codes");
   // A verdict that cannot be worked out must not leave the old one looking current.
   await page.route("**/api/pretrip/verdict", (route) => route.fulfill({ status: 500,
     json: { error: { code: "internal", kind: "internal", message: "no verdict" } } }));
@@ -545,8 +550,8 @@ async function focus(browser) {
       await step(name, () => run(page));
     }
     check(!page.problems.length, `no console errors while using it ${page.problems.join("; ")}`);
-    for (const run of [modules, scanProgress, reconnected, leaveDuringCheck, leaveDuringScan, oneLatestScan, stoppedWithoutVin,
-      unplugged]) {
+    for (const run of [modules, scanProgress, reconnected, leaveDuringCheck, leaveDuringScan, oneLatestScan,
+      stoppedWithoutVin, unplugged]) {
       await step(run.name, () => run(browser));
     }
     await step("phone stop", () => phoneStop(browser));

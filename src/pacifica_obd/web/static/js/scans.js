@@ -43,6 +43,7 @@ let refreshStatus = () => {};
 
 let vins = new Set();       // what this car called itself; a used module can differ
 let adapterGone = false;
+let mixed = false;          // rows of two scans are in one list without proof it is one car
 
 function forget(before = Infinity) {
   const old = (item) => item && item.at < before;
@@ -55,6 +56,7 @@ function forget(before = Infinity) {
   if (!scans.check) lastPretrip.checks = null;
   scans.log = scans.log.filter((line) => line.at >= before);
   if (before === Infinity) Object.assign(scans, NOTHING);
+  mixed = false;
   scans.unconfirmed = false;
 }
 
@@ -68,7 +70,8 @@ function learnVins(found, since) {
     vins = new Set();
   }
   for (const vin of seen) vins.add(vin);
-  scans.unconfirmed = false;
+  // Knowing the car now does not tell which one the rows already on show came from.
+  scans.unconfirmed = mixed;
 }
 
 // Before new module results are stored: without proof that it is the same car, old and
@@ -158,7 +161,7 @@ function storeCodes(result, { bus, start, end }, at) {
   const kept = whole ? [] : (scans.codes?.rows || [])
     .filter((old) => !rows.some(bySameModule(old)));
   // The plug can move to another car without the adapter noticing.
-  if (kept.length && !result.vin) scans.unconfirmed = true;
+  if (kept.length && !result.vin) mixed = scans.unconfirmed = true;
   scans.codes = { at, rows: [...rows, ...kept],
     last: { rows, narrow, cancelled: Boolean(result.cancelled) } };
 }

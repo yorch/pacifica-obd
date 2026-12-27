@@ -9,6 +9,7 @@ import asyncio
 import os
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -300,8 +301,9 @@ def test_key_review_waits_for_the_form_being_typed_in():  # TUI-2
         module = FakeModule("744")
         elm = adapter(module)
         await d.attach(elm)
-        real = elm.reply
-        elm.reply = lambda command: (time.sleep(0.3) if command == "2701" else None,
+        real, form_open = elm.reply, threading.Event()
+        # The seed arrives only once the next form is open, however slow this machine is.
+        elm.reply = lambda command: (form_open.wait(10) if command == "2701" else None,
                                      real(command))[1]
         await d.run("e")
         d.app.screen.query_one("#field-unlock", Switch).value = True
@@ -309,6 +311,7 @@ def test_key_review_waits_for_the_form_being_typed_in():  # TUI-2
         await d.submit()
         await d.pilot.press("W")
         assert d.dialog == "FormDialog"
+        form_open.set()
         await d.until(lambda: d.app._waiting, what="queued key review")
         await d.pilot.pause(0.4)
         assert d.dialog == "FormDialog", "the key dialog opened over the form"
