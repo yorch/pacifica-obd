@@ -25,6 +25,10 @@ uv sync --extra web     # also the web UI
 
 ## Web UI
 
+![pacifica-obd web UI in demo mode, showing the Live data screen with five gauges](docs/images/web-ui.png)
+
+*The Live data screen in demo mode — synthetic adapter, no car attached.*
+
 Try it with no car and no adapter:
 
 ```sh
