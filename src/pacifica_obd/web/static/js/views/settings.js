@@ -11,6 +11,13 @@ import { article, configState, providerShort, savedProviders } from "../ai.js";
 import { readText } from "../format.js";
 import { busOptions } from "../vehicle.js";
 
+// Permission to send car data was given for one provider. When the server turned it off
+// because the provider changed, the user has to hear that.
+function told(result) {
+  if (result?.consent_notice) toast(result.consent_notice, "warn", 0);
+  return result;
+}
+
 export function render(root, ctx) {
   const adapterHolder = h("div", null, loadingState("Reading adapter info…"));
   const portsHolder = h("div", null, loadingState("Enumerating serial ports…"));
@@ -366,8 +373,8 @@ export function render(root, ctx) {
       const typed = draft?.provider === id && (draft.base_url || draft.model) ? draft : null;
       if (typed?.base_url) baseInput.value = typed.base_url;
       try {
-        if (typed) await api.aiSetConfig({ ...typed, model: typed.model || modelInput.value });
-        const updated = typed ? await api.aiConfig() : await api.aiSelectProvider(id);
+        if (typed) told(await api.aiSetConfig({ ...typed, model: typed.model || modelInput.value }));
+        const updated = typed ? await api.aiConfig() : told(await api.aiSelectProvider(id));
         draft = null;
         const label = providerShort(config, id);
         // An environment override can keep another provider effective; name it
@@ -750,7 +757,7 @@ export function render(root, ctx) {
     async function saveSettings() {
       if (showProblem(validate())) return;
       try {
-        await api.aiSetConfig(formPayload());
+        told(await api.aiSetConfig(formPayload()));
         toast("AI settings saved");
         await loadAI();
       } catch (error) {
@@ -761,7 +768,7 @@ export function render(root, ctx) {
 
     async function clearProvider() {
       try {
-        await api.aiSetConfig({ provider: null, base_url: null });
+        told(await api.aiSetConfig({ provider: null, base_url: null }));
         toast("Provider cleared");
         await loadAI();
       } catch (error) {
@@ -780,9 +787,9 @@ export function render(root, ctx) {
       const draftModel = modelInput.value.trim();
       const draftBase = baseInput.value.trim() || null;
       try {
-        const result = await api.aiSetKey({ provider: id, key: value,
+        const result = told(await api.aiSetKey({ provider: id, key: value,
           // The key is only ever sent to the address it was saved for.
-          base_url: draftBase || undefined });
+          base_url: draftBase || undefined }));
         keyInput.value = "";
         const hint = result.key?.hint || "hidden";
         // The backend selects the saved provider when none was configured, and
@@ -797,7 +804,9 @@ export function render(root, ctx) {
           // another provider is configured the draft belongs to the key's
           // provider and must not overwrite the configured one.
           if (!config.provider && (draftModel || draftBase)) {
-            try { await api.aiSetConfig({ provider: id, model: draftModel, base_url: draftBase }); }
+            try {
+              told(await api.aiSetConfig({ provider: id, model: draftModel, base_url: draftBase }));
+            }
             catch (error) { toast(`Settings not saved: ${error.message}`, "warn", 0); }
           }
         } else if (result.selected === true) {
@@ -805,7 +814,7 @@ export function render(root, ctx) {
           if (draftModel && draftModel !== (config.model || "")) patch.model = draftModel;
           if (draftBase && draftBase !== (config.base_url || null)) patch.base_url = draftBase;
           if (Object.keys(patch).length) {
-            try { await api.aiSetConfig(patch); }
+            try { told(await api.aiSetConfig(patch)); }
             catch (error) { toast(`Settings not saved: ${error.message}`, "warn", 0); }
           }
           toast(`Key saved (${hint}) — ${label} selected`);

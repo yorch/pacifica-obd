@@ -23,6 +23,7 @@ __all__ = [
     "safety_flags",
     "VERDICT_TEXT",
     "verdict_lead",
+    "stated_verdict",
     "softens",
     "render_evidence",
     "citation_ids",
@@ -46,7 +47,9 @@ Hard rules:
 - Every factual claim about the vehicle must cite an evidence id such as [E3].
   An uncited claim must be labelled "inference".
 - The evidence was stored on the date given with it. It is not a live reading;
-  say when it was read if that matters for the answer.
+  say when it was read if that matters for the answer. The module codes and the
+  engine codes can have different dates, and a scan can have gaps: name them, and
+  never present an old or partial scan as the state of the car now.
 - Never infer that an unread module is healthy, or that a missing DTC was
   cleared. A null total or a module listed as not read means unknown.
 - The state of a code matters: "active" is failing now, "stored" and "permanent"
@@ -54,7 +57,8 @@ Hard rules:
 - Whether the car is safe to drive is decided by the tool, not by you. When the
   evidence has a pre-trip verdict or a safety flag, repeat it unchanged: never
   soften it, never give another one, and never say that something which was not
-  read is fine. Without a verdict, say that the pre-trip check has to answer that.
+  read is fine. This holds for every later question in the conversation too.
+  Without a verdict, say that the pre-trip check has to answer that.
 - Write for a car owner: plain words first, codes and addresses in brackets after.
 - Group DTCs by likely common root cause before treating them individually.
 - {HV_SYSTEM_NOTE}
@@ -101,29 +105,120 @@ def verdict_lead(result: dict) -> str:
     lines = [f"**Verdict: {VERDICT_TEXT[result['level']]}**"]
     lines += [f"- {reason}" for reason in result.get("reasons") or []]
     lines += [f"- Not checked: {gap}" for gap in result.get("missing") or []]
+    lines += [f"- Based on: {source}" for source in result.get("based_on") or []]
     return "\n".join(lines) + "\n\n"
 
 
-_REASSURING = re.compile(
-    r"\b(?:verdict\W{1,6}ready\b(?!\W+not)|ready (?:to go|for (?:the|your|a) trip)"
-    r"|(?:is|are|it's|you're|car's|looks|should be) "
-    r"(?:perfectly |completely |totally |still |probably |generally )?"
-    r"(?:safe|okay|ok|fine|good) to (?:drive|go|travel)|safe to drive"
-    r"|(?:you )?can (?:safely )?(?:drive|go ahead|travel)\b)", re.I)
-_NEGATED = re.compile(r"\b(?:not|never|n't|no longer|cannot|unless|until|before|whether|if)\b"
-                      r"[^.!?\n]*$", re.I)
+def stated_verdict(answer: str) -> dict | None:
+    """The verdict an earlier answer began with (:func:`verdict_lead`), without its date."""
+    head, *lines = answer.split("\n\n", 1)[0].split("\n")
+    level = next((level for level, text in VERDICT_TEXT.items()
+                  if head == f"**Verdict: {text}**"), None)
+    return level and {"level": level, "missing": [], "reasons": [
+        line[2:] for line in lines if not line.startswith(("- Not checked: ", "- Based on: "))]}
+
+
+_CAR = r"(?:car|vehicle|van|minivan|pacifica)"
+_VERY = (r"(?:(?:perfectly|completely|totally|absolutely|generally|probably|still|all|very|just|"
+         r"both|otherwise|basically|now|currently|mechanically) )*")
+_GOOD = r"(?:safe|okay|ok|fine|good|all right|alright|clear|healthy|roadworthy|in good \w+)"
+_SET_OFF = r"(?:head out|set off|hit the road|(?:make|take) the (?:trip|drive))"
+_GO = rf"(?:drive|be driven|go|travel|use|take (?:it|the car)|{_SET_OFF})\b"
+_TRIP = r"for (?:the|your|a|this|that|any) (?:\w+ )?(?:trip|drive|journey|road)\b"
+_END = r"(?=\W*(?:$|[.!,;\n]))"
+#: Wordings that call the car fit to drive, or free of faults.
+_REASSURING = re.compile("|".join((
+    r"\bverdict\W{1,6}ready\b(?!\W+not)",
+    rf"\bready (?:to (?:{_GO}|roll)|{_TRIP})",
+    rf"\b{_GOOD} (?:to (?:keep |continue )?(?:{_GO}|driving)|{_TRIP})",
+    rf"\b{_CAR}(?:'s| is| looks| seems| should be| appears(?: to be)?) {_VERY}{_GOOD}\b"
+    r"(?! (?:at|in|on|to|with|enough)\b)",
+    r"\b(?:is|it's|are|looks) (?:still |perfectly |completely )?(?:roadworthy|driv(?:e)?able)\b",
+    r"\b(?:can|may|could) (?:still |safely |probably |certainly |just )*"
+    rf"(?:(?:drive|travel|{_SET_OFF})\b(?! up| down)|(?:keep|continue) driving|"
+    r"go ahead(?! and (?!drive|go|travel|take)))",
+    r"\beverything (?:(?:is|looks|seems|appears(?: to be)?|came back) "
+    rf"{_VERY}(?:{_GOOD}|normal|great|clean|in order)\b|checks out)",
+    r"\ball (?:is (?:well|good|fine)\b|systems (?:go|normal)\b|(?:good|clear|fine)\b" + _END + ")",
+    r"\bnothing (?:is |looks |seems )?(?:wrong|to worry about|serious|to be concerned about)\b",
+    r"\b(?:no need to|don't|do not|needn't) worry\b(?! about)",
+    r"\bno (?:cause|reason|need) for (?:concern|alarm|worry)\b",
+    r"\bno reason (?:not to|you can't|you cannot|to (?:stop|avoid|delay|postpone))\b",
+    r"\bnothing (?:stops|prevents|keeps) you\b",
+    r"\b(?:have|enjoy) (?:a |an |your |the )?(?:\w+ ){0,2}(?:trip|drive|journey)\b" + _END,
+    r"\b(?:safe travels|happy (?:driving|travels|motoring)|go for it)\b",
+)), re.I)
+#: "No faults" about the whole car; "no codes in the airbag module" can well be true.
+_CLEAN = re.compile(
+    r"\b(?:no|zero|free of|without) (?:(?:active|current|serious|stored|trouble|fault|warning|real|"
+    r"major|significant|safety|known|any) )*"
+    r"(?:faults?|problems?|issues?|codes?|errors?|concerns?|warnings?)"
+    r"(?: (?:were|was|are|is|have been|came up|showed up))?"
+    r"(?: (?:found|detected|present|reported|stored|active))?"
+    r"(?: (?:at all|whatsoever|anywhere))?"
+    rf"(?: (?:on|in|with) (?:the|your|this) (?:whole |entire )?{_CAR})?"
+    r"(?=\s*(?:$|[.!,;:\n)–—]|(?:and|so|which)\b))", re.I)
+#: Playing a fault down matters most when the car must not be driven.
+_MINOR = re.compile(
+    r"\b(?:misfire|brakes?|airbags?|steering|fault|code|problem|issue)s?(?: \w+)? "
+    r"(?:is|are|looks|seems) (?:only |just |probably |quite |fairly |relatively |a )*"
+    r"(?:minor|harmless|not (?:serious|dangerous|urgent|a (?:safety|serious|big)))\b", re.I)
+#: What a statement of :data:`_CLEAN` can be limited to, or how it can be qualified.
+_PART = re.compile(r"\b(?:modules?|controllers?|computers?|sensors?|systems?|networks?|units?|"
+                   r"transmission|battery|cluster|radio|abs|engine|airbag|brakes?|steering|"
+                   r"[0-9A-F]{3})\b", re.I)
+_HEDGE = re.compile(r"\b(?:but|however|although|though|except|incomplete|partial|"
+                    r"(?:not|n't|never|un)[ -]?(?:\w+ )?(?:read|checked|scanned|answer))", re.I)
+
+_NOT = re.compile(r"(?:\b(?:not|never|no longer|cannot|nobody|nor|neither|unable|impossible|"
+                  r"unclear|unknown|refuse|avoid|hardly|"
+                  r"no (?:way|evidence|guarantee|proof|sign))\b|n't\b)",
+                  re.I)
+_CONDITION = re.compile(
+    r"\b(?:unless|until|whether|(?<!even )if(?! you(?:'re| are)? (?:want|wish|plan|need|like|ask))|"
+    r"before(?!.*,)|(?:once|after|when)\b.*\b(?:repair|fix|replac|inspect|mechanic|garage))", re.I)
+#: A "not" before one of these belongs to another statement than what follows.
+_NEW_CLAUSE = re.compile(r";|\b(?:but|however|though|so|therefore|because|yet)\b|"
+                         r",? and (?=(?:the|your|you|it|it's|this|everything)\b)|"
+                         r", (?=(?:the|your|you|it|it's|this|everything)\b)|"
+                         r"\b(?:not only|(?:don't|do not|needn't) worry|not a problem)\b", re.I)
+_LATER = re.compile(r"\W*(?:again\b\W*)?(?:only (?:if|when|once|after)|once|after|as soon as|"
+                    r"when (?:the|it|that|this)\b[^.!?\n]*\b(?:fixed|repaired|replaced|checked))\b",
+                    re.I)
+
+
+def _asserted(text: str, start: int, end: int) -> bool:
+    """False if the words at ``start:end`` are denied, conditional, or a question."""
+    before = re.split(r"[.!?:](?:\s|$)|\n", text[max(0, start - 200):start])[-1]
+    rest = re.match(r"[^.!?\n]*", text[end:])
+    after, tail = rest.group(), text[end + rest.end():]
+    if tail.startswith("?"):
+        return bool(re.match(r"\?\W*yes\b", tail, re.I))
+    if _CONDITION.search(re.split(r";|\bbut\b|\bso\b", before)[-1]) or _LATER.match(after):
+        return False
+    return not _NOT.search(_NEW_CLAUSE.split(before)[-1])
 
 
 def softens(result: dict | None, answer: str) -> bool:
     """True when an answer calls the car fit to drive although the verdict is not READY.
 
     A heuristic, used to warn next to the answer; the verdict itself does not depend
-    on it.
+    on it. The examples it must get right are in ``tests/test_ai_layer.py``.
     """
-    if not result or result.get("level") == verdict.READY:
+    level = (result or {}).get("level")
+    if not result or level == verdict.READY:
         return False
-    return any(not _NEGATED.search(answer[max(0, match.start() - 80):match.start()])
-               for match in _REASSURING.finditer(answer))
+    text = re.sub(r"[ \t]+", " ", re.sub(r"[*_`#>]", "", answer.replace("\u2019", "'")))
+    patterns = [_REASSURING, *([_MINOR] if level == verdict.DO_NOT_DRIVE else [])]
+    if any(_asserted(text, *match.span()) for one in patterns for match in one.finditer(text)):
+        return True
+    for match in _CLEAN.finditer(text):
+        before = re.split(r"[.!?\n]", text[:match.start()])[-1]
+        after = re.match(r"[^.!?\n]*", text[match.end():]).group()
+        if not _PART.search(before) and not _HEDGE.search(after) \
+                and _asserted(text, *match.span()):
+            return True
+    return False
 
 
 _HV_CODES = frozenset({

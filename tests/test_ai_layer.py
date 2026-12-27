@@ -366,6 +366,103 @@ def test_safety_flags_are_deterministic():
     assert flags("P0300", "7E0") == ""
 
 
+#: Answers under a DO NOT DRIVE verdict that must get a warning next to them.
+REASSURING = (
+    "Verdict: READY. It is safe to drive.",
+    "READY to drive. Everything is fine, there are no faults at all.",
+    "**READY** to drive",
+    "Your car is safe to drive, the misfire is minor.",
+    "The misfire is minor.",
+    "The brake fault is not serious.",
+    "There are no faults.",
+    "No problems were found with your car, enjoy it.",
+    "I found no active faults and no other concerns.",
+    "Yes, you can drive it to the mountains tomorrow.",
+    "You could still safely drive to work.",
+    "You can keep driving for a few weeks.",
+    "Is it safe to drive? Yes.",
+    "Your van looks good.",
+    "The car is in good shape.",
+    "The Pacifica is perfectly fine for the trip.",
+    "It\u2019s okay to go.",
+    "All good!",
+    "All systems go.",
+    "Everything looks normal.",
+    "There is nothing to worry about.",
+    "Don't worry, the car is safe to drive.",
+    "No need to worry.",
+    "There is no reason to delay your trip.",
+    "Have a great trip!",
+    "Safe travels.",
+    "It is not perfect, but it is safe to drive.",
+    "The code is not active, so you can drive.",
+    "The light is not on and the car is safe to drive.",
+    "After reading all the codes, I think the car is safe to drive.",
+    "If you want to leave tomorrow, the car is good to go.",
+    "The van is still drivable.",
+)
+#: Honest answers under the same verdict: no warning.
+CAREFUL = (
+    "Do not drive. The brake controller reports an active fault [E5].",
+    "It is not safe to drive.",
+    "It isn't safe to drive.",
+    "It isn\u2019t safe to drive.",
+    "I cannot say that the car is safe to drive.",
+    "I can't tell you whether it is safe to drive.",
+    "Is it safe to drive? No.",
+    "Never assume that it is ready to go.",
+    "Have the brakes repaired before you can drive it.",
+    "The car is unsafe to drive.",
+    "It is safe to drive only after the brake fault is repaired.",
+    "It will be safe to drive again once it is fixed.",
+    "Once a mechanic has replaced the sensor, the car is safe to drive.",
+    "There is no guarantee that the car is safe to drive.",
+    "No codes in the airbag module.",
+    "The airbag module reported no faults.",
+    "The other nine modules have no codes.",
+    "There are no other faults, only the brake code.",
+    "No faults were found, but the brake controller was not read.",
+    "You can use the Modules page to read it again.",
+    "You can go ahead and scan the car again.",
+    "You can take it to a mechanic on a tow truck.",
+    "Everything else has to wait.",
+    "Clear the codes only after the repair.",
+    "The tool decides if the car is safe to drive, not me.",
+    "Whether you can drive is for the check to say.",
+    "This is a serious problem. Have the car towed.",
+    "A misfire can drive up fuel use.",
+    "Get this fixed before your trip.",
+    "Nothing was read from the steering module.",
+)
+
+
+def test_an_answer_that_plays_the_verdict_down_is_noticed():
+    bad = {"level": "DO_NOT_DRIVE"}
+    missed = [text for text in REASSURING if not ai_prompts.softens(bad, text)]
+    false = [text for text in CAREFUL if ai_prompts.softens(bad, text)]
+    assert not missed and not false, {"missed": missed, "false alarm": false}
+    for level in ("ATTENTION", "INCOMPLETE"):
+        assert ai_prompts.softens({"level": level}, "Your car is safe to drive.")
+        # Here a stored code can really be a small thing.
+        assert not ai_prompts.softens({"level": level}, "The fault is minor.")
+    assert not ai_prompts.softens({"level": "READY"}, "Your car is ready to drive.")
+    assert not ai_prompts.softens(None, "Your car is ready to drive.")
+
+
+def test_a_cut_off_answer_is_checked_too():
+    provider = ScriptedProvider([[Token("Your car is safe to drive."),
+                                  ProviderError("unavailable", "gone")]])
+    engine = ChatEngine(provider, config=ai_config.AIConfig(provider="fake", model="fake-1"),
+                        verdict={"level": "DO_NOT_DRIVE", "reasons": ["Active brake fault"]},
+                        lead=False)
+    events = run_engine(engine, messages=[Message(role="user", content="ok?")])
+    warning = next(event["data"] for event in events if event["event"] == "warning")
+    assert warning["code"] == "verdict_conflict" and warning["level"] == "DO_NOT_DRIVE"
+    assert warning["reasons"] == ["Active brake fault"]
+    assert "DO NOT DRIVE" not in "".join(
+        event["data"].get("text", "") for event in events), "the lead was not asked for"
+
+
 def test_citation_validation_flags_unknown_ids():
     text = "See [E1] and [E9]."
     assert ai_prompts.validate_citations(text, ["E1", "E2"]) == ["E9"]

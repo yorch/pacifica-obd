@@ -508,6 +508,47 @@ def test_switch_never_reuses_the_old_providers_model_or_endpoint():
 # --------------------------------------------------------------------------- #
 # 14. a key pasted into the provider field cannot come back out
 # --------------------------------------------------------------------------- #
+def test_permission_for_one_provider_is_not_given_to_the_next():
+    allowed = {"send_bus_data_to_remote": True, "redact_vin": False}
+
+    async def body(client):
+        async def put(**patch):
+            response = await client.put("/api/ai/config", json=patch, headers=HEADERS)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        def state(config):
+            return config["send_bus_data_to_remote"], config["redact_vin"]
+
+        fresh = await put(provider="openai", model="m")
+        assert fresh["consent_reset"] is False and fresh["consent_notice"] is None
+        assert state(await put(**allowed)) == (True, False)
+        assert state(await put(model="other")) == (True, False), "the same company"
+        # The settings form sends its checkboxes along, still set for the old provider.
+        moved = await put(provider="anthropic", **allowed)
+        assert state(moved) == (False, True) and moved["consent_reset"] is True
+        assert "off" in moved["consent_notice"]
+        await put(**allowed)
+        selected = await client.post("/api/ai/select", json={"provider": "openai"},
+                                     headers=HEADERS)
+        assert state(selected.json()) == (False, True) and selected.json()["consent_reset"]
+        await put(**allowed)
+        moved = await put(base_url="https://gateway.example/v1")
+        assert state(moved) == (False, True) and moved["consent_reset"] is True
+        # Ticked together with the new address, it is about that address.
+        moved = await put(base_url="https://other.example/v1", **allowed)
+        assert state(moved) == (True, False) and moved["consent_reset"] is False
+        # The environment can switch the provider as well.
+        os.environ["PACIFICA_OBD_AI_PROVIDER"] = "anthropic"
+        assert state((await client.get("/api/ai/config")).json()) == (False, True)
+        del os.environ["PACIFICA_OBD_AI_PROVIDER"]
+        assert state(await put(provider=None, base_url=None)) == (False, True)
+        assert state(await put(provider="openai", model="m")) == (False, True)
+
+    fresh_home()
+    run_async(make_app(), body)
+
+
 def test_public_config_does_not_echo_a_key_used_as_a_provider_id():
     fresh_home()
     secret = "sk-ant-placed-in-the-provider-field-9999"

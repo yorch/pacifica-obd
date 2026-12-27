@@ -26,6 +26,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, replace
 from typing import AsyncIterator
 
+from pacifica_obd.verdict import READY
 from pacifica_obd.web.ai import redact as redaction
 from pacifica_obd.web.ai import tools as tool_registry
 from pacifica_obd.web.ai.config import AIConfig, estimate_cost
@@ -128,14 +129,16 @@ class Fence:
 class ChatEngine:
     """Runs one conversation turn and yields SSE-shaped event dicts.
 
-    ``verdict`` is the result of a pre-trip check. The engine writes it at the top of
-    the answer itself, so that it is there whatever the model says, or if it fails.
+    ``verdict`` is what this tool worked out about the car. An answer that plays it down
+    gets a warning. With ``lead`` the engine also writes it at the top of the answer
+    itself, so that it is there whatever the model says, or if it fails.
     """
 
     def __init__(self, provider, *, config: AIConfig, backend=None, tools_enabled=False,
                  rate_limiter: RateLimiter | None = None, max_rounds: int = MAX_ROUNDS,
                  max_tool_calls: int = MAX_TOOL_CALLS, live_reads: int = MAX_LIVE_READS,
-                 prior_tokens: int = 0, verdict: dict | None = None, flags=()):
+                 prior_tokens: int = 0, verdict: dict | None = None, lead: bool = True,
+                 flags=()):
         self.provider = provider
         self.config = config
         self.backend = backend
@@ -145,6 +148,7 @@ class ChatEngine:
         self.max_tool_calls = max(0, int(max_tool_calls))
         self.max_live_reads = max(0, int(live_reads))
         self.verdict = verdict
+        self.lead = lead
         self.flags = list(flags)
         # A conversation's spend is carried across HTTP requests so the cap is a
         # conversation cap, not a per-request one.
@@ -228,7 +232,7 @@ class ChatEngine:
         def cancelled() -> bool:
             return cancel is not None and cancel.is_set()
 
-        if self.verdict is not None:
+        if self.lead and self.verdict is not None:
             yield {"event": "token", "data": {"text": self._scrub(verdict_lead(self.verdict))}}
 
         for round_number in range(self.max_rounds + 1):
@@ -307,6 +311,10 @@ class ChatEngine:
             if tail:
                 yield {"event": "token", "data": {"text": tail}}
             answer_parts += assistant_text
+            if stopped or failure is not None or self._over_budget():
+                # Part of an answer can be as wrong as a whole one.
+                for warning in self._conflict("".join(answer_parts)):
+                    yield warning
             if stopped:
                 yield self._done("cancelled")
                 return
@@ -359,12 +367,23 @@ class ChatEngine:
                 "code": "invalid_citations",
                 "message": "the model cited evidence that was not in the pack",
                 "ids": invalid}}
-        if softens(self.verdict or ({"level": "ATTENTION"} if self.flags else None), text):
-            yield {"event": "warning", "data": {
-                "code": "verdict_conflict",
-                "message": "the model sounds more reassuring than the check allows; "
-                           "go by the computed verdict and safety flags"}}
+        for warning in self._conflict(text):
+            yield warning
         yield self._done(reason, invalid_citations=invalid)
+
+    def _conflict(self, text: str) -> list[dict]:
+        """The warning for an answer that is more reassuring than what is known."""
+        found = self.verdict
+        if self.flags and (not found or found["level"] == READY):
+            # A safety flag weighs more than a verdict that knows nothing of it.
+            found = {"level": None, "reasons": self.flags}
+        if not found or not softens(found, text):
+            return []
+        return [{"event": "warning", "data": {
+            "code": "verdict_conflict", "level": found["level"],
+            "reasons": [self._scrub(reason) for reason in found.get("reasons") or []],
+            "message": "the model sounds more reassuring than the check allows; "
+                       "go by the computed verdict and safety flags"}}]
 
     def _account(self, usage: Usage | None, sent_tokens: int, text: str) -> None:
         """Count a request. What the provider did not report is estimated, so that the

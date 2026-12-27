@@ -100,19 +100,19 @@ class _BaseBackend:
 class CacheToolBackend(_BaseBackend):
     """Store/dataset reads only; never opens the adapter."""
 
-    def __init__(self, config=None, *, worker=None, session_id=None):
+    def __init__(self, config=None, *, worker=None, sources=None):
         super().__init__(config)
         self.worker = worker
-        #: The task's session, injected out-of-band so the tool loop cannot widen
-        #: its scope (the tool schemas do not expose `session_id`).
-        self.session_id = int(session_id) if session_id else None
+        #: The sessions of this turn (``evidence.Sources``), injected out-of-band so the
+        #: tool loop cannot widen its scope (the tool schemas do not expose `session_id`).
+        self.sources = sources
 
     # -- helpers -----------------------------------------------------------
     def _scope(self, store) -> int | None:
-        if self.session_id is not None:
-            return self.session_id
-        session = evidence.default_session(store)
-        return session["id"] if session else None
+        return self._sources(store).main_id
+
+    def _sources(self, store) -> evidence.Sources:
+        return self.sources or evidence.select(store)
 
     def _rows(self, columns: str, table: str, *, limit: int, where: str = "", **filters):
         """``(rows, session id)`` of the scoped session, newest first."""
@@ -149,10 +149,10 @@ class CacheToolBackend(_BaseBackend):
         return {"available": False, "reason": f"{name} is not stored; it needs a vehicle bus read",
                 "hint": "enable 'allow the assistant to read from the bus' and use source=live"}
 
-    def _codes(self) -> tuple[dict | None, int | None]:
+    def _codes(self) -> tuple[dict | None, evidence.Sources]:
         with open_store() as store:
-            scope = self._scope(store)
-            return (capture.dump_from_session(store, scope) if scope is not None else None), scope
+            sources = self._sources(store)
+            return evidence.combined_dump(store, sources), sources
 
     # -- tools -------------------------------------------------------------
     def _tool_get_adapter_status(self, args):
@@ -177,11 +177,12 @@ class CacheToolBackend(_BaseBackend):
                 "redacted": self.redacting}
 
     def _tool_read_generic_dtcs(self, args):
-        dump, scope = self._codes()
+        dump, sources = self._codes()
         if dump is None:
             return {"session_id": None, "total": None, "note": "nothing has been read yet"}
-        codes = dump["generic"]["dtcs"]
-        return {"source": "stored", "session_id": scope, "read_at": dump["generated_at"], **codes}
+        read = sources.engine or sources.main
+        return {"source": "stored", "session_id": read["id"], "read_at": read["started_at"],
+                **dump["generic"]["dtcs"]}
 
     def _tool_read_readiness(self, args):
         return self._not_stored("readiness")
@@ -199,7 +200,7 @@ class CacheToolBackend(_BaseBackend):
                 "note": "stored discovery; a live scan needs source=live", "modules": rows}
 
     def _tool_read_module_dtcs(self, args):
-        dump, scope = self._codes()
+        dump, sources = self._codes()
         if dump is None:
             return {"session_id": None, "codes_total": None, "note": "nothing has been read yet"}
         module, bus = str(args.get("module") or "").upper(), _one_bus(args)
@@ -214,7 +215,9 @@ class CacheToolBackend(_BaseBackend):
         report = evidence.code_report(dump)
         if module and not dump["modules"]:
             report["note"] = f"module {module} was not read in this session"
-        return {"source": "stored", "session_id": scope, "read_at": dump["generated_at"], **report}
+        return {"source": "stored", "session_id": sources.main_id,
+                "read_at": dump["generated_at"],
+                "engine_codes_read_at": sources.engine and sources.engine["started_at"], **report}
 
     def _tool_read_did(self, args):
         rows, scope = self._rows(
@@ -240,9 +243,11 @@ class CacheToolBackend(_BaseBackend):
 
     def _tool_get_vehicle_context(self, args):
         with open_store() as store:
-            scope = self._scope(store)
-            session = (store.session(scope) if scope is not None else None) or {}
-            vin = session.get("vin")
+            sources = self._sources(store)
+            scope = sources.main_id
+            # Both are of one car, but a module scan does not always record which.
+            vin = next((session["vin"] for session in (sources.modules, sources.engine)
+                        if session and session["vin"]), None)
             rows = [store.vehicle(vin)] if vin and store.vehicle(vin) else []
             modules = [row["request_id"] for row in store.session_rows(scope, "modules")] \
                 if scope is not None else []
@@ -258,7 +263,7 @@ class CacheToolBackend(_BaseBackend):
             "scope_session": scope,
             "vehicles": vehicles,
             "primary_vin": self._show_vin(vin) or (vehicles[0]["vin"] if vehicles else None),
-            "note": ("identity and module evidence come from one session"
+            "note": ("identity and codes were read from the same car"
                      if vin else "this session has no VIN: it may be any of these vehicles"),
             "powertrain_detected": detect_powertrain([m for m in modules if m]),
             "detection_basis": "HCP (7E2) / BPCM (7E7) answering means PHEV",
@@ -387,11 +392,11 @@ class LiveToolBackend(_BaseBackend):
 class WebToolBackend:
     """Async facade: cache reads on a thread, live reads on the bus worker."""
 
-    def __init__(self, worker, config, *, runner, session_id=None):
+    def __init__(self, worker, config, *, runner, sources=None):
         self.worker = worker
         self.config = config
         self._runner = runner  # async (name, fn) -> result
-        self.session_id = int(session_id) if session_id else None
+        self.sources = sources
 
     async def dispatch(self, name: str, args: dict) -> dict:
         spec = tool_registry.TOOLS.get(name)
@@ -401,7 +406,7 @@ class WebToolBackend:
         def cache_call():
             return tool_registry.dispatch(
                 name, args, CacheToolBackend(self.config, worker=self.worker,
-                                             session_id=self.session_id))
+                                             sources=self.sources))
 
         try:
             if spec.source != "vehicle-bus" or args.get("source") != "live":

@@ -11,6 +11,7 @@ import os
 import re
 import sqlite3
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -154,6 +155,146 @@ def test_evidence_is_the_newest_session_that_read_codes():
         response = await client.post("/api/ai/tasks/diagnose", json={"session_id": 999},
                                      headers=support.HEADERS)
         assert response.status_code == 404
+
+    support.run(app, body)
+
+
+#: A finished scan of both networks in which every vital module is clean.
+CLEAN = {"7E0": [], "744": [], "747": [], "75A": []}
+
+
+def _set(session: int, *, days: float | None = None, **columns) -> None:
+    """Change how a stored session was made: its age, its arguments, its VIN."""
+    if days is not None:
+        columns["started_at"] = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    conn = sqlite3.connect(db_path())
+    for name, value in columns.items():
+        value = json.dumps(value) if isinstance(value, dict) else value
+        conn.execute(f"UPDATE sessions SET {name} = ? WHERE id = ?", (value, session))
+    conn.commit()
+    conn.close()
+
+
+def test_an_engine_read_does_not_hide_the_module_scan():
+    app = _start(lambda request: support.openai_text("See above."))
+    full = scan({**CLEAN, "747": [("C0031", "8B")]}, vin=None)   # the web scan stores no VIN
+    _set(full, days=3, args={"bus": "both", "start": "700", "end": "7FF"})
+    engine = scan(generic={"stored": ["P0171"], "pending": [], "permanent": []}, command="dtc")
+
+    async def body(client):
+        meta, _done, answer, _events = await ask(client, "/api/ai/tasks/pretrip")
+        assert meta["verdict"]["level"] == "DO_NOT_DRIVE" and "C0031" in answer
+        used = {row["what"]: row for row in meta["evidence"]["sources"]}
+        assert used["Module codes"]["session_id"] == full
+        assert used["Module codes"]["age"] == "3 days ago" and not used["Module codes"]["gaps"]
+        assert used["Engine codes"]["session_id"] == engine
+        assert any("3 days ago" in note for note in meta["evidence"]["notes"])
+        assert any("which car" in note for note in meta["evidence"]["notes"])
+        assert "3 days ago" in answer, "an old scan was presented as current"
+        request = support.bodies()[-1]
+        found = _item(request, "E5")
+        assert found["codes_total"] == 2 and found["generic_obd_codes"][0]["code"] == "P0171"
+        assert found["module_codes"][0]["code"] == "C0031"
+        assert "3 days ago" in json.dumps(_item(request, "E3"))
+        await ask(client, "/api/ai/tasks/report")
+        assert len(_item(support.bodies()[-1], "E8")["modules"]) == 4
+        # A session the user names is used as it is.
+        meta, _done, _answer, _events = await ask(client, "/api/ai/tasks/pretrip",
+                                                  session_id=engine)
+        assert [row["what"] for row in meta["evidence"]["sources"]] == ["Engine codes"]
+        assert meta["verdict"]["level"] == "ATTENTION"
+
+    support.run(app, body)
+    # The tools of the model see the same reads.
+    tools = CacheToolBackend()
+    assert tools.call("read_generic_dtcs", {})["session_id"] == engine
+    assert tools.call("read_module_dtcs", {"module": "747"})["codes_total"] == 1
+
+
+def test_two_cars_are_never_mixed():
+    app = _start()
+    scan({"747": [("C0031", "8B")]})
+    scan(generic={"stored": []}, vin=OTHER_VIN, command="dtc")
+
+    async def body(client):
+        meta, _done, _answer, _events = await ask(client, message="codes?")
+        assert "C0031" not in _pack(support.bodies()[-1])
+        assert [row["what"] for row in meta["evidence"]["sources"]] == ["Engine codes"]
+        assert any("not read" in gap for gap in meta["verdict"]["missing"])
+        # Without a VIN, between two cars, it is not known whose scan it is.
+        scan(generic={"stored": []}, command="dtc")
+        scan({"747": [("C0031", "8B")]}, vin=None)
+        scan(generic={"stored": []}, vin=OTHER_VIN, command="dtc")
+        meta, _done, _answer, _events = await ask(client, message="codes?")
+        assert "C0031" not in _pack(support.bodies()[-1])
+        assert any("not known which car" in note for note in meta["evidence"]["notes"])
+
+    support.run(app, body)
+
+
+def test_a_narrower_scan_does_not_hide_an_older_problem():
+    app = _start()
+    first = scan({**CLEAN, "747": [("C0031", "8B")]})
+    _set(first, days=2, args={"bus": "both"})
+    second = scan({"7E0": []})
+    _set(second, args={"bus": "can-c", "module": "7E0"})
+
+    async def body(client):
+        meta, _done, answer, _events = await ask(client, "/api/ai/tasks/pretrip")
+        assert meta["verdict"]["level"] == "DO_NOT_DRIVE"
+        assert "Not read again since" in answer and "2 days ago" in answer
+        used = meta["evidence"]["sources"][0]
+        assert used["session_id"] == second
+        assert "only the main network (can-c) was scanned" in used["gaps"]
+        assert "only module 7E0 was read" in used["gaps"]
+        assert _item(support.bodies()[-1], "E7")[0]["module_codes"][0]["code"] == "C0031"
+        # A scan that was stopped says so; a whole one replaces what was known.
+        third = scan(CLEAN)
+        _set(third, args={"bus": "both"}, status="cancelled")
+        meta, _done, _answer, _events = await ask(client, "/api/ai/tasks/pretrip")
+        assert meta["verdict"]["level"] == "INCOMPLETE"
+        assert "did not finish" in meta["evidence"]["sources"][0]["gaps"][0]
+        # One in which nothing answered does not replace anything, but is mentioned.
+        scan({"7E0": "no_response"})
+        meta, _done, _answer, _events = await ask(client, "/api/ai/tasks/pretrip")
+        assert meta["evidence"]["session_id"] == third
+        assert any("could not read any module" in note for note in meta["evidence"]["notes"])
+
+    support.run(app, body)
+
+
+def test_an_engine_read_from_before_a_module_scan_is_not_current():
+    app = _start()
+    engine = scan(generic={"stored": ["P0300"], "pending": [], "permanent": []}, command="dtc")
+    full = scan(CLEAN)
+
+    async def level(client):
+        meta, _done, _answer, _events = await ask(client, "/api/ai/tasks/pretrip")
+        return meta["verdict"]
+
+    async def body(client):
+        assert (await level(client))["level"] == "DO_NOT_DRIVE", "both are from the same visit"
+        _set(engine, days=5)
+        found = await level(client)
+        assert found["level"] == "INCOMPLETE"
+        assert any("5 days ago" in gap for gap in found["missing"]), (found, full)
+
+    support.run(app, body)
+
+
+def test_comparing_skips_reads_of_the_engine_only():
+    app = _start()
+    first = scan({"747": [("C0031", "8B")]}, vin=None)
+    scan(generic={"stored": []}, command="dtc")
+    last = scan({"747": []}, vin=None)
+    scan(generic={"stored": []}, command="dtc")
+
+    async def body(client):
+        meta, _done, _answer, _events = await ask(client, "/api/ai/tasks/compare")
+        compared = meta["evidence"]["compared"]
+        assert (compared["before"]["session_id"], compared["after"]["session_id"]) == (first, last)
+        diff = _item(support.bodies()[-1], "E6")
+        assert [row["code"] for row in diff["dtcs"]["cleared"]] == ["C0031"]
 
     support.run(app, body)
 
@@ -336,6 +477,120 @@ def test_the_pretrip_check_is_never_ready_on_missing_reads():
         response = await client.post("/api/ai/tasks/pretrip", headers=support.HEADERS,
                                      json={"checks": {"dtcs": {"modules": [1, 2]}}})
         assert response.status_code == 400
+
+    support.run(app, body)
+
+
+def _conflicts(events: list) -> list[dict]:
+    return [event["data"] for event in events if event["data"].get("code") == "verdict_conflict"]
+
+
+def test_a_follow_up_cannot_take_the_verdict_back():
+    app = _start(lambda request: support.openai_text("Your car is safe to drive."),
+                 persist_conversations=True)
+    scan({**CLEAN, "747": [("C0031", "8B")]})
+
+    async def body(client):
+        meta, _done, _answer, _events = await ask(client, "/api/ai/tasks/pretrip")
+        again = {"conversation_id": meta["conversation_id"]}
+        for path in ("/api/ai/chat", "/api/ai/tasks/diagnose"):
+            meta, done, answer, events = await ask(client, path, message="So I can go?", **again)
+            assert _conflicts(events)[0]["level"] == done["verdict"]["level"] == "DO_NOT_DRIVE"
+            assert "C0031" in _conflicts(events)[0]["reasons"][0]
+            assert not answer.startswith("**Verdict") and meta["show_verdict"] is False
+        assert _item(support.bodies()[-1], "E9")["level"] == "DO_NOT_DRIVE"
+        # A new conversation starts with a question: the verdict is news, so it is shown.
+        meta, _done, answer, events = await ask(client, message="Can I go?")
+        assert meta["show_verdict"] is True and _conflicts(events)
+        # Reading one other module does not take the brake fault back.
+        _set(scan({"7E0": []}), args={"bus": "can-c", "module": "7E0"})
+        _meta, _done, _answer, events = await ask(client, message="And now?", **again)
+        assert _conflicts(events)[0]["level"] == "DO_NOT_DRIVE"
+        # Nor does withholding the car's data, also after a restart.
+        AIConfig(provider="openai_compat", model="m", base_url=REMOTE,
+                 persist_conversations=True).save()
+        for _ in range(2):
+            meta, _done, _answer, events = await ask(client, message="And now?", **again)
+            assert meta["context"] == "withheld" and "C0031" not in support.wire().split(REMOTE)[-1]
+            assert _conflicts(events)[0]["level"] == "DO_NOT_DRIVE"
+            app.state.ai_memory.clear()
+        # A new scan of the whole car does.
+        AIConfig(provider="openai_compat", model="m", base_url=LOCAL).save()
+        _set(scan(CLEAN), args={"bus": "both"})
+        meta, _done, _answer, events = await ask(client, message="And now?", **again)
+        assert meta["verdict"]["level"] == "INCOMPLETE"  # the self-tests are not stored
+
+    support.run(app, body)
+
+
+def test_a_verdict_does_not_pass_to_another_car():
+    """Not a clean bill for a car with a brake fault, nor the fault for a clean car."""
+    from pacifica_obd.web.ai import backend, evidence
+
+    scan({**CLEAN, "747": [("C0031", "8B")]}, vin=OTHER_VIN)
+    faulty = Store()
+    bad_id = faulty.sessions(1)[0]["id"]
+
+    def verdict_of(**kwargs):
+        cache = backend.CacheToolBackend(AIConfig(provider="fake", model="fake-1"))
+        return evidence.gather(cache, faulty, None, **kwargs)
+
+    danger = verdict_of().verdict
+    assert danger["level"] == "DO_NOT_DRIVE", danger
+    scan(CLEAN)
+    now = verdict_of(earlier=danger).verdict
+    assert now["level"] == "INCOMPLETE" and "C0031" not in str(now), now
+    ready = {"level": "READY", "reasons": [], "missing": [], "full": True,
+             "at": "2999-01-01T00:00:00+00:00", "session_id": faulty.sessions(1)[0]["id"]}
+    assert verdict_of(earlier=ready, session_id=bad_id).verdict["level"] == "DO_NOT_DRIVE"
+    faulty.close()
+
+
+def test_a_safety_flag_outweighs_a_ready_verdict():
+    from pacifica_obd.web.ai.chat import ChatEngine
+    from pacifica_obd.web.ai.fake import FakeProvider
+
+    engine = ChatEngine(FakeProvider(), config=AIConfig(provider="fake", model="fake-1"),
+                        verdict={"level": "READY", "reasons": []}, flags=["brake fault"])
+    assert engine._conflict("Your car is safe to drive.")
+    engine.flags = []
+    assert not engine._conflict("Your car is safe to drive.")
+
+
+def test_a_check_and_a_scan_are_judged_by_their_dates():
+    app = _start(lambda request: support.openai_text("Your car is safe to drive."))
+    clean = {"modules": [{"request_id": rid, "bus": "can-c", "status": "ok", "dtcs": []}
+                         for rid in CLEAN], "buses": ["can-c", "can-ihs"], "cancelled": False}
+    checks = {"discovery": clean, "dtcs": clean, "readiness": {"available": True, "monitors": []},
+              "generic": support.generic_codes(stored=[], pending=[], permanent=[])}
+    now = datetime.now(timezone.utc)
+
+    async def body(client):
+        async def pretrip(**payload):
+            return await ask(client, "/api/ai/tasks/pretrip", checks=checks, **payload)
+
+        _set(scan(CLEAN, vin=None), args={"bus": "both"}, days=0.1)
+        meta, _done, _answer, events = await pretrip(checks_at=now.isoformat())
+        assert meta["verdict"]["level"] == "READY" and not _conflicts(events)
+        # Nothing new was read since: the follow-up is still about that check.
+        meta, _done, _answer, events = await ask(client, message="Sure?",
+                                                 conversation_id=meta["conversation_id"])
+        assert meta["verdict"]["level"] == "READY" and not _conflicts(events)
+        # A scan that is newer than the check, or may be, is not hidden by it.
+        scan({"747": [("C0031", "8B")]}, vin=None)
+        again = {"conversation_id": meta["conversation_id"]}
+        _meta, _done, _answer, events = await ask(client, message="Sure?", **again)
+        assert _conflicts(events)[0]["level"] == "DO_NOT_DRIVE"
+        for payload in ({"checks_at": now.isoformat()}, {}):
+            meta, _done, _answer, _events = await pretrip(**payload)
+            assert meta["verdict"]["level"] == "DO_NOT_DRIVE", payload
+        # The same for the engine codes the Dashboard reads by itself.
+        later = (datetime.now(timezone.utc)).isoformat()
+        meta, _done, _answer, _events = await pretrip(checks_at=later)
+        assert meta["verdict"]["level"] == "READY"
+        scan(generic={"stored": ["P0300"], "pending": [], "permanent": []}, command="dtc")
+        meta, _done, _answer, _events = await pretrip(checks_at=later)
+        assert meta["verdict"]["level"] == "DO_NOT_DRIVE"
 
     support.run(app, body)
 

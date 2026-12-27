@@ -12,6 +12,7 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 
+from pacifica_obd.web.ai.prompts import stated_verdict
 from pacifica_obd.web.ai.providers import Message, estimate_tokens
 
 __all__ = ["Conversation", "ConversationMemory"]
@@ -31,6 +32,8 @@ class Conversation:
     vehicle_data: bool = False
     #: A session the user chose, which follow-up questions are still about.
     session_id: int | None = None
+    #: The last verdict of this tool in it: later answers may not play it down.
+    verdict: dict | None = None
 
     def window(self) -> list[Message]:
         """The latest turns that fit, starting with a question."""
@@ -81,4 +84,7 @@ class ConversationMemory:
                 for item in messages if item.get("role") in ("user", "assistant")
                 and str(item.get("content") or "").strip()]
         return Conversation(id=conversation_id, messages=kept[-KEPT_MESSAGES:], vehicle_data=True,
+                            verdict=next(filter(None, (
+                                stated_verdict(item["content"]) for item in reversed(kept)
+                                if item["role"] == "assistant")), None),
                             tokens=sum(estimate_tokens(item["content"]) for item in kept))
