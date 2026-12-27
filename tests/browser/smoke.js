@@ -324,13 +324,16 @@ async function scanProgress(browser) {
 async function reconnected(browser) {
   const page = await newPage(browser);
   let attached = true;
-  await page.route("**/api/status", async (route) => {
-    const response = await route.fetch();
-    const json = await response.json();
-    json.attached = attached;
-    json.adapter.vin = null;
-    await route.fulfill({ json });
-  });
+  // Both answers say whether the adapter is there; the top bar reads the health one.
+  for (const url of ["**/api/status", "**/api/health"]) {
+    await page.route(url, async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      if ("attached" in json) json.attached = attached;
+      Object.assign(json.adapter, { attached, vin: null });
+      await route.fulfill({ json });
+    });
+  }
   for (const url of ["**/api/obd/dtc", "**/api/uds/dtc-all"]) {
     await page.route(url, async (route) => {
       const response = await route.fetch();
