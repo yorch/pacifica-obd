@@ -1,48 +1,25 @@
 """Interactive terminal UI (Textual) for pacifica-obd.
 
-A keyboard- and mouse-driven front end for the whole ``pacifica-obd`` command
-surface:
+A keyboard- and mouse-driven front end for the ``pacifica-obd`` commands: adapter and
+engine reads, module scans, live values, the local database, and guarded writes.
 
-* adapter reads — ports, info, VIN, generic DTCs (modes 03/07/0A), live
-  supported-PID dump, watch, readiness, freeze frame, scan, raw commands,
-  module discovery, all-module UDS DTCs (0x19), ``read-did`` (0x22) and the
-  F186-F191 identification block;
-* long-running adapter work — :func:`capture` (modules + DTCs + ID block) and
-  :func:`monitor` (UDS DIDs polled into the local database);
-* offline local-database views — ``vehicles``, ``history``, ``show``,
-  ``module-map`` and the pure-Python ``seedkey-brute`` recovery;
-* guarded writes — ``security`` (0x27 seed/key), ``write-did`` (0x2E) and
-  ``routine`` (0x31). These never auto-send: a dialog states the exact request
-  and the Security-Gateway/irreversibility warning, and only an explicit "yes"
-  reaches the adapter.
+It only renders and dispatches. Reads come from :mod:`capture` (modules, over UDS) and
+:mod:`obd_generic` (the engine computer, through :mod:`obd_link`), what a raw command may
+do from :mod:`raw_guard`, and unlocks and writes go through :mod:`diag_session`.
 
 Design notes
 ------------
-* The serial transport is synchronous and blocking, so every operation runs on
-  a Textual **thread worker**; results are handed back to the UI thread with
-  ``App.call_from_thread``. Nothing blocking ever runs on the event loop.
-* A single non-blocking lock means only one operation owns the adapter at a
-  time; a second request is refused with a visible message instead of
-  interleaving two conversations on the same CAN bus. Offline operations take
-  the same lock so the busy state stays consistent (they just ignore the
-  handle).
-* Lifecycle: the protocol is snapshotted with ``current_protocol()`` when the
-  port opens and restored with ``restore_protocol()`` before ``close()`` on
-  disconnect / app exit. That is deliberately the raw transport rather than
-  :class:`pacifica_obd.adapter.ElmAdapter` (the CLI's one-shot wrapper): the TUI
-  must be able to close a port *without* commanding a bus another worker still
-  owns.
-* Exceptions never reach the UI as a traceback: worker bodies are wrapped and
-  reported as log lines plus a notification.
-* The TUI stays on the raw transport for the generic OBD commands the CLI runs
-  through python-OBD (``dtc``, ``live``, ``scan``): handing the port back and
-  forth would close/reopen it, and ``cli.connect()`` is free to ``sys.exit``.
-
-Protocol/parsing logic is never re-implemented here: the UDS layer
-(:mod:`pacifica_obd.uds`), the adapter helpers (:mod:`pacifica_obd.adapter`),
-the optional external ECU database reader (:mod:`pacifica_obd.database`), the
-seed/key tools (:mod:`pacifica_obd.seedkey`) and the store (:mod:`pacifica_obd.store`)
-do the work; this module only drives them and renders the results.
+* The serial transport blocks, so every operation runs on a Textual **thread worker** and
+  hands results to the UI thread with ``call_from_thread``.
+* One lock means only one operation owns the adapter at a time; a second request is
+  refused with a message instead of interleaving two conversations on one bus.
+* The protocol is snapshotted when the port opens and restored before it closes. That uses
+  the raw transport rather than :class:`adapter.ElmAdapter`, because the TUI must be able
+  to close a port *without* commanding a bus another worker still owns.
+* Nothing that changes the car or the adapter is sent without a dialog that shows the
+  exact request, starts on Cancel, and wants the module's ID (or the exact raw command)
+  typed. A dialog never opens over another one: it could catch keys meant for the first.
+* A read that failed is always shown as failed, never as "none" or zero.
 
 Launch with ``pacifica-obd tui`` (or ``python -c 'from pacifica_obd.tui import run; run()'``).
 """
@@ -61,7 +38,6 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
-from obd.codes import DTC as _DTC_TEXT
 from rich.table import Table
 from rich.text import Text
 from serial.tools import list_ports
@@ -85,45 +61,46 @@ from textual.widgets import (
     Switch,
 )
 
+from pacifica_obd import capture, obd_generic, raw_guard
 from pacifica_obd.adapter import (
     AdapterError,
+    address_module,
     configure_bus,
     current_protocol,
     find_port,
-    must_ok,
     reset_flow_control,
     restore_protocol,
 )
-from pacifica_obd.cli import (
-    DEFAULT_BAUD,
-    DEFAULT_WATCH,
-    _FREEZE_PIDS,
-    _WRITE_WARNING,
-)
 from pacifica_obd.database import EcuDatabase, default_db
-from pacifica_obd.elm import Elm327, Elm327Error
-from pacifica_obd.profiles import (
-    addresses as module_addresses,
-    looks_like_vin,
-    response_id,
-    year_from_vin,
+from pacifica_obd.diag_session import (
+    HOLD_LIMIT_S,
+    UNLOCK_NOTICE,
+    SessionKeeper,
+    confirm_unlock,
+    prepare_unlock,
 )
+from pacifica_obd.elm import Elm327, Elm327Error, OutcomeUnknown
+from pacifica_obd.fca_keys import resolve_builtin
+from pacifica_obd.obd_link import ElmObd
+from pacifica_obd.pacifica_data import module_row, modules as known_modules
+from pacifica_obd.profiles import looks_like_vin, normalize_vin, year_from_vin
+from pacifica_obd.security import SecurityLeaseStore
 from pacifica_obd.seedkey import SeedKeyError, load_provider
 from pacifica_obd.store import Store, logging_enabled
 from pacifica_obd.uds import (
-    BUS_PROTOCOL as _BUS_PROTOCOL,
-    INFO_DIDS as _INFO_DIDS,
-    classify_dtc_response as _classify_dtc_response,
-    did_ascii as _did_ascii,
-    did_value as _did_value,
-    enter_session as _uds_enter_session,
-    parse_dtcs as _parse_dtcs,
-    parse_uds_frame as _parse_uds_frame,
-    provider_context,
-    read_did as _read_did,
+    count_dtcs,
+    did_ascii,
+    did_value,
+    dtc_state,
+    is_counted,
+    negative_code,
+    nrc_text,
+    parse_uds_frame,
+    read_did,
+    read_wait,
+    request_seed,
     routine_control,
-    security_access,
-    write_did as uds_write_did,
+    write_did,
 )
 
 __all__ = ["run", "PacificaTui"]
@@ -144,11 +121,20 @@ class _SearchAborted(Exception):
 # Bound on the (uncancellable, in-library) seed/key search so a slow plugin
 # cannot hold the adapter lock forever; Stop also trips it via the cancel event.
 BRUTE_BUDGET_SECONDS = 30.0
+# A 4-byte seed/key secret is 2**32 candidates: minutes-to-hours of uncancellable
+# Python in one thread. The TUI caps it (and says so); the CLI can still do it.
+MAX_BRUTE_WIDTH = 3
 
-
-# Per-request CAN timeout (STPTO) and the derived read wait, mirroring the CLI.
+DEFAULT_BAUD = 115200
 DEFAULT_TIMEOUT_MS = 100
 MAX_LOG_LINES = 4000
+#: Rows of one kind shown at once; the rest are counted, never silently dropped.
+MAX_ROWS = 200
+#: How long an operation waits for the short keep-alive message to finish.
+KEEPALIVE_GRACE_S = 1.5
+SCAN_RANGE = "%03X-%03X" % (capture.SCAN_START, capture.SCAN_END)
+DEFAULT_PIDS = ("RPM", "SPEED", "COOLANT_TEMP", "ENGINE_LOAD", "CONTROL_MODULE_VOLTAGE",
+                "ELM_VOLTAGE")
 
 _BUS_LABELS = {
     "can-c": "CAN-C (HS 500k)",
@@ -156,240 +142,143 @@ _BUS_LABELS = {
     "both": "both buses",
 }
 
-# Protocol snapshot shape returned by cli.current_protocol().
+#: What to say about a read that did not work (never a zero).
+_READ_TEXT = {
+    "no_response": "no answer",
+    "negative": "refused by the module",
+    "not_supported": "not supported",
+    "not_read": "not read",
+}
+_CODE_KINDS = (("stored", "Stored"), ("pending", "Pending"), ("permanent", "Permanent"))
+_STATE_TEXT = {"active": "active now", "stored": "stored", "pending": "pending",
+               "history": "past, not active", "not_tested": "never tested",
+               "permanent": "permanent"}
+
+#: Outcome of one guarded request, in words, with a style. Only "ok" is good news.
+_OUTCOME = {
+    "ok": ("accepted by the module", "bold green"),
+    "unlocked": ("unlocked", "bold green"),
+    "already_unlocked": ("already unlocked (the module sent an all-zero seed)", "bold green"),
+    "negative": ("refused by the module; nothing was changed", "bold yellow"),
+    "rejected": ("the module rejected the key; it stays locked", "bold red"),
+    "pending": ("outcome unknown", "bold red"),
+    "not_sent": ("not sent: the adapter did not accept the request", "bold yellow"),
+    "no_response": ("no answer: it may or may not have worked. Do not repeat it; "
+                    "re-read to check", "bold red"),
+    "wrong_responder": ("another module answered: outcome unknown. Do not repeat it; "
+                        "re-read to check", "bold red"),
+    "unexpected": ("unexpected answer: outcome unknown. Do not repeat it; "
+                   "re-read to check", "bold red"),
+}
+
+#: Why a seed request, or the key computed from it, came to nothing.
+_SEED_TEXT = {
+    "no_response": "the module did not answer the seed request",
+    "not_sent": "the adapter did not accept the seed request",
+    "wrong_responder": "another module answered the seed request",
+    "unexpected": "the answer to the seed request was not a seed",
+    "malformed": "the module sent an empty seed",
+    "no_key_provider": "the key provider declined to compute a key",
+}
+
+_WRITE_WARNING = ("WRITE OPERATION: this can change how the vehicle behaves and this tool "
+                  "cannot undo it. The Security Gateway on 2018 and newer vehicles usually "
+                  "blocks it without a bypass.")
+
+# python-OBD's unit names are long; the live table is narrow.
+_UNITS = {
+    "revolutions_per_minute": "rpm", "kilometer_per_hour": "km/h", "degree_Celsius": "°C",
+    "percent": "%", "volt": "V", "kilopascal": "kPa", "degree": "°", "kilometer": "km",
+    "second": "s", "minute": "min", "gps": "g/s", "gram / second": "g/s",
+    "gram_per_second": "g/s", "milliampere": "mA", "liter_per_hour": "L/h",
+}
+_SHORT_COLUMNS = frozenset({"Bus", "Code", "Request", "Response", "DID", "PID", "Value", "#"})
+# Not values: bitmaps, and a status word the Readiness action decodes.
+_NOT_VALUES = ("PIDS_", "STATUS")
+
+# Protocol snapshot shape returned by adapter.current_protocol().
 Snapshot = tuple[str, str | None] | None
 
+
 # --------------------------------------------------------------------------- #
-# generic OBD-II PID decoding (raw mode 01, no python-OBD needed)
+# wording
 # --------------------------------------------------------------------------- #
-# name -> (mode-01 PID code, payload bytes required, decoder, unit). The payload
-# is everything after the "41 <pid>" echo of the reply.
-Pid = tuple[int, int, Callable[[bytes], float], str]
+def _bus_label(bus: str) -> str:
+    return _BUS_LABELS.get(bus, bus)
 
 
-def _u8(data: bytes) -> float:
-    return float(data[0])
+def _module_name(module: str) -> str:
+    """The module's name in the bundled dataset, or ''."""
+    return (module_row(module) or {}).get("name") or ""
 
 
-def _temp(data: bytes) -> float:
-    return float(data[0] - 40)
+def _module_label(module: str) -> str:
+    name = _module_name(module)
+    return f"{module} ({name})" if name else module
 
 
-def _percent(data: bytes) -> float:
-    return data[0] * 100.0 / 255.0
+def _target_bus(bus: str, module: str) -> str:
+    """The one bus to use for `module` when "both" is selected."""
+    if bus != "both":
+        return bus
+    return (module_row(module) or {}).get("bus") or "can-c"
 
 
-def _rpm(data: bytes) -> float:
-    return ((data[0] << 8) | data[1]) / 4.0
+def _number(value: float) -> str:
+    """A reading with up to three decimals, never rounded to fewer digits than that."""
+    text = f"{value:.3f}"
+    return text.rstrip("0").rstrip(".")
 
 
-def _maf(data: bytes) -> float:
-    return ((data[0] << 8) | data[1]) / 100.0
+def _live_cells(row: dict) -> dict[str, str]:
+    """``{value, unit}`` for one ``obd_generic.read_live`` row."""
+    if row["status"] != "ok":
+        return {"value": _READ_TEXT.get(row["status"], row["status"]), "unit": ""}
+    value = row["value"]
+    if isinstance(value, dict) and "value" in value:
+        unit = str(value.get("unit") or "")
+        return {"value": _number(value["value"]), "unit": _UNITS.get(unit, unit)}
+    if isinstance(value, (list, tuple)):
+        value = ", ".join(str(item) for item in value if item)
+    return {"value": str(value), "unit": ""}
 
 
-_PIDS: dict[str, Pid] = {
-    "RPM": (0x0C, 2, _rpm, "rpm"),
-    "SPEED": (0x0D, 1, _u8, "km/h"),
-    "COOLANT_TEMP": (0x05, 1, _temp, "°C"),
-    "ENGINE_LOAD": (0x04, 1, _percent, "%"),
-    "THROTTLE_POS": (0x11, 1, _percent, "%"),
-    "INTAKE_TEMP": (0x0F, 1, _temp, "°C"),
-    "MAF": (0x10, 2, _maf, "g/s"),
-    "FUEL_LEVEL": (0x2F, 1, _percent, "%"),
-}
-# ATRV is an adapter command, not a PID; handled separately in the poll loop.
-_VOLTAGE_KEY = "ELM_VOLTAGE"
-_PID_NAMES = [*_PIDS, _VOLTAGE_KEY]
-# PID code -> decoder, so the "live" dump can decode any PID we know how to.
-_PID_BY_CODE: dict[int, tuple[str, int, Callable[[bytes], float], str]] = {
-    code: (name, needed, decoder, unit) for name, (code, needed, decoder, unit) in _PIDS.items()
-}
-
-# Generic (non-UDS) trouble-code services and their 0x40 replies.
-_GENERIC_DTC_MODES = (
-    ("03", "Stored (mode 03)"),
-    ("07", "Pending (mode 07)"),
-    ("0A", "Permanent (mode 0A)"),
-)
-
-# A 4-byte seed/key secret is 2**32 candidates: minutes-to-hours of uncancellable
-# Python in one thread. The TUI caps it (and says so); the CLI can still do it.
-MAX_BRUTE_WIDTH = 3
-
-# Readiness (mode 01 PID 01) bit names, copied from python-OBD's obd/codes.py so
-# the layout matches `obd.decoders.status` exactly (see _decode_readiness).
-_BASE_TESTS = ["MISFIRE_MONITORING", "FUEL_SYSTEM_MONITORING", "COMPONENT_MONITORING"]
-_SPARK_TESTS: list[str | None] = [
-    "CATALYST_MONITORING",
-    "HEATED_CATALYST_MONITORING",
-    "EVAPORATIVE_SYSTEM_MONITORING",
-    "SECONDARY_AIR_SYSTEM_MONITORING",
-    None,
-    "OXYGEN_SENSOR_MONITORING",
-    "OXYGEN_SENSOR_HEATER_MONITORING",
-    "EGR_VVT_SYSTEM_MONITORING",
-]
-_COMPRESSION_TESTS: list[str | None] = [
-    "NMHC_CATALYST_MONITORING",
-    "NOX_SCR_AFTERTREATMENT_MONITORING",
-    None,
-    "BOOST_PRESSURE_MONITORING",
-    None,
-    "EXHAUST_GAS_SENSOR_MONITORING",
-    "PM_FILTER_MONITORING",
-    "EGR_VVT_SYSTEM_MONITORING",
-]
-_MONITOR_LABELS = {
-    "MISFIRE_MONITORING": "Misfire",
-    "FUEL_SYSTEM_MONITORING": "Fuel system",
-    "COMPONENT_MONITORING": "Components",
-    "CATALYST_MONITORING": "Catalyst",
-    "HEATED_CATALYST_MONITORING": "Heated catalyst",
-    "EVAPORATIVE_SYSTEM_MONITORING": "Evaporative system",
-    "SECONDARY_AIR_SYSTEM_MONITORING": "Secondary air",
-    "OXYGEN_SENSOR_MONITORING": "Oxygen sensor",
-    "OXYGEN_SENSOR_HEATER_MONITORING": "Oxygen sensor heater",
-    "EGR_VVT_SYSTEM_MONITORING": "EGR/VVT",
-    "NMHC_CATALYST_MONITORING": "NMHC catalyst",
-    "NOX_SCR_AFTERTREATMENT_MONITORING": "NOx/SCR",
-    "BOOST_PRESSURE_MONITORING": "Boost pressure",
-    "EXHAUST_GAS_SENSOR_MONITORING": "Exhaust gas sensor",
-    "PM_FILTER_MONITORING": "PM filter",
-}
+def _monitor_label(name: str) -> str:
+    """``EGR_VVT_SYSTEM_MONITORING`` -> ``EGR VVT system``."""
+    words = name.removesuffix("_MONITORING").split("_")
+    kept = {"EGR", "VVT", "NMHC", "NOX", "SCR", "PM"}
+    text = " ".join(word if word in kept else word.lower() for word in words)
+    return text[:1].upper() + text[1:]
 
 
-def _bit(data: bytes, index: int) -> bool:
-    """MSB-first bit read over a payload, as used by mode 01 PID 01."""
-    byte = index // 8
-    if byte >= len(data):
-        return False
-    return bool(data[byte] & (0x80 >> (index % 8)))
+def _dtc_name(dtc: dict) -> str:
+    failure = dtc.get("failure_type")
+    return f"{dtc['code']}-{failure}" if failure else str(dtc["code"])
 
 
-def _decode_readiness(data: bytes) -> dict:
-    """Decode a 4-byte mode 01 PID 01 payload (SAE J1979)."""
-    compression = _bit(data, 12)
-    monitors: list[tuple[str, bool, bool]] = []
-    for i, name in enumerate(reversed(_BASE_TESTS)):
-        monitors.append((name, _bit(data, 13 + i), not _bit(data, 9 + i)))
-    table = _COMPRESSION_TESTS if compression else _SPARK_TESTS
-    for i, name in enumerate(reversed(table)):
-        if name is None:  # reserved bit
-            continue
-        monitors.append((name, _bit(data, 16 + i), not _bit(data, 24 + i)))
-    return {
-        "mil": _bit(data, 0),
-        "dtc_count": data[0] & 0x7F,
-        "ignition": "compression" if compression else "spark",
-        "monitors": monitors,
-    }
+def _reason(info: dict) -> str:
+    """The key selector's reason without its command-line flag names."""
+    text = info.get("reason") or "no algorithm"
+    return re.sub(r" \(--[\w-]+\)", "", text)
 
 
-def _decode_obd_dtc(data: bytes) -> str | None:
-    """Two-byte OBD DTC (e.g. from mode 01 PID 02) -> 'P0300'."""
-    if data[0] == 0 and data[1] == 0:
-        return None
-    letter = "PCBU"[(data[0] >> 6) & 0x03]
-    return f"{letter}{(data[0] >> 4) & 0x03}{data[0] & 0x0F:X}{data[1]:02X}"
+def _outcome_rows(result: dict) -> tuple[list[tuple[str, str]], str]:
+    """Table rows describing one guarded request, and the style of the headline."""
+    text, style = _OUTCOME.get(result["status"], (result["status"], "bold yellow"))
+    rows = [("Result", text)]
+    if result.get("nrc_text"):
+        rows.append(("Module said", f"{result['nrc_text']} (0x{result['nrc']})"))
+    if result.get("reason"):
+        rows.append(("What to do", result["reason"]))
+    if result.get("request"):
+        rows.append(("Request", result["request"]))
+    rows.append(("Raw answer", result.get("raw") or "—"))
+    return rows, style
 
 
-def _decode_generic_dtcs(payload: bytes) -> list[str]:
-    """Decode a mode 03/07/0A payload: a count byte then two bytes per code.
-
-    Mirrors python-OBD's ``dtc`` decoder, which drops the mode byte *and* the
-    reported DTC count before pairing the remaining bytes (``43 01 03 00`` is one
-    code, P0300 — not P0103).
-    """
-    codes: list[str] = []
-    data = payload[1:]  # payload[0] is the number of codes that follow
-    for index in range(1, len(data), 2):  # pair up, ignoring an odd trailing byte
-        code = _decode_obd_dtc(data[index - 1:index + 1])
-        if code is not None:  # 00 00 padding
-            codes.append(code)
-    return codes
-
-
-def _dtc_description(code: str) -> str:
-    """Human description from python-OBD's code table (same text as the CLI)."""
-    return str(_DTC_TEXT.get(code, ""))
-
-
-def _decode_vin(uds: str) -> str | None:
-    """Pull the VIN out of a mode 09 02 ('4902…') payload."""
-    if not uds.startswith("4902"):
-        return None
-    body = uds[4:]
-    if not body or len(body) % 2 or not re.fullmatch(r"[0-9A-Fa-f]+", body):
-        return None
-    raw = bytes.fromhex(body)
-    if len(raw) >= 18 and raw[0] == 0x01:  # drop the ISO 14229 data-item counter
-        raw = raw[1:]
-    text = "".join(chr(byte) for byte in raw if 0x20 <= byte <= 0x7E)
-    text = re.sub(r"[^0-9A-Za-z]", "", text)
-    return text[:17] if len(text) >= 17 else None
-
-
-def _parse_voltage(lines: list[str]) -> float | None:
-    """ATRV answers '12.4' (some clones append a unit)."""
-    for line in lines:
-        match = re.search(r"\d+(?:\.\d+)?", line)
-        if match:
-            return float(match.group(0))
-    return None
-
-
-def _payload_after(lines: list[str], prefix: str) -> bytes | None:
-    """Return the hex payload following `prefix` in a single UDS/OBD reply."""
-    _, uds = _parse_uds_frame(lines)
-    if uds is None or not uds.startswith(prefix):
-        return None
-    body = uds[len(prefix):]
-    if not body or len(body) % 2 or not re.fullmatch(r"[0-9A-Fa-f]+", body):
-        return None
-    return bytes.fromhex(body)
-
-
-def _read_vin(elm, wait: float) -> str | None:
-    """Read the VIN with generic mode 09 02 (works without a UDS session)."""
-    elm.cmd("ATSH 7E0")
-    payload = _payload_after(elm.cmd("0902", wait=wait), "4902")
-    if payload is None:
-        return None
-    return _decode_vin("4902" + payload.hex().upper())
-
-
-def _read_uds_vin(
-    elm,
-    wait: float,
-    cancel: threading.Event,
-    warn: Callable[[str], None] | None = None,
-) -> str | None:
-    """VIN over UDS F190 from the known module addresses (mirrors the CLI).
-
-    Some vehicles (e.g. the Pacifica Hybrid) do not serve mode 09 02 at all but
-    do return F190 from their powertrain/body modules.
-    """
-    for bus in ("can-c", "can-ihs"):
-        if cancel.is_set():
-            return None
-        try:
-            _prepare_bus(elm, bus, warn)
-        except (AdapterError, Elm327Error):
-            continue
-        for _name, request, response in module_addresses(bus, powertrain="phev"):
-            if cancel.is_set():
-                return None
-            rid = "%03X" % request
-            if not _address(elm, rid, warn):
-                continue
-            learned = _enter_session(elm, rid, wait)
-            expect = ("%03X" % response if response else None) or learned
-            record = _read_did(elm, 0xF190, wait, expect_header=expect)
-            if record["status"] == "ok" and looks_like_vin(record.get("ascii")):
-                return record["ascii"]
-    return None
-
-
+# --------------------------------------------------------------------------- #
+# seed/key recovery (offline)
+# --------------------------------------------------------------------------- #
 # Recovery runs in a child interpreter: a plugin is arbitrary code and the
 # library's search loop cannot be interrupted from another thread, so the only
 # reliable Stop/budget guarantee is to terminate the process.
@@ -452,203 +341,9 @@ def _run_brute_subprocess(
         return {"error": (err or text or "unreadable result from the recovery process").strip()}
 
 
-def _enter_session(elm, rid: str | None = None, wait: float = 0.5) -> str | None:
-    """``uds.enter_session``; ISO-TP flow control stays in automatic mode.
-
-    Reply correlation is handled by the receive filter (``ATCRA``), never by
-    manual flow control — see AGENTS.md.
-    """
-    return _uds_enter_session(elm, rid, wait)
-
-
-def _known_response_id(request_id: str) -> str | None:
-    """Response ID for a request ID from the profile tables, if we know one.
-
-    Used to attribute replies to the module we asked: without an expectation a
-    stray frame from another ECU could be recorded against the wrong module.
-    """
-    try:
-        return "%03X" % response_id(int(request_id, 16))
-    except ValueError:
-        return None
-
-
-def _supported_pids(elm, wait: float, cancel: threading.Event) -> list[int]:
-    """Decode the mode-01 supported-PID bitmaps (01 00 / 20 / 40 / 60)."""
-    found: list[int] = []
-    base = 0x00
-    for _block in range(4):
-        if cancel.is_set():
-            break
-        payload = _payload_after(elm.cmd("01%02X" % base, wait=wait), "41%02X" % base)
-        if payload is None or len(payload) < 4:
-            break
-        for index, byte in enumerate(payload[:4]):
-            for bit in range(8):
-                if byte & (0x80 >> bit):
-                    found.append(base + index * 8 + bit + 1)
-        next_base = base + 0x20
-        if next_base not in found:  # the continuation bit was clear
-            break
-        base = next_base
-    return found
-
-
-def _protocol_label(snapshot: Snapshot) -> str:
-    """Render a current_protocol() snapshot for the status bar."""
-    if not snapshot:
-        return "—"
-    kind, token = snapshot
-    if kind == "auto":
-        return "auto"
-    return f"{kind.upper()} {token}"
-
-
-def _probe_wait(timeout_ms: int = DEFAULT_TIMEOUT_MS) -> float:
-    """Read wait used by the CLI for UDS probes/DID reads."""
-    return max(0.25, timeout_ms / 1000 + 0.15)
-
-
-def _buses_for(bus: str) -> list[str]:
-    if bus == "both":
-        return ["can-c", "can-ihs"]
-    return [bus if bus in _BUS_PROTOCOL else "can-c"]
-
-
 # --------------------------------------------------------------------------- #
 # adapter plumbing
 # --------------------------------------------------------------------------- #
-def _prepare_bus(
-    elm: Elm327,
-    bus: str,
-    warn: Callable[[str], None] | None = None,
-    timeout_ms: int = DEFAULT_TIMEOUT_MS,
-) -> int:
-    """Pin the STN preset for `bus`, aim requests at the PCM and clear filters.
-
-    ``configure_bus`` (reused from the CLI) leaves the CAN receive address
-    filter alone; a previous session read leaves it narrowed to one ECU, which
-    would silently hide every other module, so clear it here.
-
-    The request header is required to be acknowledged: if a stale header from an
-    earlier raw command survived, mode 01/02 reads would go to another ECU and we
-    would present that module's data as the PCM's. The filter clear is only
-    warned about, because a surviving filter shows up as missing modules rather
-    than as someone else's data.
-
-    Automatic ISO-TP flow control is restored here too: UDS reads set it manually
-    per responder, and the CLI can leave it set (it exits), but a long-lived TUI
-    would otherwise send later mode 01/09 flow-control frames to a stale address.
-    """
-    protocol = configure_bus(elm, bus, timeout_ms)
-    reset_flow_control(elm)
-    must_ok(elm, "ATSH 7E0")
-    if not _acknowledged(elm.cmd("ATCRA")):
-        _warn(warn, "'ATCRA' was not acknowledged; a stale ECU filter may hide modules")
-    return protocol
-
-
-def _acknowledged(lines: list[str]) -> bool:
-    """True if any response line is the adapter's 'OK'."""
-    return any("OK" in line.upper() for line in lines)
-
-
-def _warn(warn: Callable[[str], None] | None, message: str) -> None:
-    if warn is not None:
-        warn(message)
-
-
-def _probe_modules_multi(
-    elm: Elm327,
-    start: int,
-    end: int,
-    probes: Sequence[str],
-    wait: float,
-    cancel: threading.Event,
-    warn: Callable[[str], None] | None = None,
-    receive_id: Callable[[int], int] | None = response_id,
-) -> Iterator[dict]:
-    """Cancellable multi-service probe, mirroring ``uds.probe_ids_multi``.
-
-    Many modules reject ``10 03`` but answer ``22 F190`` (and vice versa), so the
-    CLI tries several services; this is the cancellable equivalent (the library
-    generator cannot be interrupted and only yields responders, so a Stop press
-    while scanning an empty range would otherwise have no effect). ``receive_id``
-    applies the same receive-address fix as the CLI, without which the adapter
-    silently drops ``-0x280`` and CAN-IHS answers. An ID whose ``ATSH`` is
-    rejected is skipped rather than misattributed to the previous module.
-    """
-    known: set[int] = set()
-    ignored: set[int] = set()
-    for probe in probes:
-        service = int(probe[:2], 16)
-        for rid in range(start, end + 1):
-            if cancel.is_set():
-                return
-            if rid in known:
-                continue
-            if not _acknowledged(elm.cmd("ATSH %03X" % rid)):
-                _warn(warn, f"ATSH {rid:03X} was not acknowledged; skipping that ID")
-                known.add(rid)
-                continue
-            mapped: str | None = None
-            if receive_id is not None:
-                try:
-                    mapped = "%03X" % receive_id(rid)
-                    elm.cmd("ATCRA " + mapped)
-                except Exception:  # noqa: BLE001 - no mapping (e.g. broadcast)
-                    elm.cmd("ATAR")
-            header, uds = _parse_uds_frame(elm.cmd(probe, wait=wait))
-            if header is None:
-                continue
-            if mapped is not None and header != mapped:
-                # Someone else answered. Yielding this pair would outrank the
-                # known mapping downstream, so ignore it and let the next probe
-                # service try the same ID.
-                if rid not in ignored:
-                    ignored.add(rid)
-                    _warn(warn, f"{rid:03X} answered from {header}, expected {mapped}; ignoring")
-                continue
-            if uds.startswith("%02X" % (service + 0x40)):
-                kind = "positive"
-            elif uds.startswith("7F"):
-                kind = "negative"
-            else:
-                kind = "other"
-            known.add(rid)
-            yield {
-                "request_id": "%03X" % rid,
-                "response_id": header,
-                "kind": kind,
-                "probe": probe,
-                "session_response": uds,
-            }
-
-
-def _address(elm: Elm327, rid: str, warn: Callable[[str], None] | None = None) -> bool:
-    """Aim the adapter at one module: set the RX filter, then set the header.
-
-    Non-standard modules answer at an address other than ``request + 8``, and the
-    adapter needs the receive filter (``ATCRA``) pointed at the responder so it can
-    reassemble (and flow-control) multi-frame replies. When the profile knows the
-    responder we filter to it; otherwise the filter is cleared to accept any reply.
-    ISO-TP flow control is deliberately left in the adapter's automatic mode:
-    forcing it into user-defined mode switches the STN to an indexed frame format
-    that breaks multi-frame parsing.
-
-    Returns False if the adapter rejected the header, in which case the caller
-    must skip the module — the previous one would still be selected.
-    """
-    mapped = _known_response_id(rid)
-    reply = elm.cmd("ATCRA " + mapped) if mapped else elm.cmd("ATCRA")
-    if not _acknowledged(reply):
-        _warn(warn, "'ATCRA' was not acknowledged; replies may be missed")
-    if not _acknowledged(elm.cmd("ATSH " + rid)):
-        _warn(warn, f"'ATSH {rid}' was not acknowledged; skipping this module")
-        return False
-    return True
-
-
 def _list_serial_ports() -> list[str]:
     """Enumerate candidate serial devices *without* opening any of them.
 
@@ -675,7 +370,7 @@ def _list_serial_ports() -> list[str]:
     return sorted(names, key=rank)
 
 
-def _release_handle(elm: Elm327, previous: Snapshot) -> None:
+def _release_handle(elm, previous: Snapshot) -> None:
     """Restore the protocol snapshot and close the port. Never raises."""
     try:
         restore_protocol(elm, previous)
@@ -684,8 +379,12 @@ def _release_handle(elm: Elm327, previous: Snapshot) -> None:
     elm.close()
 
 
-def _open_adapter(port: str) -> tuple[Elm327, Snapshot, str]:
-    """Open the port, snapshot the protocol and read the adapter ID."""
+def _open_adapter(port: str) -> tuple[SessionKeeper, Snapshot, str]:
+    """Open the port, snapshot the protocol and read the adapter ID.
+
+    ``Elm327`` itself refuses a serial device that does not answer like an adapter.
+    Everything is sent through the keeper, so it always knows which module is unlocked.
+    """
     elm = Elm327(port, DEFAULT_BAUD, timeout=1.0)
     try:
         previous = current_protocol(elm)
@@ -693,116 +392,12 @@ def _open_adapter(port: str) -> tuple[Elm327, Snapshot, str]:
     except Exception:
         elm.close()
         raise
-    return elm, previous, (lines[0].strip() if lines else "")
-
-
-def _open_writable_store() -> Store | None:
-    """Writable log database, or None when logging is off/unavailable."""
-    if not logging_enabled():
-        return None
-    try:
-        store = Store()
-    except Exception:  # noqa: BLE001 - persistence must never break a command
-        return None
-    return store if store.available else None
-
-
-def _open_readonly_store() -> Store | None:
-    """Read-only database for the offline views; None when there is none."""
-    try:
-        store = Store(readonly=True)
-    except Exception:  # noqa: BLE001
-        return None
-    return store if store.available else None
-
-
-def _write_warning() -> Text:
-    """The CLI's SGW/irreversibility warning, as renderable text."""
-    return Text.from_markup(_WRITE_WARNING)
-
-
-def _addressed_session(
-    elm, bus: str, module: str, wait: float, timeout_ms: int = DEFAULT_TIMEOUT_MS
-) -> tuple[str, str]:
-    """Configure the bus, address `module` and require an extended session.
-
-    Deliberately *not* ``cli._addr_and_session``: that helper leaves the receive
-    filter untouched (a filter left by an earlier read would hide this module's
-    session reply) and forces ISO-TP flow control into user-defined mode, which
-    switches the STN to an indexed frame format that breaks multi-frame parsing
-    (see AGENTS.md). The receive filter is pointed at the responder instead, and
-    the ECU must answer ``5003`` — without that, a write could land on whatever
-    ECU was selected by the previous command.
-    """
-    configure_bus(elm, bus, timeout_ms)
-    reset_flow_control(elm)  # stay in the adapter's automatic mode
-    rid = _parse_module_id(module) or module
-    if not _address(elm, rid):
-        raise AdapterError(f"could not address module {rid}; refusing")
-    expected = _known_response_id(rid)
-    if expected is None:
-        # A guarded write has to be verifiable: without a physical response
-        # address a stray ECU's 5003 could authorise it (0x7DF is broadcast and
-        # cannot answer at all).
-        raise AdapterError(
-            f"no known response address for module {rid}; refusing this operation"
-        )
-    header, uds = _parse_uds_frame(elm.cmd("1003", wait=wait), prefer_header=expected)
-    if header is None or not (uds or "").startswith("5003"):
-        raise AdapterError(f"module {rid} did not enter an extended session; refusing")
-    if expected is not None and header != expected:
-        # A stray ECU answered: its session (and later its seed/ack) must not be
-        # treated as this module's, or a key could be sent to the wrong address.
-        raise AdapterError(f"module {rid} answered from {header}, expected {expected}; refusing")
-    return rid, header
+    return SessionKeeper(elm), previous, (lines[0].strip() if lines else "")
 
 
 # --------------------------------------------------------------------------- #
 # input validation (the UI counterpart of the CLI's argparse types)
 # --------------------------------------------------------------------------- #
-def _ecu_for_module(module_hex: str) -> str | None:
-    """Map a CAN request id to the dataset's ECU name (``742`` -> ``IPC_PN``)."""
-    from pacifica_obd import pacifica_data
-
-    try:
-        want = int(str(module_hex), 16)
-    except (TypeError, ValueError):
-        return None
-    for row in pacifica_data.modules():
-        request = row.get("request")
-        if request is None:
-            continue
-        try:
-            if int(str(request), 16) == want:
-                return row.get("ecu")
-        except ValueError:
-            continue
-    return None
-
-
-def _builtin_provider(module_hex: str, level: int,
-                      device_id: int | None = None,
-                      variant_id: int | None = None):
-    """``(provider, info)`` from the shipped selector; ``provider`` is None on refusal.
-
-    A refusal is returned rather than raised so the caller can show the candidate
-    list and send nothing — a guessed key can lock a module.
-    """
-    from pacifica_obd import fca_keys
-
-    ecu = _ecu_for_module(module_hex)
-    if not ecu:
-        return None, {
-            "status": "unmapped",
-            "reason": f"{module_hex} is not in the bundled dataset",
-            "candidates": [], "module": module_hex, "level": level, "ids": {},
-        }
-    info = fca_keys.explain(ecu, level, device_id=device_id, variant_id=variant_id)
-    if info["status"] != "resolved":
-        return None, info
-    return fca_keys.provider_for(ecu, level, device_id=device_id, variant_id=variant_id), info
-
-
 def _parse_module_id(text: str) -> str | None:
     """Validate an 11-bit CAN request ID such as '7E0'; return 3-hex upper-case."""
     token = text.strip().upper().removeprefix("0X")
@@ -821,7 +416,13 @@ def _parse_dids(text: str) -> list[int] | None:
     ]
     if not tokens or any(not re.fullmatch(r"[0-9A-F]{4}", t) for t in tokens):
         return None
-    return [int(t, 16) for t in tokens]
+    return list(dict.fromkeys(int(t, 16) for t in tokens))
+
+
+def _parse_did(text: str) -> int | None:
+    """Validate exactly one DID: a write must never quietly drop a second one."""
+    dids = _parse_dids(text)
+    return dids[0] if dids is not None and len(text.split()) == 1 and "," not in text else None
 
 
 def _parse_range(text: str) -> tuple[int, int] | None:
@@ -835,38 +436,12 @@ def _parse_range(text: str) -> tuple[int, int] | None:
     return start, end
 
 
-def _parse_pids(text: str) -> list[str] | None:
-    """Validate a comma separated list of known live-data PID names.
-
-    Duplicates are dropped: the live table keys rows by PID, so a repeated name
-    would fail to build the table.
-    """
-    names: list[str] = []
-    for token in text.split(","):
-        name = token.strip().upper()
-        if not name:
-            continue
-        if name not in _PID_NAMES:
-            return None
-        if name not in names:
-            names.append(name)
-    return names or None
-
-
 def _parse_interval(text: str) -> float | None:
     try:
         value = float(text)
     except ValueError:
         return None
     return value if 0.2 <= value <= 10.0 else None
-
-
-def _parse_raw_command(text: str) -> str | None:
-    """Accept one printable AT/ST/OBD command and nothing that could be injected."""
-    command = text.strip()
-    if not command or len(command) > 64:
-        return None
-    return command if re.fullmatch(r"[0-9A-Za-z ._-]+", command) else None
 
 
 def _parse_path(text: str) -> str | None:
@@ -876,73 +451,13 @@ def _parse_path(text: str) -> str | None:
 
 
 def _parse_hex_payload(text: str, *, allow_empty: bool = False) -> str | None:
-    """Validate an even-length hex byte string."""
-    value = (text or "").strip().upper().replace(" ", "")
+    """Validate an even-length hex byte string (spaces and a leading 0x are fine)."""
+    value = (text or "").strip().upper().replace(" ", "").removeprefix("0X")
     if not value:
         return "" if allow_empty else None
     if len(value) % 2 or not re.fullmatch(r"[0-9A-F]+", value):
         return None
     return value
-
-
-def _parse_vin_field(text: str) -> str | None:
-    """Normalise a VIN (any non-blank text; the caller may warn if it looks odd)."""
-    value = text.strip().upper()
-    return value or None
-
-
-# Vehicle services that write, clear or reset state, and adapter commands that
-# persist to EEPROM. Both need an explicit yes/no before they go out.
-_RAW_DANGEROUS_SERVICES = {
-    "04": "mode 04 clears emissions DTCs and resets readiness monitors",
-    "08": "OBD mode 08 controls on-board systems (actuators, evap test)",
-    "11": "UDS 0x11 resets (reboots) the addressed module",
-    "14": "UDS 0x14 clears stored DTCs",
-    "27": "UDS 0x27 security access can unlock write routines",
-    "28": "UDS 0x28 communication control can silence a module",
-    "2C": "UDS 0x2C dynamically defines a data identifier",
-    "2E": "UDS 0x2E writes a data identifier",
-    "2F": "UDS 0x2F writes an input/output control",
-    "31": "UDS 0x31 starts a routine on the module",
-    "34": "UDS 0x34 requests a download (firmware/calibration write)",
-    "36": "UDS 0x36 transfers data to the module",
-    "37": "UDS 0x37 ends a transfer (commits the data)",
-    "38": "UDS 0x38 requests a file transfer",
-    "3B": "UDS 0x3B writes to module memory",
-    "3D": "UDS 0x3D writes to module memory",
-    "85": "UDS 0x85 can disable DTC storage in the module",
-}
-_RAW_PERSISTENT_AT_PREFIXES = ("ATSP", "ATPP")
-
-
-def _raw_risk(command: str, framing_off: bool = False) -> str | None:
-    """Explain why `command` is not a plain read, or None if it is safe.
-
-    ELM/ST commands tolerate spaces (``AT SP 6``), so compare the space-free
-    form for those too. With auto-formatting off (``ATCAF0``) the bytes the user
-    types are a raw CAN frame whose first byte is the ISO-TP PCI, so a write
-    service such as ``11`` (ECU reset) hides at offset 2 of what looks like a
-    harmless mode-02 read.
-    """
-    compact = command.upper().replace(" ", "")
-    if re.fullmatch(r"[0-9A-F]+", compact) and len(compact) >= 2:
-        services = [compact[0:2]]
-        if len(compact) >= 4 and compact[0] in "01":  # single frame / framed payload
-            services.append(compact[2:4])
-        if len(compact) >= 6 and compact[0] == "1":  # ISO-TP first frame: 2 length bytes
-            services.append(compact[4:6])
-        for service in services:
-            reason = _RAW_DANGEROUS_SERVICES.get(service)
-            if reason is not None:
-                return reason
-        if framing_off:
-            return "CAN auto-formatting is off, so these bytes are a raw CAN frame"
-        return None
-    if compact.startswith(_RAW_PERSISTENT_AT_PREFIXES):
-        return "these adapter commands write the protocol choice to EEPROM"
-    if compact.startswith("ATCAF0"):
-        return "this turns off CAN auto-formatting, so later hex commands become raw frames"
-    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -1076,9 +591,9 @@ class HelpScreen(ModalScreen[None]):
             yield Label("pacifica-obd — actions and keys", id="dialog-title")
             yield Static(self._bindings_table(), id="help-table")
             yield Label(
-                "Reads are always safe. The writes (security key, 0x2E, 0x31) ask for "
-                "confirmation and show the exact request first; the Security Gateway on "
-                "2018+ vehicles usually blocks them without a bypass.",
+                "Reads do not change the car. Security keys, writes and routines show the exact "
+                "request first and are only sent after you type the module's ID; the Security "
+                "Gateway on 2018 and newer vehicles usually blocks them without a bypass.",
                 classes="hint",
             )
             yield Label("Esc closes · Ctrl+P opens the command palette", classes="hint")
@@ -1097,7 +612,7 @@ class HelpScreen(ModalScreen[None]):
             if binding.action in seen:
                 continue
             seen.add(binding.action)
-            table.add_row(binding.key, binding.description)
+            table.add_row(self.app.get_key_display(binding), binding.description)
         return table
 
     def action_close(self) -> None:
@@ -1140,7 +655,7 @@ class PortPicker(ModalScreen[str | None]):
 
 
 class PromptDialog(ModalScreen[str | None]):
-    """Single-line free-text prompt (used for raw adapter commands)."""
+    """Single-line free-text prompt. Dismisses with the text ('' = blank) or None (Esc)."""
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
@@ -1152,10 +667,11 @@ class PromptDialog(ModalScreen[str | None]):
         self._hint = hint
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="dialog"):
-            yield Label(self._title, id="dialog-title")
+        with VerticalScroll(id="dialog"):
+            yield Label(self._title, id="dialog-title", markup=False)
             yield Input(placeholder=self._placeholder, value=self._value, id="dialog-input")
-            yield Label(self._hint, classes="hint")
+            yield Label(self._hint, classes="hint", markup=False)
+            yield Label("Enter continues · Esc cancels", classes="hint")
 
     def on_mount(self) -> None:
         self.query_one("#dialog-input", Input).focus()
@@ -1163,43 +679,92 @@ class PromptDialog(ModalScreen[str | None]):
     @on(Input.Submitted)
     def _submitted(self, event: Input.Submitted) -> None:
         event.stop()
-        self.dismiss(event.value.strip() or None)
+        self.dismiss(event.value.strip())
 
     def action_cancel(self) -> None:
         self.dismiss(None)
 
 
 class ConfirmDialog(ModalScreen[bool]):
-    """Yes/No gate for requests that change vehicle or adapter state."""
+    """Gate for anything that changes the vehicle or the adapter. Starts on Cancel.
 
-    BINDINGS = [
-        Binding("y", "confirm", "Yes", show=False),
-        Binding("n", "cancel", "No", show=False),
-        Binding("escape", "cancel", "Cancel"),
-    ]
+    With ``expect`` that text must be typed first (case and spaces ignored), as in the
+    CLI and the web UI. There is no single-key "yes".
+    """
 
-    def __init__(self, question: str, detail: str = "") -> None:
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, question: str, detail: str = "", *, expect: str = "",
+                 expect_label: str = "", confirm_label: str = "Send it") -> None:
         super().__init__()
         self._question = question
         self._detail = detail
+        self._expect = expect
+        self._expect_label = expect_label
+        self._confirm_label = confirm_label
+        self._expired: str | None = None
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="dialog"):
+        with VerticalScroll(id="dialog"):
             yield Label("Confirm", id="dialog-title")
-            yield Label(self._question, id="dialog-question")
+            yield Label(self._question, id="dialog-question", markup=False)
             if self._detail:
-                yield Label(self._detail, classes="hint")
+                yield Label(self._detail, classes="hint", markup=False)
+            if self._expect:
+                yield Label(f"To send it, type {self._expect_label or self._expect} here:",
+                            classes="field-label", markup=False)
+                yield Input(id="dialog-expect", compact=True,
+                            placeholder="press Tab or click to type")
+            yield Label("", id="dialog-error", markup=False)
             with Horizontal(id="dialog-buttons"):
-                yield Button("Yes, send it", variant="error", id="dialog-yes")
-                yield Button("No", variant="primary", id="dialog-no")
+                yield Button("Cancel", variant="primary", id="dialog-no")
+                yield Button(self._confirm_label, variant="error", id="dialog-yes",
+                             disabled=bool(self._expect))
+
+    def on_mount(self) -> None:
+        self.query_one("#dialog-no", Button).focus()
+        if self._expired:
+            self.expire(self._expired)
+
+    @property
+    def _typed(self) -> bool:
+        if self._expired:
+            return False
+        if not self._expect:
+            return True
+        text = self.query_one("#dialog-expect", Input).value
+        return "".join(text.split()).upper() == "".join(self._expect.split()).upper()
+
+    def expire(self, message: str) -> None:
+        """Turn the dialog into a notice: what it offered can no longer be sent.
+
+        It stays open, because closing it would send the user's next keys to the app.
+        """
+        self._expired = message
+        if not self.is_mounted:
+            return  # still waiting for another dialog to close; on_mount shows it
+        self.query_one("#dialog-yes", Button).disabled = True
+        self.query_one("#dialog-error", Label).update(Text(message, style="bold red"))
+        self.query_one("#dialog-no", Button).focus()
+
+    @on(Input.Changed)
+    def _changed(self, event: Input.Changed) -> None:
+        event.stop()
+        self.query_one("#dialog-yes", Button).disabled = not self._typed
+
+    @on(Input.Submitted)
+    def _submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        if self._typed:
+            self.dismiss(True)
+        elif not self._expired:
+            self.query_one("#dialog-error", Label).update(
+                Text(f"That is not {self._expect}. Nothing was sent.", style="bold red"))
 
     @on(Button.Pressed)
     def _button(self, event: Button.Pressed) -> None:
         event.stop()
-        self.dismiss(event.button.id == "dialog-yes")
-
-    def action_confirm(self) -> None:
-        self.dismiss(True)
+        self.dismiss(event.button.id == "dialog-yes" and self._typed)
 
     def action_cancel(self) -> None:
         self.dismiss(False)
@@ -1234,8 +799,11 @@ class PacificaTui(App[None]):
         margin: 0;
         padding: 0 1;
     }
-    #btn-stop, #btn-clear { width: 100%; }
-    #status { height: 1; padding: 0 1; background: $panel; }
+    #btn-clear { width: 100%; }
+    /* Outside the scrolling sidebar, so Stop and the state are always on screen. */
+    #run-bar { height: 1; background: $panel; }
+    #btn-stop { width: 8; min-width: 8; height: 1; min-height: 1; border: none; padding: 0 1; }
+    #status { width: 1fr; height: 1; padding: 0 1; }
     #log { min-width: 20; height: 1fr; }
     /* Live values grow at the bottom when a watch/monitor runs (the table sizes
        itself to its rows). Deliberately not a tab: a hidden RichLog has no width
@@ -1248,13 +816,16 @@ class PacificaTui(App[None]):
         width: 76;
         max-width: 94%;
         height: auto;
-        max-height: 80%;
+        max-height: 96%;
         padding: 1 2;
         border: thick $accent;
         background: $surface;
     }
+    /* A label's own width would push long text off the dialog instead of wrapping it. */
+    #dialog Label { width: 100%; height: auto; }
+    #dialog .field-row Label { width: 1fr; }
     #port-list { height: auto; max-height: 14; }
-    #dialog-question { margin: 1 0; }
+    #dialog-question { margin: 1 0; text-style: bold; }
     #dialog-error { height: auto; }
     .field-label { color: $text-muted; margin-top: 1; height: auto; }
     .field-row { height: auto; }
@@ -1264,6 +835,10 @@ class PacificaTui(App[None]):
     """
 
     BINDINGS = [
+        # First, because a narrow terminal cuts the footer off on the right.
+        Binding("s", "stop", "Stop"),
+        Binding("question_mark", "help", "Help"),
+        Binding("q", "quit", "Quit"),
         # connection
         Binding("c", "connect", "Connect"),
         Binding("p", "ports", "Choose port"),
@@ -1296,29 +871,46 @@ class PacificaTui(App[None]):
         Binding("W", "write_did", "Write DID 0x2E", show=False),
         Binding("R", "routine", "Routine 0x31", show=False),
         # housekeeping
-        Binding("s", "stop", "Stop"),
         Binding("ctrl+l", "clear_log", "Clear", show=False),
-        Binding("question_mark", "help", "Help"),
         Binding("f1", "help", "Help", show=False),
-        Binding("q", "quit", "Quit"),
     ]
 
-    def __init__(self) -> None:
+    def __init__(self, port: str | None = None, store: Store | None = None,
+                 no_log: bool = False, db: Path | str | None = None) -> None:
         super().__init__()
         # Adapter state: only mutated on the UI thread (see _forget/_adopt).
-        self._elm: Elm327 | None = None
+        self._elm: SessionKeeper | None = None
         self._port: str | None = None
         self._prev: Snapshot = None
         self._version = ""
-        # True once a raw ATCAF0 has turned automatic CAN formatting off, which
-        # makes later hex commands raw frames (see _raw_risk).
-        self._raw_framing_off = False
+        #: The port the user asked for; None means auto-detect on every connect.
+        self._wanted_port = port or None
+        #: Counts connections: a key reviewed on one is never sent on the next.
+        self._generation = 0
+        self._leases = SecurityLeaseStore(ttl_s=HOLD_LIMIT_S)
+        # What the car itself said its VIN is (this connection), and what we typed into
+        # the VIN field for the user. Neither may outlive the connection.
+        self._car_vin: str | None = None
+        self._vin_asked = False
+        self._auto_vin: str | None = None
+        # Persistence. An injected store belongs to the caller, who also closes it.
+        self._store = store
+        self._own_store = store is None
+        self._db = store.db_file if store is not None else db
+        self._logging = logging_enabled(flag_disabled=no_log)
+        self._session: int | None = None  # the running operation's; worker thread only
         # Worker coordination.
         self._lock = threading.Lock()
         self._cancel = threading.Event()
         self._busy: str | None = None
         self._closed = False
         self._shutdown_done = False
+        # A held seed or unlock: (module, level or None, monotonic deadline).
+        self._hold: tuple[str, int | None, float] | None = None
+        self._keepalive_running = False
+        self._key_dialog: ConfirmDialog | None = None
+        # Dialogs waiting for the one on screen to close.
+        self._waiting: list[tuple[ModalScreen, Callable]] = []
         # Live table state (UI thread only).
         self._live = False
         self._live_label = ""
@@ -1347,16 +939,16 @@ class PacificaTui(App[None]):
                     allow_blank=False,
                     id="bus",
                 )
-                yield Input(value="700-7FF", placeholder="range 700-7FF", id="range")
-                yield Label("DTC/scan range (hex)", classes="hint")
+                yield Input(value=SCAN_RANGE, placeholder="range " + SCAN_RANGE, id="range")
+                yield Label("Module scan range (hex)", classes="hint")
                 yield Switch(value=False, id="identify")
                 yield Label("Identify modules (VIN / part no.)", classes="hint")
                 yield Static("Module / DIDs / vehicle", classes="panel-title")
                 yield Input(placeholder="module 7E0 (blank = scan)", id="module")
                 yield Input(placeholder="DIDs F190,F187", id="dids")
-                yield Input(placeholder="VIN (show / tag stored data)", id="vin")
+                yield Input(placeholder="VIN (blank = ask the car)", id="vin")
                 yield Static("Live data", classes="panel-title")
-                yield Input(value=",".join(DEFAULT_WATCH), id="pids")
+                yield Input(value=",".join(DEFAULT_PIDS), id="pids")
                 yield Input(value="0.5", placeholder="interval seconds", id="interval")
                 yield Static("Reads", classes="panel-title")
                 yield Button("Info", id="btn-info", classes="narrow")
@@ -1388,7 +980,6 @@ class PacificaTui(App[None]):
                              classes="narrow")
                 yield Button("Routine 0x31…", id="btn-routine", variant="error", classes="narrow")
                 yield Static("—", classes="panel-title")
-                yield Button("Stop / cancel", id="btn-stop", variant="warning")
                 yield Button("Clear output", id="btn-clear")
                 yield Button("Help / keys", id="btn-help", classes="narrow")
             with Vertical(id="main"):
@@ -1396,7 +987,9 @@ class PacificaTui(App[None]):
                     id="log", markup=False, wrap=True, min_width=20, max_lines=MAX_LOG_LINES
                 )
                 yield DataTable(id="table", zebra_stripes=True)
-        yield Static(id="status")
+        with Horizontal(id="run-bar"):
+            yield Button("Stop", id="btn-stop", variant="warning", disabled=True)
+            yield Static(id="status")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -1407,8 +1000,8 @@ class PacificaTui(App[None]):
             Text("pacifica-obd TUI — press c to connect, then pick an action.", style="bold")
         )
         self._line(
-            "Keys: c connect · p port · i info · v VIN · l live · g OBD DTCs · m modules · "
-            "d UDS DTCs · r read DID · w watch · o monitor · C capture · x raw · ? help",
+            "Keys: c connect · p port · i info · v VIN · g OBD DTCs · d UDS DTCs · m modules · "
+            "r read DID · w watch · o monitor · C capture · x raw · s stop · ? all keys",
             "dim",
         )
         self._line(
@@ -1416,7 +1009,11 @@ class PacificaTui(App[None]):
             "b seed→key.  Guarded writes: e security · W write DID · R routine.",
             "dim",
         )
-        self._refresh_status()
+        if not self._logging:
+            self._line("Local logging is off: nothing will be stored.", "yellow")
+        self.set_interval(0.2, self._show_waiting)
+        self.set_interval(1.0, self._tick_status)
+        self._set_busy(None)
 
     async def on_unmount(self) -> None:
         # Runs when the terminal/app goes away without action_quit. Only flags
@@ -1424,6 +1021,32 @@ class PacificaTui(App[None]):
         # the event loop, so nothing blocking happens while the UI is winding
         # down and a worker waiting in call_from_thread() can still complete.
         self._begin_shutdown()
+
+    @property
+    def _main(self):
+        """The main screen: ``query`` on the app searches whatever dialog is on top."""
+        return self.screen_stack[0]
+
+    # -- dialogs (one at a time) -------------------------------------------
+    def _open_dialog(self, dialog: ModalScreen, callback: Callable, *,
+                     wait: bool = False) -> None:
+        """Show a dialog unless another is open.
+
+        One that the user just asked for is then dropped (a stray second key press).
+        ``wait=True`` queues it instead: a result that arrives from a worker must not
+        appear over a form that is being typed in, or be lost.
+        """
+        if len(self.screen_stack) == 1:
+            self.push_screen(dialog, callback)
+        elif wait:
+            self._waiting.append((dialog, callback))
+            self.notify("Something is waiting for your confirmation. Close this window "
+                        "to see it.", severity="warning", markup=False)
+
+    def _show_waiting(self) -> None:
+        if self._waiting and len(self.screen_stack) == 1:
+            dialog, callback = self._waiting.pop(0)
+            self.push_screen(dialog, callback)
 
     # -- thread marshalling ------------------------------------------------
     def _post(self, callback: Callable[..., object], *args: object) -> object:
@@ -1470,58 +1093,66 @@ class PacificaTui(App[None]):
             return
         table = Table(title=title, title_justify="left", header_style="bold cyan")
         for column in columns:
-            table.add_column(column)
-        for row in rows:
-            table.add_row(*row)
+            # On a narrow terminal the long columns wrap; nothing is ever cut short.
+            table.add_column(column, overflow="fold", no_wrap=column in _SHORT_COLUMNS,
+                             min_width=min(len(column), 8))
+        for row in rows[:MAX_ROWS]:
+            # Text, not str: data from a module must not be read as Rich markup.
+            table.add_row(*(Text(str(cell)) for cell in row))
         self._write(table)
+        if len(rows) > MAX_ROWS:
+            self._line(f"… and {len(rows) - MAX_ROWS} more row(s) not shown.", "yellow")
 
     # -- status bar --------------------------------------------------------
+    def _tick_status(self) -> None:
+        if self._hold is not None:
+            self._refresh_status()
+
     def _refresh_status(self) -> None:
         if self._status_view is None:
             return
-        if self._elm is None:
-            state, style = "disconnected", "bold red"
-        elif self._busy:
+        if self._busy:
             state, style = f"busy: {self._busy}", "bold yellow"
+        elif self._elm is None:
+            state, style = "disconnected", "bold red"
         else:
             state, style = "connected", "bold green"
         try:
-            bus = str(self.query_one("#bus", Select).value)
+            bus = self._bus()
         except Exception:  # noqa: BLE001 - the DOM is gone during teardown
             return
-        if bus not in _BUS_LABELS:  # defensive: the Select should never be blank
-            bus = "can-c"
-        if bus == "both":
-            bus_text = "both (STP 33/53)"
-        else:
-            bus_text = f"{bus} (STP {_BUS_PROTOCOL[bus]})"
-        text = Text()
-        text.append("port ", style="dim")
-        text.append(self._port or "—", style="bold")
-        text.append("   adapter ", style="dim")
-        text.append(self._version or "—", style="bold")
-        text.append("   bus ", style="dim")
-        text.append(bus_text)
-        text.append("   ")
+        text = Text(no_wrap=True, overflow="ellipsis")
         text.append(state, style=style)
         if self._live:
             text.append("  ● live", style="bold magenta")
+        if self._hold is not None:
+            module, level, deadline = self._hold
+            what = "seed held" if level is None else "unlocked"
+            left = max(0, round(deadline - time.monotonic()))
+            text.append(f"  {module} {what} {left}s", style="bold magenta")
+        text.append("  bus ", style="dim")
+        text.append(_bus_label(bus))
+        text.append("  port ", style="dim")
+        text.append(self._port or "—", style="bold")
+        text.append("  adapter ", style="dim")
+        text.append(self._version or "—", style="bold")
         self._status_view.update(text)
 
     def _set_busy(self, label: str | None) -> None:
         try:
-            # Only the narrow action buttons: Stop must stay clickable, and the
-            # status bar keeps showing what is running.
-            widgets = list(self.query("#sidebar .narrow"))
+            widgets = list(self._main.query("#sidebar .narrow"))
+            stop = self._main.query_one("#btn-stop", Button)
         except Exception:  # noqa: BLE001 - the DOM is gone during teardown
             return
         for widget in widgets:
-            if isinstance(widget, Button):
+            # Help and Disconnect (which also stops a run) always work.
+            if isinstance(widget, Button) and widget.id not in ("btn-help", "btn-disconnect"):
                 widget.disabled = label is not None
+        stop.disabled = label is None
         self._refresh_status()
 
     # -- adapter handle hand-off (always called on the UI thread) ----------
-    def _forget_adapter(self) -> tuple[Elm327, Snapshot] | None:
+    def _forget_adapter(self) -> tuple[SessionKeeper, Snapshot] | None:
         """Detach the current handle and return it so the worker can close it.
 
         Deliberately does no rendering: a drawing failure here would lose the
@@ -1532,10 +1163,23 @@ class PacificaTui(App[None]):
         self._port = None
         self._prev = None
         self._version = ""
-        self._raw_framing_off = False
+        self._hold = None
+        self._leases.clear()
+        self._car_vin, self._vin_asked = None, False
         return (old, previous) if old is not None else None
 
-    def _adopt_adapter(self, elm: Elm327, port: str, previous: Snapshot, version: str) -> bool:
+    def _forget_vin(self) -> None:
+        """Clear a VIN *we* put in the field: the next car is probably another one."""
+        try:
+            field = self._main.query_one("#vin", Input)
+        except Exception:  # noqa: BLE001 - the DOM is gone during teardown
+            return
+        if self._auto_vin and field.value == self._auto_vin:
+            field.value = ""
+        self._auto_vin = None
+
+    def _adopt_adapter(self, elm: SessionKeeper, port: str, previous: Snapshot,
+                       version: str) -> bool:
         """Take ownership of a freshly opened handle. False => keep it on the worker."""
         if self._closed:
             return False
@@ -1543,8 +1187,9 @@ class PacificaTui(App[None]):
         self._port = port
         self._prev = previous
         self._version = version or "unknown adapter"
-        self._raw_framing_off = False
+        self._generation += 1
         try:
+            self._forget_vin()
             self._line(f"Connected to {port} ({self._version}).", "bold green")
             self._refresh_status()
         except Exception:  # noqa: BLE001 - never lose an adopted handle to a render error
@@ -1566,7 +1211,7 @@ class PacificaTui(App[None]):
     @contextmanager
     def _exclusive(
         self, label: str, *, require_adapter: bool = True, wait: float = 0.0
-    ) -> Iterator[Elm327 | None]:
+    ) -> Iterator[SessionKeeper | None]:
         """Hold the adapter for one operation.
 
         Raises ``_Refused`` (before the body runs, so no lock is held) when the
@@ -1579,6 +1224,9 @@ class PacificaTui(App[None]):
         if require_adapter and self._elm is None:
             self._post(self._log_err, "Not connected — press c (or click Connect) first.")
             raise _Refused("no adapter")
+        if self._busy is None:
+            # The lock can only be taken by the keep-alive message of a held session.
+            wait = max(wait, KEEPALIVE_GRACE_S)
         owned = self._lock.acquire(timeout=wait) if wait > 0 else self._lock.acquire(blocking=False)
         if not owned:
             self._post(
@@ -1593,6 +1241,8 @@ class PacificaTui(App[None]):
             self._cancel.clear()
             if self._closed:
                 raise _Refused("app is shutting down")
+            if require_adapter and self._elm is None:  # lost while we waited
+                raise _Refused("no adapter")
             self._busy = label
             self._post_quiet(self._set_busy, label)
             try:
@@ -1604,36 +1254,97 @@ class PacificaTui(App[None]):
             self._lock.release()
 
     def _guarded(
-        self, label: str, body: Callable[[Elm327 | None], None], require_adapter: bool = True
+        self, label: str, body: Callable[[SessionKeeper | None], str | None],
+        require_adapter: bool = True, record: str | None = None, details: dict | None = None,
     ) -> None:
         """Worker entry point: hold the adapter, run `body`, report failures.
 
+        ``record`` is the command name to store the run under (the CLI's names). `body`
+        may return a session status; otherwise it is "ok", or "cancelled" after Stop.
         Offline operations pass ``require_adapter=False`` and ignore the handle;
         they still run under the same lock so the busy state stays truthful.
         """
         try:
             with self._exclusive(label, require_adapter=require_adapter) as elm:
-                body(elm)
+                with self._recorded(record, details) as outcome:
+                    outcome["status"] = body(elm)
         except _Refused:
             return  # already explained to the user by _exclusive
-        except AdapterError as exc:
+        except (AdapterError, ValueError) as exc:
             self._post(self._log_err, f"{label}: {exc}")
         except Elm327Error as exc:
-            self._post(self._log_err, f"{label}: {exc}")
+            self._drop_adapter(label, exc)
         except Exception as exc:  # noqa: BLE001 - never let a driver error kill the UI
             self._post(self._log_err, f"{label}: {type(exc).__name__}: {exc}")
+
+    @contextmanager
+    def _recorded(self, command: str | None, details: dict | None) -> Iterator[dict]:
+        """Store one run as a session, so History and reports see the TUI's work too."""
+        outcome: dict = {"status": None}
+        store = self._writable_store() if command else None
+        if store is None:
+            self._session = None
+            yield outcome
+            return
+        self._session = store.start_session(command, {"ui": "tui", **(details or {})}, self._port)
+        try:
+            yield outcome
+        except BaseException:
+            outcome["status"] = "error"
+            raise
+        finally:
+            status = outcome["status"] or ("cancelled" if self._cancel.is_set() else "ok")
+            store.finish_session(self._session, status)
+            self._session = None
+
+    def _writable_store(self) -> Store | None:
+        """The log database, or None when logging is off or unavailable."""
+        if not self._logging:
+            return None
+        if self._store is None:
+            try:
+                self._store = Store(db_file=self._db)
+            except Exception:  # noqa: BLE001 - persistence must never break a command
+                return None
+        return self._store if self._store.available else None
+
+    def _open_readonly_store(self) -> Store | None:
+        """Read-only database for the offline views; None when there is none."""
+        try:
+            store = Store(db_file=self._db, readonly=True)
+        except Exception:  # noqa: BLE001
+            return None
+        return store if store.available else None
+
+    def _event(self, kind: str, name: str, detail: dict) -> None:
+        """Log one guarded request. Never pass it a seed or a key."""
+        store = self._writable_store()
+        if store is not None:
+            store.event(self._session, kind, name, detail)
+
+    def _drop_adapter(self, label: str, exc: Exception) -> None:
+        """The adapter stopped answering: close it, so the status is true and c works."""
+        stale = self._post(self._forget_adapter)
+        if isinstance(stale, tuple):
+            stale[0].close()  # no protocol restore: nobody is listening
+        self._post_quiet(self._refresh_status)
+        # After a write, "reconnect" alone would invite sending it again.
+        what = f"{exc}" if isinstance(exc, OutcomeUnknown) else f"the adapter was lost ({exc})."
+        self._post(self._log_err, f"{label}: {what} Check the cable, then press c to "
+                                  "reconnect.")
 
     def _warn(self, message: str) -> None:
         """Warning line for worker threads (marshalled to the UI thread)."""
         self._post(self._line, "warning: " + message, "yellow")
 
     def _start(
-        self, label: str, body: Callable[[Elm327 | None], None], *, require_adapter: bool = True
+        self, label: str, body: Callable[[SessionKeeper | None], str | None], *,
+        require_adapter: bool = True, record: str | None = None, details: dict | None = None,
     ) -> None:
         if self._closed:
             return
         self.run_worker(
-            partial(self._guarded, label, body, require_adapter),
+            partial(self._guarded, label, body, require_adapter, record, details),
             name=label,
             description=label,
             group="adapter",
@@ -1645,13 +1356,66 @@ class PacificaTui(App[None]):
         """Run work that needs no adapter (local DB, plugin files)."""
         self._start(label, lambda _elm: body(), require_adapter=False)
 
+    # -- keeping an unlock alive ---------------------------------------------
+    def _start_keepalive(self, elm: SessionKeeper) -> None:
+        """Send TesterPresent while idle, until the hold ends (UI thread)."""
+        if self._keepalive_running or self._closed:
+            return
+        self._keepalive_running = True
+        self.run_worker(partial(self._worker_keepalive, elm), name="Keep-alive",
+                        group="keepalive", thread=True, exit_on_error=False)
+
+    def _worker_keepalive(self, elm: SessionKeeper) -> None:
+        lost: Exception | None = None
+        while not self._closed:
+            if not self._lock.acquire(timeout=0.5):
+                continue  # an operation owns the adapter
+            try:
+                if self._elm is not elm:
+                    break
+                delay = elm.tick()
+            except Elm327Error as exc:
+                lost = exc
+                break
+            finally:
+                self._lock.release()
+            if delay is None:
+                break
+            time.sleep(min(delay, 0.5))
+        self._post_quiet(self._hold_ended, elm)
+        if lost is not None:
+            self._drop_adapter("Keep-alive", lost)
+
+    def _hold_started(self, elm: SessionKeeper, module: str, level: int | None) -> None:
+        """Show what is held (``level`` None = a seed under review) and keep it alive."""
+        if self._elm is not elm:
+            return
+        self._hold = (module, level, time.monotonic() + elm.hold_remaining())
+        self._refresh_status()
+        self._start_keepalive(elm)
+
+    def _hold_ended(self, elm: SessionKeeper) -> None:
+        self._keepalive_running = False
+        if self._elm is elm and elm.hold_remaining() > 0:  # a new hold began meanwhile
+            self._start_keepalive(elm)
+            return
+        hold, self._hold = self._hold, None
+        self._refresh_status()
+        if self._key_dialog is not None:
+            self._key_dialog.expire("The seed has expired, so this key cannot be sent any "
+                                    "more. Nothing was sent. Close this and start again.")
+        elif hold is not None and hold[1] is not None:
+            self._line(f"Module {hold[0]} is no longer kept unlocked (the limit is "
+                       f"{HOLD_LIMIT_S:.0f} s, or another module was used). Run Security "
+                       "access again before writing to it.", "yellow")
+
     # -- actions: connection ----------------------------------------------
     def action_connect(self) -> None:
         """Open the adapter on the remembered port, or auto-detect one."""
         if self._elm is not None:
             self.notify(f"Already connected to {self._port}.", markup=False)
             return
-        self._start_connect(self._port)
+        self._start_connect(self._wanted_port)
 
     def action_ports(self) -> None:
         """Choose a serial port from a picker."""
@@ -1692,14 +1456,13 @@ class PacificaTui(App[None]):
         self._post(self._push_port_picker, _list_serial_ports())
 
     def _push_port_picker(self, ports: list[str]) -> None:
-        if isinstance(self.screen, PortPicker):  # already open
-            return
-        self.push_screen(PortPicker(ports, self._port), self._port_chosen)
+        self._open_dialog(PortPicker(ports, self._port), self._port_chosen)
 
     def _port_chosen(self, selection: str | None) -> None:
         if selection is None:  # cancelled
             return
-        self._start_connect(selection or None)
+        self._wanted_port = selection or None
+        self._start_connect(self._wanted_port)
 
     def _start_connect(self, port: str | None) -> None:
         if self._closed:
@@ -1750,6 +1513,7 @@ class PacificaTui(App[None]):
             # a single Disconnect press is enough when something is running.
             with self._exclusive("Disconnect", require_adapter=False, wait=2.0):
                 stale = self._post(self._forget_adapter)
+                self._post_quiet(self._forget_vin)
                 self._post_quiet(self._refresh_status)
                 if not isinstance(stale, tuple):
                     self._post(self._line, "Not connected.", "dim")
@@ -1762,66 +1526,65 @@ class PacificaTui(App[None]):
             self._post(self._log_err, f"Disconnect: {type(exc).__name__}: {exc}")
 
     # -- actions: reads ----------------------------------------------------
+    # The engine-computer reads (generic OBD-II) are only served on CAN-C, so they do not
+    # follow the bus selector; everything about modules does.
     def action_info(self) -> None:
-        """Adapter identity, protocol, voltage and VIN."""
-        self._start("Info", partial(self._do_info, self._single_bus()))
+        """Adapter identity, voltage, whether the car answers, and the VIN."""
+        self._start("Info", self._do_info, record="info")
 
     def action_vin(self) -> None:
-        """Read the VIN (mode 09 02)."""
-        self._start("VIN", partial(self._do_vin, self._single_bus()))
+        """Read the VIN (mode 09 02, then UDS F190)."""
+        self._start("VIN", self._do_vin, record="vin")
 
     def action_live(self) -> None:
         """Dump the current value of every supported OBD-II PID."""
-        self._start("Live", partial(self._do_live, self._single_bus()))
+        self._start("Live", self._do_live, record="live")
 
     def action_generic_dtc(self) -> None:
         """Stored/pending/permanent codes via plain OBD-II (modes 03/07/0A)."""
-        self._start("OBD DTCs", partial(self._do_generic_dtc, self._single_bus()))
+        self._start("OBD DTCs", partial(self._do_generic_dtc, self._typed_vin()), record="dtc")
 
     def action_scan(self) -> None:
-        """One-shot VIN + stored DTCs + supported-PID count."""
-        self._start("Scan", partial(self._do_scan, self._single_bus()))
+        """One-shot VIN + engine codes + supported-PID count."""
+        self._start("Scan", partial(self._do_scan, self._typed_vin()), record="scan")
 
     def action_modules(self) -> None:
         """Probe a CAN bus for UDS-responding modules."""
-        rng = _parse_range(self._input("range"))
+        rng = self._range_input()
         if rng is None:
-            self._log_err("Scan range must look like 700-7FF (hex, 11-bit, start <= end).")
             return
-        start, end = rng
-        identify = self.query_one("#identify", Switch).value
-        bus = self._bus()
-        self._start("Modules", partial(self._do_modules, bus, start, end, identify))
+        identify = self._main.query_one("#identify", Switch).value
+        self._start("Modules",
+                    partial(self._do_modules, self._bus(), *rng, identify, self._typed_vin()),
+                    record="modules", details={"bus": self._bus()})
 
-    def action_dtcs(self) -> None:
-        """Read DTCs (UDS 0x19 02) from every responding module."""
-        bus = self._bus()
+    def _module_or_range(self) -> tuple[str | None, int, int] | None:
+        """The Module field, or the scan range when it is blank; None = invalid."""
         ok, module = self._module_input(required=False)
         if not ok:
-            return
-        rng = _parse_range(self._input("range"))
-        if module is None and rng is None:
-            self._log_err("Scan range must look like 700-7FF (hex, 11-bit, start <= end).")
-            return
-        start, end = rng if rng is not None else (0x700, 0x7FF)
-        self._start("DTCs", partial(self._do_dtcs, bus, module, start, end))
+            return None
+        if module is not None:
+            return module, capture.SCAN_START, capture.SCAN_END
+        rng = self._range_input()
+        return None if rng is None else (None, *rng)
+
+    def action_dtcs(self) -> None:
+        """Read DTCs (UDS 0x19 02) from one module or every responding one."""
+        target = self._module_or_range()
+        if target is not None:
+            self._start("DTCs", partial(self._do_dtcs, self._bus(), *target, self._typed_vin()),
+                        record="dtc-all", details={"bus": self._bus(), "module": target[0]})
 
     def action_module_info(self) -> None:
         """Read the F186..F191 identification block for one module or a range."""
-        bus = self._bus()
-        ok, module = self._module_input(required=False)
-        if not ok:
-            return
-        rng = _parse_range(self._input("range"))
-        if module is None and rng is None:
-            self._log_err("Scan range must look like 700-7FF (hex, 11-bit, start <= end).")
-            return
-        start, end = rng if rng is not None else (0x700, 0x7FF)
-        self._start("Module info", partial(self._do_module_info, bus, module, start, end))
+        target = self._module_or_range()
+        if target is not None:
+            self._start("Module info",
+                        partial(self._do_module_info, self._bus(), *target, self._typed_vin()),
+                        record="module-info", details={"bus": self._bus(), "module": target[0]})
 
     def action_read_did(self) -> None:
         """Read one or more DIDs (UDS 0x22) from a module."""
-        bus = self._bus()
         ok, module = self._module_input(required=True)
         if not ok or module is None:
             return
@@ -1829,145 +1592,139 @@ class PacificaTui(App[None]):
         if dids is None:
             self._log_err("DIDs must be 4 hex digits each, e.g. F190,F187.")
             return
-        self._start("Read DID", partial(self._do_read_did, bus, module, dids))
+        bus = _target_bus(self._bus(), module)
+        self._start("Read DID", partial(self._do_read_did, bus, module, dids, self._typed_vin()),
+                    record="read-did", details={"bus": bus, "module": module})
 
     def action_readiness(self) -> None:
         """Readiness / I-M monitors (mode 01 PID 01)."""
-        bus = self._single_bus()
-        self._start("Readiness", partial(self._do_readiness, bus))
+        self._start("Readiness", self._do_readiness, record="readiness")
 
     def action_freeze(self) -> None:
         """Show the freeze-frame snapshot stored behind a DTC (mode 02)."""
-        bus = self._single_bus()
-        self._start("Freeze frame", partial(self._do_freeze, bus))
+        self._start("Freeze frame", self._do_freeze, record="freeze")
 
     def action_raw(self) -> None:
         """Send one raw AT/ST/OBD/UDS command to the adapter."""
-        if isinstance(self.screen, PromptDialog):  # already open
+        ok, module = self._module_input(required=False)
+        if not ok:
             return
-        self.push_screen(
+        # Fixed now, so what the dialog says is where the command goes.
+        module = module or "7E0"
+        bus = _target_bus(self._bus(), module)
+        self._open_dialog(
             PromptDialog(
                 "Raw adapter command",
-                placeholder="ATSH 7E0",
-                hint="Sent verbatim. Requests that change vehicle or adapter state ask for "
-                "confirmation first.",
+                placeholder="22F190",
+                hint=f"Hex requests go to module {_module_label(module)} on {_bus_label(bus)}; "
+                "change the Module field or the bus to send elsewhere. AT/ST commands go to "
+                "the adapter. Reads are sent, other requests ask first, and dangerous ones "
+                "are refused.",
             ),
-            self._raw_command,
+            partial(self._raw_command, bus, module),
         )
 
-    def _raw_command(self, command: str | None) -> None:
+    def _raw_command(self, bus: str, module: str, command: str | None) -> None:
         if not command:
             return
-        parsed = _parse_raw_command(command)
-        if parsed is None:
-            self._log_err("Command must be printable ASCII, at most 64 characters.")
+        decision = raw_guard.classify(command)
+        if decision.tier == raw_guard.DENY:
+            where = {"security": " Use Security access (e) instead.",
+                     "writes": " Use Write DID (W) or Routine (R) instead.",
+                     }.get(decision.pointer or "", "")
+            if decision.service in ("04", "14"):
+                where = " To clear codes use 'pacifica-obd dtc --clear'."
+            self._log_err(f"Not sent: {decision.reason}.{where}")
             return
-        risk = _raw_risk(parsed, self._raw_framing_off)
-        if risk is None:
-            self._dispatch_raw(parsed)
+        # Always the canonical form that was classified, never the text as typed.
+        send = decision.command
+        target = f"module {_module_label(module)} on {_bus_label(bus)}" \
+            if decision.kind == "hex" else "the adapter"
+        start = partial(self._start, "Raw", partial(self._do_raw, send, decision.kind, bus, module),
+                        record="raw", details={"command": send, "bus": bus, "module": module})
+        if decision.tier == raw_guard.READ:
+            start()
             return
-        # Destructive request (DTC clear, reset, write, EEPROM, framing change):
-        # require an explicit yes/no first.
-        if isinstance(self.screen, ConfirmDialog):
-            return
-        self.push_screen(
-            ConfirmDialog(
-                f"Send {parsed} to the vehicle?",
-                f"{risk}. This cannot be undone from the TUI and the Security Gateway may "
-                "block it anyway.",
-            ),
-            lambda confirmed: self._raw_confirmed(parsed, bool(confirmed)),
-        )
 
-    def _raw_confirmed(self, command: str, confirmed: bool) -> None:
-        if not confirmed:
-            self._line(f"Raw command {command} cancelled.", "yellow")
-            return
-        self._line(f"Confirmed; sending {command}.", "yellow")
-        self._dispatch_raw(command)
+        def answered(confirmed: bool | None) -> None:
+            if confirmed:
+                start()
+            else:
+                self._line(f"Raw command {send} cancelled; nothing was sent.", "yellow")
 
-    def _dispatch_raw(self, command: str) -> None:
-        """Send a raw command; the worker updates the framing flag from the reply."""
-        self._start("Raw", partial(self._do_raw, command))
-
-    def _set_framing_off(self, framing_off: bool) -> None:
-        """Record whether the adapter is in raw-CAN mode (UI thread)."""
-        self._raw_framing_off = framing_off
+        self._open_dialog(
+            ConfirmDialog(f"Send {send} to {target}?",
+                          f"{decision.reason}. This may change the vehicle or the adapter, and "
+                          "cannot be undone from here.", expect=send),
+            answered, wait=True)
 
     def action_watch(self) -> None:
         """Start/stop live PID polling."""
         if self._live:
-            self._cancel.set()
-            self.notify("Stopping the live view…", markup=False)
+            self.action_stop()
             return
-        pids = _parse_pids(self._input("pids"))
-        if pids is None:
-            self._log_err(f"PID list must be a subset of: {', '.join(_PID_NAMES)}.")
+        names = [name for name in re.split(r"[,\s]+", self._input("pids")) if name]
+        commands, rejected = obd_generic.select_live(names)
+        if rejected:
+            self._log_err(f"Unknown live value: {', '.join(rejected)}. Live PIDs (l) lists the "
+                          "names this car supports.")
             return
-        interval = _parse_interval(self._input("interval"))
-        if interval is None:
-            self._log_err("Interval must be a number between 0.2 and 10 seconds.")
+        if not commands:
+            self._log_err("Give at least one live value, e.g. RPM,SPEED.")
             return
-        self._start("Watch", partial(self._do_watch, pids, interval, self._single_bus()))
+        interval = self._interval_input()
+        if interval is not None:
+            self._start("Watch", partial(self._do_watch, commands, interval), record="watch",
+                        details={"pids": [command.name for command in commands]})
 
     def action_monitor(self) -> None:
         """Start/stop polling UDS DIDs on modules (stored as samples)."""
         if self._live:
-            self._cancel.set()
-            self.notify("Stopping the monitor…", markup=False)
-            return
-        ok, module = self._module_input(required=False)
-        if not ok:
+            self.action_stop()
             return
         dids = _parse_dids(self._input("dids"))
         if dids is None:
             self._log_err("Monitor DIDs must be 4 hex digits each, e.g. F190,F187.")
             return
-        interval = _parse_interval(self._input("interval"))
-        if interval is None:
-            self._log_err("Interval must be a number between 0.2 and 10 seconds.")
+        interval = self._interval_input()
+        target = self._module_or_range() if interval is not None else None
+        if interval is None or target is None:
             return
-        rng = _parse_range(self._input("range"))
-        if module is None and rng is None:
-            self._log_err("Scan range must look like 700-7FF (hex, 11-bit, start <= end).")
-            return
-        start, end = rng if rng is not None else (0x700, 0x7FF)
-        vin = _parse_vin_field(self._input("vin"))
+        bus = self._bus() if target[0] is None else _target_bus(self._bus(), target[0])
         self._start(
             "Monitor",
-            partial(self._do_monitor, self._single_bus(), module, dids, interval, start, end, vin),
+            partial(self._do_monitor, bus, *target, dids, interval, self._typed_vin()),
+            record="monitor", details={"bus": bus, "dids": len(dids)},
         )
 
     def action_capture(self) -> None:
         """Full snapshot (modules + DTCs + ID block) stored in the local DB."""
-        bus = self._bus()
-        rng = _parse_range(self._input("range"))
+        rng = self._range_input()
         if rng is None:
-            self._log_err("Scan range must look like 700-7FF (hex, 11-bit, start <= end).")
             return
-        start, end = rng
-        vin = _parse_vin_field(self._input("vin"))
-        if vin is not None and not looks_like_vin(vin):
-            self._log_warn(f"{vin!r} does not look like a 17-character VIN; tagging anyway.")
-        self._start("Capture", partial(self._do_capture, bus, start, end, vin))
+        typed = self._typed_vin()
+        if typed is not None and not looks_like_vin(typed):
+            self._log_warn(f"{typed!r} is not a valid 17-character VIN; storing under it anyway.")
+        self._start("Capture", partial(self._do_capture, self._bus(), *rng, typed),
+                    record="capture", details={"bus": self._bus()})
 
     # -- offline / local database -----------------------------------------
     def action_module_map(self) -> None:
-        """Known module addresses (built-in profiles + optional ECU database)."""
-        self.push_screen(
+        """Known module addresses (bundled dataset + optional ECU database)."""
+        self._open_dialog(
             PromptDialog(
                 "External ECU database path (optional)",
                 # default_db() only builds a Path: no filesystem or SQLite work
                 # happens on the event loop just to show the placeholder.
                 placeholder=str(default_db() or ""),
-                hint="Blank or missing file: the built-in profile map is still shown.",
+                hint="Blank or missing file: the bundled module list is still shown.",
             ),
             self._module_map_path,
         )
 
     def _module_map_path(self, path: str | None) -> None:
-        parsed = _parse_path(path) if path else None
-        self._start_offline("Module map", partial(self._do_module_map, parsed))
+        if path is not None:  # None = Esc; '' = no external database
+            self._start_offline("Module map", partial(self._do_module_map, _parse_path(path)))
 
     def action_vehicles(self) -> None:
         """Vehicles with stored records (no adapter needed)."""
@@ -1979,7 +1736,7 @@ class PacificaTui(App[None]):
 
     def action_show(self) -> None:
         """Everything stored for the Vehicle VIN field (no adapter needed)."""
-        vin = _parse_vin_field(self._input("vin"))
+        vin = normalize_vin(self._input("vin"))
         if vin is None:
             self._log_err("Enter the VIN to show in the Vehicle / VIN field.")
             return
@@ -2037,25 +1794,26 @@ class PacificaTui(App[None]):
 
     # -- guarded writes ----------------------------------------------------
     def action_security(self) -> None:
-        """UDS 0x27: dump a seed, optionally send a key from a provider file."""
+        """UDS 0x27: read a seed, optionally send the matching key."""
         self._open_form(
             FormDialog(
                 "Security access (UDS 0x27)",
                 [
-                    Field("module", "Module request ID", placeholder="7E0",
-                          hint="The ECU must answer an extended session or we refuse."),
+                    Field("module", "Module request ID", value=self._module_default(),
+                          placeholder="744",
+                          hint="It must answer an extended session or we refuse."),
                     Field("level", "Security level (odd)", value="1"),
+                    Field("unlock", "Prepare a key to unlock it", value="0", kind="switch"),
+                    Field("device-id", "Device ID (optional)",
+                          hint="Needed when a module has several possible key algorithms."),
+                    Field("variant", "Variant ID (optional, hex 0x.. or decimal)"),
                     Field("provider", "Key provider file (optional)",
                           placeholder="~/my_provider.py",
-                          hint="Python file exposing key_for(seed, **ctx) -> int. Leave blank "
-                               "to use the built-in PowerNet selector."),
-                    Field("device-id", "Device ID (optional)",
-                          hint="A module that pins several device IDs needs this (see --explain)."),
-                    Field("variant", "Variant ID (optional, hex or dec)",
-                          hint="Disambiguates modules the selector keys on the variant."),
-                    Field("unlock", "Send the key (unlock)", value="0", kind="switch"),
+                          hint="Python file exposing key_for(seed, **ctx) -> int. It is run. "
+                               "Leave blank to use the built-in algorithms."),
                 ],
-                hint="Dumping a seed is a read. Sending a key is a write and will ask again.",
+                hint="Reading a seed changes nothing. A key is shown first and only sent "
+                     f"after you confirm it. {UNLOCK_NOTICE}",
                 validate=self._validate_security,
                 submit_label="Continue",
             ),
@@ -2063,10 +1821,11 @@ class PacificaTui(App[None]):
         )
 
     def _validate_security(self, values: dict) -> str | None:
-        if _parse_module_id(str(values.get("module", ""))) is None:
-            return "Module must be an 11-bit hex request ID (e.g. 7E0)."
+        module = _parse_module_id(values["module"])
+        if module is None:
+            return "Module must be an 11-bit hex request ID (e.g. 744)."
         try:
-            level = int(str(values.get("level", "1")).strip() or "1")
+            level = int(values["level"].strip() or "1", 0)
         except ValueError:
             return "Level must be a number."
         if not 1 <= level <= 0x7D or level % 2 == 0:
@@ -2074,26 +1833,17 @@ class PacificaTui(App[None]):
         ids = self._security_ids(values)
         if ids is None:
             return "Device ID and variant must be numbers (or blank)."
-        if not bool(values.get("unlock")):
-            return None
-        if _parse_path(str(values.get("provider", ""))) is not None:
+        if not values["unlock"] or _parse_path(values["provider"]) is not None:
             return None  # an explicit provider always wins
-        module = _parse_module_id(str(values.get("module", ""))) or ""
-        provider, info = _builtin_provider(module, level, **ids)
-        if provider is not None:
-            return None
-        if info.get("candidates"):
-            names = ", ".join(c["algorithm"] for c in info["candidates"][:3])
-            return (f"Built-in selector {info['status']}: supply a device ID / variant, "
-                    f"or a provider file. Candidates: {names}")
-        return f"Built-in selector {info['status']}: {info.get('reason', 'no algorithm')}."
+        provider, info = resolve_builtin(module, level, **ids)
+        return None if provider is not None else f"No key can be computed: {_reason(info)}."
 
     @staticmethod
     def _security_ids(values: dict) -> dict | None:
         """Parse the optional device ID / variant fields (None = invalid)."""
         out: dict = {"device_id": None, "variant_id": None}
         for field, key in (("device-id", "device_id"), ("variant", "variant_id")):
-            text = str(values.get(field, "")).strip()
+            text = values[field].strip()
             if not text:
                 continue
             try:
@@ -2105,205 +1855,147 @@ class PacificaTui(App[None]):
     def _security_review(self, values: dict | None) -> None:
         if not values:
             return
-        # The bus is captured here, on the UI thread, so the confirmation and the
+        # The bus is fixed here, on the UI thread, so the confirmation and the
         # request it describes cannot disagree.
-        bus = self._single_bus()
-        module = _parse_module_id(str(values.get("module", ""))) or ""
-        level = int(str(values.get("level", "1")).strip() or "1")
-        provider = _parse_path(str(values.get("provider", "")))
-        ids = self._security_ids(values) or {"device_id": None, "variant_id": None}
-        if not bool(values.get("unlock")):
-            self._start("Security", partial(self._do_security_seed, bus, module, level))
+        module = _parse_module_id(values["module"]) or ""
+        bus = _target_bus(self._bus(), module)
+        level = int(values["level"].strip() or "1", 0)
+        details = {"bus": bus, "module": module, "level": level}
+        if not values["unlock"]:
+            self._start("Security", partial(self._do_security_seed, bus, module, level),
+                        record="security", details=details)
             return
         self._start(
             "Security",
-            partial(self._do_security_key_request, bus, module, level, provider, **ids),
+            partial(self._do_security_prepare, bus, module, level,
+                    _parse_path(values["provider"]), self._security_ids(values) or {}),
+            record="security", details=details,
         )
 
-    def _do_security_seed(self, bus: str, module: str, level: int, elm: Elm327) -> None:
+    def _security_section(self, bus: str, module: str, level: int, what: str) -> None:
+        self._post(self._section,
+                   f"{what} 0x27 level {level:02X} — {_module_label(module)} on {_bus_label(bus)}")
+
+    def _do_security_seed(self, bus: str, module: str, level: int, elm: SessionKeeper) -> None:
         """Read the security seed (0x27) without sending any key."""
-        wait = _probe_wait()
-        self._post(
-            self._section,
-            f"Security access 0x27 level {level:02X} — {module} on {_bus_label(bus)}",
-        )
-        rid, resp = _addressed_session(elm, bus, module, wait)
-        result = security_access(elm, level, seedkey=None, wait=wait, expect_header=resp)
-        self._post(
-            self._write_table,
-            "Security seed",
-            ["Item", "Value"],
-            [
-                ("Module", rid),
-                ("Bus", _bus_label(bus)),
-                ("Level", "0x%02X" % level),
-                ("Status", result["status"]),
-                ("Seed", result.get("seed") or "—"),
-                ("Raw", result.get("raw") or "—"),
-            ],
-        )
-        if result.get("unlocked"):
-            self._post(self._line, "Already unlocked (the ECU returned a zero seed).", "green")
-        elif not result.get("seed"):
-            self._post(self._line, "No usable seed; nothing was sent.", "yellow")
+        self._security_section(bus, module, level, "Security seed")
+        self._leases.invalidate(module, level, bus)  # a new seed replaces a reviewed one
+        session = elm.open(bus, module, timeout_ms=DEFAULT_TIMEOUT_MS)
+        result = request_seed(elm, level, wait=read_wait(DEFAULT_TIMEOUT_MS),
+                              expect_header=session.response_id)
+        self._event("security", module, {"bus": bus, "level": level, "status": result["status"]})
+        if result["status"] == "ok":
+            self._post(self._write_table, "Security seed", ["Item", "Value"],
+                       [("Module", _module_label(module)), ("Bus", _bus_label(bus)),
+                        ("Level", "0x%02X" % level), ("Seed", result["seed"])])
+            self._post(self._line, "Seed read only; no key was sent and the module stays locked.",
+                       "dim")
         else:
-            self._post(
-                self._line,
-                "Seed dumped only; no key provider was used, so the ECU stays locked.",
-                "dim",
-            )
+            self._seed_failed(result)
 
-    def _do_security_key_request(
-        self, bus: str, module: str, level: int, provider_path: str | None, elm: Elm327,
-        device_id: int | None = None, variant_id: int | None = None,
+    def _seed_failed(self, result: dict) -> None:
+        """There is no seed to work with, or no key for it. Nothing was at risk."""
+        status = result["status"]
+        if status == "already_unlocked":
+            self._security_result(result)
+            return
+        why = result.get("nrc_text") or result.get("reason") or _SEED_TEXT.get(status, status)
+        self._post(self._line, f"No key was sent: {why}.", "bold yellow")
+
+    def _security_result(self, result: dict) -> None:
+        rows, style = _outcome_rows(result)
+        self._post(self._line, f"Security access: {rows[0][1]}.", style)
+        self._post(self._write_table, "Security result", ["Item", "Value"],
+                   [row for row in rows if row[0] != "Request"])
+
+    def _do_security_prepare(
+        self, bus: str, module: str, level: int, provider_path: str | None, ids: dict,
+        elm: SessionKeeper,
     ) -> None:
-        """Read the seed and compute the key, then hand the exact request to the UI."""
-        wait = _probe_wait()
-        self._post(
-            self._section,
-            f"Security access 0x27 level {level:02X} — {module} on {_bus_label(bus)}",
-        )
-        seedkey = None
+        """Read one seed and compute the key, then hand the exact request to the UI."""
+        self._security_section(bus, module, level, "Security unlock")
+        ignored = ""
         if provider_path is not None:
             try:
-                seedkey = load_provider(provider_path)
+                provider = load_provider(provider_path)
             except SeedKeyError as exc:
                 self._post(self._log_err, str(exc))
                 return
+            algorithm = f"provider file {provider_path}"
         else:
-            seedkey, info = _builtin_provider(module, level, device_id=device_id,
-                                              variant_id=variant_id)
-            if seedkey is None:
-                self._post(
-                    self._line,
-                    f"Built-in selector {info['status']}: "
-                    f"{info.get('reason', 'no single algorithm')}",
-                    "yellow",
-                )
-                for cand in info.get("candidates", []):
-                    sels = ", ".join(f"{s['field']}={s['value']}" for s in cand["selectors"])
-                    self._post(self._line, f"{cand['algorithm']}  ({sels})", "dim")
-                self._post(
-                    self._line,
-                    "Refusing: no single algorithm could be chosen, so no key was sent.",
-                    "yellow",
-                )
+            provider, info = resolve_builtin(module, level, **ids)
+            if provider is None:
+                self._post(self._log_err, f"No key can be computed: {_reason(info)}. "
+                                          "Nothing was sent.")
                 return
-            self._post(self._line, f"Built-in algorithm: {info['algorithm']}", "dim")
-        rid, resp = _addressed_session(elm, bus, module, wait)
-        result = security_access(elm, level, seedkey=None, wait=wait, expect_header=resp)
-        seed = result.get("seed")
-        self._post(
-            self._write_table,
-            "Security seed",
-            ["Item", "Value"],
-            [
-                ("Module", rid),
-                ("Bus", _bus_label(bus)),
-                ("Level", "0x%02X" % level),
-                ("Status", result["status"]),
-                ("Seed", seed or "—"),
-            ],
-        )
-        if result.get("unlocked"):
-            self._post(self._line, "Already unlocked (the ECU returned a zero seed).", "green")
+            algorithm = f"built-in algorithm {info['algorithm']}"
+            if info.get("ignored_ids"):
+                ignored = "Not used to choose the algorithm: " + ", ".join(
+                    f"{name} {value}" for name, value in info["ignored_ids"].items()) + ". "
+        result = prepare_unlock(elm, self._leases, bus=bus, module=module, level=level,
+                                provider=provider, generation=str(self._generation),
+                                timeout_ms=DEFAULT_TIMEOUT_MS, cancel=self._cancel)
+        self._event("security", module, {"bus": bus, "level": level, "status": result["status"]})
+        if result["status"] == "preview":
+            self._post(self._security_confirm_key, elm, bus, module, level, result,
+                       f"Key from {algorithm}. {ignored}")
             return
-        if not seed or len(seed) % 2 or result["status"] not in ("ok", "no_key_provider"):
-            # "no_key_provider" is normal here: the seed was requested without one.
-            self._post(
-                self._line,
-                f"No usable seed ({result['status']}); the key was not sent.",
-                "yellow",
-            )
-            return
-        if seedkey is None:
-            return
-        width = len(seed) // 2
-        try:
-            ctx = provider_context(seedkey, level, width)
-            key = seedkey(int(seed, 16), **ctx) if ctx else seedkey(int(seed, 16))
-        except Exception as exc:  # noqa: BLE001 - a broken provider must never send a key
-            self._post(self._log_err, f"Key provider failed: {exc}")
-            return
-        # The algorithm states its own key width (an 8-byte-seed module may want
-        # a 4-byte key); fall back to the seed width when it does not.
-        key_bytes = getattr(seedkey, "key_width", 0) or width
-        if type(key) is not int or key < 0 or key >= (1 << (8 * key_bytes)):
-            self._post(
-                self._log_err, "The provider returned a key of the wrong width; nothing sent."
-            )
-            return
-        self._post(self._security_confirm_key, bus, module, level, seed,
-                   "%0*X" % (2 * key_bytes, key))
+        self._seed_failed(result)
+        if result["status"] == "already_unlocked":
+            self._post(self._hold_started, elm, module, level)
 
     def _security_confirm_key(
-        self, bus: str, module: str, level: int, seed: str, key_hex: str
+        self, elm: SessionKeeper, bus: str, module: str, level: int, preview: dict, about: str
     ) -> None:
         """Show the exact key request (UI thread) and ask before sending it."""
-        request = "27%02X%s" % (level + 1, key_hex)
-        self._write(_write_warning())
-        self._line(
-            f"Request under review: 0x27 level {level + 1:02X} key {key_hex} for seed {seed} "
-            f"on module {module} ({_bus_label(bus)}) — wire: {request}",
-            "yellow",
-        )
-        self._open_confirm(
-            f"Send {request} to module {module} on {_bus_label(bus)}?",
-            "A wrong key can lock the ECU; the Security Gateway usually blocks writes on "
-            "2018+ vehicles. The seed is read again first, and the key is only sent if it "
-            "is unchanged.",
-            lambda yes: self._start(
-                "Security",
-                partial(self._do_security_send_key, bus, module, level, seed, key_hex),
-            )
-            if yes
-            else self._line("Security unlock cancelled; the ECU stays locked.", "yellow"),
-        )
+        request = preview["request"]
+        self._line(_WRITE_WARNING, "bold red")
+        self._line(UNLOCK_NOTICE, "yellow")
+        self._line(f"Request under review: {request} (seed {preview['seed']}) for module "
+                   f"{_module_label(module)} on {_bus_label(bus)}.", "yellow")
+
+        def answered(confirmed: bool | None) -> None:
+            self._key_dialog = None
+            if confirmed:
+                self._start(
+                    "Security",
+                    partial(self._do_security_send_key, bus, module, level, preview["token"]),
+                    record="security", details={"bus": bus, "module": module, "level": level})
+                return
+            elm.close_session()  # stop keeping the seed alive
+            self._line("Security unlock not sent; the module stays locked.", "yellow")
+
+        dialog = ConfirmDialog(
+            f"Send the key {request} to module {_module_label(module)} on {_bus_label(bus)}?",
+            f"{about}A wrong key can lock the module for a while or for good. Seed "
+            f"{preview['seed']} is held for {HOLD_LIMIT_S:.0f} seconds. {UNLOCK_NOTICE}",
+            expect=module, expect_label=f"the module ID {module}", confirm_label="Send key")
+        self._key_dialog = dialog
+        self._hold_started(elm, module, None)
+        self._open_dialog(dialog, answered, wait=True)
 
     def _do_security_send_key(
-        self, bus: str, module: str, level: int, seed: str, key_hex: str, elm: Elm327
+        self, bus: str, module: str, level: int, token: str, elm: SessionKeeper
     ) -> None:
-        """Send the reviewed key — only if the ECU still presents the same seed."""
-        wait = _probe_wait()
-        self._post(
-            self._section,
-            f"Security unlock 0x27 level {level:02X} — {module} on {_bus_label(bus)}",
-        )
-
-        def reviewed_key(current_seed: int, **_ctx) -> int | None:
-            # Send the key that was shown to the user, and only for the seed they
-            # saw: None makes the library stop without sending anything, so a
-            # changed seed invalidates the confirmation instead of sending a key.
-            if "%0*X" % (len(seed), current_seed) != seed:
-                return None
-            return int(key_hex, 16)
-
-        # Send the reviewed key at the width it was reviewed at.
-        reviewed_key.key_width = len(key_hex) // 2
-
-        rid, resp = _addressed_session(elm, bus, module, wait)
-        result = security_access(elm, level, seedkey=reviewed_key, wait=wait, expect_header=resp)
-        self._post(
-            self._write_table,
-            "Security unlock result",
-            ["Item", "Value"],
-            [
-                ("Module", rid),
-                ("Level", "0x%02X" % level),
-                ("Status", result["status"]),
-                ("Seed now", result.get("seed") or "—"),
-                ("Unlocked", "yes" if result.get("unlocked") else "no"),
-                ("Raw", result.get("raw") or "—"),
-            ],
-        )
+        """Send the reviewed key once, against the seed it was computed from."""
+        self._security_section(bus, module, level, "Security unlock")
+        result = confirm_unlock(elm, self._leases, token, bus=bus, module=module, level=level,
+                                generation=str(self._generation), timeout_ms=DEFAULT_TIMEOUT_MS,
+                                cancel=self._cancel)
+        self._event("security", module, {"bus": bus, "level": level, "status": result["status"],
+                                         "nrc": result.get("nrc"), "sent": result["sent"]})
+        if not result["sent"] and result.get("reason"):
+            self._post(self._line, f"No key was sent: {result['reason']}.", "bold yellow")
+            return
+        self._security_result(result)
         if result["unlocked"]:
-            self._post(self._line, "Security access granted.", "bold green")
-        elif result["status"] == "no_key_provider":
-            self._post(
-                self._line,
-                "The seed changed since the review, so no key was sent; run it again.",
-                "yellow",
-            )
+            self._post(self._hold_started, elm, module, level)
+            self._post(self._line, f"The module is kept unlocked for up to {HOLD_LIMIT_S:.0f} "
+                                   "seconds. Reading another module ends it sooner.", "green")
+
+    def _module_default(self) -> str:
+        """Prefill the write forms from the Module field, if that is valid."""
+        return _parse_module_id(self._input("module")) or ""
 
     def action_write_did(self) -> None:
         """UDS 0x2E WriteDataByIdentifier (guarded)."""
@@ -2311,12 +2003,14 @@ class PacificaTui(App[None]):
             FormDialog(
                 "Write data identifier (UDS 0x2E)",
                 [
-                    Field("module", "Module request ID", placeholder="7E0",
-                          hint="The ECU must answer an extended session or we refuse."),
+                    Field("module", "Module request ID", value=self._module_default(),
+                          placeholder="744",
+                          hint="It must answer an extended session or we refuse."),
                     Field("did", "DID (4 hex)", placeholder="F190"),
                     Field("data", "Data (even-length hex)", placeholder="01"),
                 ],
-                hint="Writes module configuration. Irreversible from this tool.",
+                hint="Writes module configuration. This tool cannot undo it. Most writes need "
+                     "Security access first.",
                 validate=self._validate_write_did,
                 submit_label="Review",
             ),
@@ -2324,35 +2018,27 @@ class PacificaTui(App[None]):
         )
 
     def _validate_write_did(self, values: dict) -> str | None:
-        if _parse_module_id(str(values.get("module", ""))) is None:
-            return "Module must be an 11-bit hex request ID (e.g. 7E0)."
-        if _parse_dids(str(values.get("did", ""))) is None:
+        if _parse_module_id(values["module"]) is None:
+            return "Module must be an 11-bit hex request ID (e.g. 744)."
+        if _parse_did(values["did"]) is None:
             return "DID must be 4 hex digits, e.g. F190."
-        if _parse_hex_payload(str(values.get("data", ""))) is None:
+        if _parse_hex_payload(values["data"]) is None:
             return "Data must be non-empty, even-length hex, e.g. 01."
         return None
 
     def _write_did_confirm(self, values: dict | None) -> None:
         if not values:
             return
-        bus = self._single_bus()
-        module = _parse_module_id(str(values.get("module", ""))) or ""
-        did = _parse_dids(str(values.get("did", ""))) or [0]
-        data = _parse_hex_payload(str(values.get("data", ""))) or ""
-        request = f"2E{did[0]:04X}{data}"
-        self._warn_write_preview(
-            f"0x2E {did[0]:04X} = {data} on module {module} ({_bus_label(bus)})", request
-        )
-        self._open_confirm(
-            f"Send {request} to module {module} on {_bus_label(bus)}?",
-            "A write can change module configuration. The Security Gateway will usually "
-            "block it without a bypass, and this tool cannot undo it.",
-            lambda yes: self._start(
-                "Write DID", partial(self._do_write_did, bus, module, did[0], data)
-            )
-            if yes
-            else self._line("Write DID cancelled.", "yellow"),
-        )
+        did = _parse_did(values["did"])
+        data = _parse_hex_payload(values["data"])
+        if did is None or data is None:
+            return
+        self._confirm_guarded(
+            "Write DID", _parse_module_id(values["module"]) or "", f"2E{did:04X}{data}",
+            f"Writes {data} to DID {did:04X}.", record="write-did",
+            details={"did": "%04X" % did, "data": data},
+            send=lambda elm, expect: write_did(elm, did, data, wait=read_wait(DEFAULT_TIMEOUT_MS),
+                                               expect_header=expect))
 
     def action_routine(self) -> None:
         """UDS 0x31 RoutineControl (guarded)."""
@@ -2360,15 +2046,17 @@ class PacificaTui(App[None]):
             FormDialog(
                 "Routine control (UDS 0x31)",
                 [
-                    Field("module", "Module request ID", placeholder="7E0",
-                          hint="The ECU must answer an extended session or we refuse."),
+                    Field("module", "Module request ID", value=self._module_default(),
+                          placeholder="744",
+                          hint="It must answer an extended session or we refuse."),
                     Field("rid", "Routine ID (4 hex)", placeholder="0203"),
                     Field("sub", "Sub-function", value="1", kind="select",
                           options=(("1 start", "1"), ("2 stop", "2"), ("3 request results", "3"))),
                     Field("data", "Data (optional hex)", placeholder="",
                           hint="Blank is fine; some routines take no data."),
                 ],
-                hint="Routines can activate actuators or calibrations.",
+                hint="Routines can move parts of the car or change calibrations. Most need "
+                     "Security access first.",
                 validate=self._validate_routine,
                 submit_label="Review",
             ),
@@ -2376,49 +2064,87 @@ class PacificaTui(App[None]):
         )
 
     def _validate_routine(self, values: dict) -> str | None:
-        if _parse_module_id(str(values.get("module", ""))) is None:
-            return "Module must be an 11-bit hex request ID (e.g. 7E0)."
-        if _parse_dids(str(values.get("rid", ""))) is None:
+        if _parse_module_id(values["module"]) is None:
+            return "Module must be an 11-bit hex request ID (e.g. 744)."
+        if _parse_did(values["rid"]) is None:
             return "Routine ID must be 4 hex digits, e.g. 0203."
-        if _parse_hex_payload(str(values.get("data", "")), allow_empty=True) is None:
+        if _parse_hex_payload(values["data"], allow_empty=True) is None:
             return "Data must be even-length hex, or blank."
         return None
 
     def _routine_confirm(self, values: dict | None) -> None:
         if not values:
             return
-        bus = self._single_bus()
-        module = _parse_module_id(str(values.get("module", ""))) or ""
-        rid = (_parse_dids(str(values.get("rid", ""))) or [0])[0]
-        sub = int(str(values.get("sub", "1")))
-        data = _parse_hex_payload(str(values.get("data", "")), allow_empty=True) or ""
-        request = f"31{sub:02X}{rid:04X}{data}"
-        self._warn_write_preview(
-            f"0x31 sub {sub} routine {rid:04X} data '{data}' on module {module} "
-            f"({_bus_label(bus)})",
-            request,
-        )
-        self._open_confirm(
-            f"Send {request} to module {module} on {_bus_label(bus)}?",
-            "A routine can activate actuators or change calibrations. The Security Gateway "
-            "will usually block it without a bypass, and this tool cannot undo it.",
-            lambda yes: self._start(
-                "Routine", partial(self._do_routine, bus, module, rid, sub, data)
-            )
-            if yes
-            else self._line("Routine cancelled.", "yellow"),
-        )
+        rid = _parse_did(values["rid"])
+        data = _parse_hex_payload(values["data"], allow_empty=True)
+        if rid is None or data is None:
+            return
+        sub = int(values["sub"])
+        verb = {1: "Starts", 2: "Stops", 3: "Asks for the results of"}[sub]
+        self._confirm_guarded(
+            "Routine", _parse_module_id(values["module"]) or "", f"31{sub:02X}{rid:04X}{data}",
+            f"{verb} routine {rid:04X}. It can move parts of the car or change calibrations.",
+            record="routine", details={"rid": "%04X" % rid, "sub": sub, "data": data},
+            send=lambda elm, expect: routine_control(
+                elm, rid, sub=sub, data_hex=data, wait=read_wait(DEFAULT_TIMEOUT_MS),
+                expect_header=expect))
 
-    def _warn_write_preview(self, description: str, request: str) -> None:
-        """Log the CLI's write warning plus the exact request under review."""
-        self._write(_write_warning())
-        self._line(f"Request under review: {description} — wire: {request}", "yellow")
+    def _confirm_guarded(self, label: str, module: str, request: str, effect: str, *,
+                         record: str, details: dict, send: Callable) -> None:
+        """Review one write or routine, then send it once if the module ID is typed."""
+        bus = _target_bus(self._bus(), module)
+        self._line(_WRITE_WARNING, "bold red")
+        self._line(f"Request under review: {request} for module {_module_label(module)} on "
+                   f"{_bus_label(bus)}.", "yellow")
+        unlocked = self._hold is not None and self._hold[0] == module \
+            and self._hold[1] is not None
+
+        def answered(confirmed: bool | None) -> None:
+            if confirmed:
+                self._start(label, partial(self._do_guarded, label, bus, module, record, details,
+                                           send),
+                            record=record, details={"bus": bus, "module": module, **details})
+            else:
+                self._line(f"{label} cancelled; nothing was sent.", "yellow")
+
+        self._open_dialog(
+            ConfirmDialog(
+                f"Send {request} to module {_module_label(module)} on {_bus_label(bus)}?",
+                f"{effect} "
+                + ("The module is unlocked right now. " if unlocked else
+                   "This app has not unlocked the module, so it will probably refuse. ")
+                + "This tool cannot undo it.",
+                expect=module, expect_label=f"the module ID {module}"),
+            answered, wait=True)
+
+    def _do_guarded(self, label: str, bus: str, module: str, record: str, details: dict,
+                    send: Callable, elm: SessionKeeper) -> None:
+        """Send one reviewed 0x2E/0x31 request (already confirmed by the caller)."""
+        self._post(self._section, f"{label} — {_module_label(module)} on {_bus_label(bus)}")
+        # Reuses an unlocked session; a new one would lock the module again.
+        session = elm.open(bus, module, timeout_ms=DEFAULT_TIMEOUT_MS)
+        if self._cancel.is_set():
+            self._post(self._line, f"{label} stopped; nothing was sent.", "yellow")
+            return
+        try:
+            result = send(elm, session.response_id)
+        except OutcomeUnknown as exc:
+            self._event(record, module, {"bus": bus, **details, "status": "unknown",
+                                         "reason": str(exc)})
+            raise
+        self._event(record, module, {"bus": bus, **details, "status": result["status"],
+                                     "nrc": result["nrc"], "raw": result["raw"]})
+        rows, style = _outcome_rows(result)
+        self._post(self._line, f"{label}: {rows[0][1]}.", style)
+        self._post(self._write_table, f"{label} result", ["Item", "Value"],
+                   [("Module", _module_label(module)), ("Bus", _bus_label(bus)), *rows])
+        if result["nrc"] == "33":
+            self._post(self._line, "The module is locked. Run Security access (e), then send this "
+                                   f"within {HOLD_LIMIT_S:.0f} seconds.", "yellow")
 
     def action_help(self) -> None:
         """Show every action and key."""
-        if isinstance(self.screen, HelpScreen):
-            return
-        self.push_screen(HelpScreen())
+        self._open_dialog(HelpScreen(), lambda _result: None)
 
     def action_stop(self) -> None:
         """Ask the running operation to stop after its current request."""
@@ -2426,7 +2152,8 @@ class PacificaTui(App[None]):
             self.notify("Nothing is running.", severity="warning", markup=False)
             return
         self._cancel.set()
-        self.notify(f"Stopping {self._busy} after the current request…", markup=False)
+        running = self._busy.split(" · ")[0]  # without the progress note
+        self.notify(f"Stopping {running} after the current request…", markup=False)
 
     def action_clear_log(self) -> None:
         if self._log_view is not None:
@@ -2434,31 +2161,32 @@ class PacificaTui(App[None]):
 
     # -- action helpers (UI thread) ---------------------------------------
     def _input(self, widget_id: str) -> str:
-        return self.query_one("#" + widget_id, Input).value
+        return self._main.query_one("#" + widget_id, Input).value
 
     def _bus(self) -> str:
-        return str(self.query_one("#bus", Select).value)
+        return str(self._main.query_one("#bus", Select).value)
 
-    def _single_bus(self) -> str:
-        """Bus for single-ECU work; "both" collapses to CAN-C (the PCM bus)."""
-        bus = self._bus()
-        return "can-c" if bus == "both" else bus
+    def _typed_vin(self) -> str | None:
+        """The VIN the *user* typed; one we filled in ourselves does not count."""
+        value = normalize_vin(self._input("vin"))
+        return None if value == self._auto_vin else value
+
+    def _range_input(self) -> tuple[int, int] | None:
+        rng = _parse_range(self._input("range"))
+        if rng is None:
+            self._log_err(f"Scan range must look like {SCAN_RANGE} (hex, 11-bit, start <= end).")
+        return rng
+
+    def _interval_input(self) -> float | None:
+        interval = _parse_interval(self._input("interval"))
+        if interval is None:
+            self._log_err("Interval must be a number between 0.2 and 10 seconds.")
+        return interval
 
     def _open_form(
         self, dialog: FormDialog, callback: Callable[[dict | None], None]
     ) -> None:
-        """Push a form once (a stray second key press must not stack dialogs)."""
-        if isinstance(self.screen, FormDialog):
-            return
-        self.push_screen(dialog, callback)
-
-    def _open_confirm(
-        self, question: str, detail: str, callback: Callable[[bool], None]
-    ) -> None:
-        """Push a confirmation once."""
-        if isinstance(self.screen, ConfirmDialog):
-            return
-        self.push_screen(ConfirmDialog(question, detail), callback)
+        self._open_dialog(dialog, callback)
 
     def _module_input(self, *, required: bool) -> tuple[bool, str | None]:
         """Validate the Module field.
@@ -2525,766 +2253,599 @@ class PacificaTui(App[None]):
     # operation bodies — these run on a worker thread with the adapter lock
     # and must only touch the UI through self._post(...)
     # ===================================================================== #
-    def _do_info(self, bus: str, elm: Elm327) -> None:
+    def _obd(self, elm: SessionKeeper) -> ElmObd:
+        return ElmObd(elm, port=self._port, timeout_ms=DEFAULT_TIMEOUT_MS)
+
+    def _progress(self, event: dict) -> None:
+        """Show how far a module scan is (called by :mod:`capture`)."""
+        kind = event["kind"]
+        if kind == "bus":
+            self._post(self._line, f"Scanning {_bus_label(event['bus'])}…", "dim")
+        elif kind == "found":
+            self._post(self._line, f"  found {_module_label(event['request_id'])}", "dim")
+        elif kind == "module":
+            self._post(self._line, f"  read {_module_label(event['request_id'])}", "dim")
+        elif kind == "probe" and int(event["request_id"], 16) % 16 == 0:
+            self._post_quiet(self._show_probe, event["request_id"], event["service"])
+
+    def _show_probe(self, module: str, service: str) -> None:
+        if self._busy:
+            self._busy = f"{self._busy.split(' · ')[0]} · trying {module} ({service})"
+            self._refresh_status()
+
+    def _stopped(self, what: str = "the results above are partial") -> bool:
+        """If Stop was pressed, say so; a cut-short scan must not look complete."""
+        if self._cancel.is_set():
+            self._post(self._line, f"Stopped: {what}.", "bold yellow")
+            return True
+        return False
+
+    # -- which car this is ---------------------------------------------------
+    def _learn_vin(self, vin: str | None) -> None:
+        """Remember a VIN the car itself reported, and store this run under it."""
+        vin = normalize_vin(vin)
+        if vin is None or not looks_like_vin(vin):
+            return
+        self._car_vin, self._vin_asked = vin, True
+        store = self._writable_store()
+        if store is not None and self._session is not None:
+            store.upsert_vehicle(vin, year=year_from_vin(vin))
+            store.backfill_vin(self._session, vin)
+
+    def _tag_vin(self, elm: SessionKeeper, typed: str | None) -> str | None:
+        """The VIN to store rows under: the car's own, else what the user typed.
+
+        Asked once per connection, before a read whose result is stored. Not while a
+        module is held unlocked: asking other modules would end that.
+        """
+        if self._car_vin is None and not self._vin_asked and not elm.hold_remaining() \
+                and self._writable_store() is not None:
+            conn = self._obd(elm)
+            if obd_generic.link_state(conn) == "car":
+                self._vin_asked = True
+                self._learn_vin(obd_generic.read_vin(conn) or capture.read_uds_vin(
+                    elm, timeout_ms=DEFAULT_TIMEOUT_MS, cancel=self._cancel))
+        if self._car_vin is None:
+            self._learn_typed(typed)
+            return typed
+        if typed is not None and typed != self._car_vin:
+            self._warn(f"this car reports VIN {self._car_vin}, not the one in the VIN field. "
+                       "The results are stored under the car's own VIN.")
+        self._learn_vin(self._car_vin)
+        return self._car_vin
+
+    def _learn_typed(self, typed: str | None) -> None:
+        store = self._writable_store()
+        if typed is not None and store is not None and self._session is not None:
+            store.upsert_vehicle(typed, year=year_from_vin(typed))
+            store.backfill_vin(self._session, typed)
+
+    # -- the engine computer (generic OBD-II) ----------------------------------
+    def _do_info(self, elm: SessionKeeper) -> None:
         self._post(self._section, "Adapter / vehicle info")
-        _prepare_bus(elm, bus, self._warn)
-        wait = _probe_wait()
-        adapter = (elm.cmd("ATI") or [""])[0].strip()
-        voltage = _parse_voltage(elm.cmd("ATRV"))
-        protocol = _protocol_label(current_protocol(elm))
-        vin = _read_vin(elm, wait)
-        rows = [
-            ("Adapter", adapter or self._version or "—"),
-            ("Protocol now", protocol),
-            ("Voltage (ATRV)", f"{voltage:.1f} V" if voltage is not None else "—"),
-            ("VIN (09 02)", vin or "not reported"),
-        ]
-        self._post(self._write_table, "Connection info", ["Item", "Value"], rows)
+        info = obd_generic.connection_info(self._obd(elm))
+        answering = info["link"] == "car"
+        self._learn_vin(info["vin"])
+        self._post(self._write_table, "Connection info", ["Item", "Value"], [
+            ("Adapter", info["adapter"] or self._version or "—"),
+            ("Port", self._port or "—"),
+            ("Protocol", info["protocol"]),
+            ("Voltage", obd_generic.value_text(info["voltage"]) or "not read"),
+            ("Vehicle", "answering" if answering else "not answering"),
+            ("VIN (09 02)", info["vin"] or ("not reported; try VIN (v)" if answering
+                                            else "not read")),
+        ])
+        if not answering:
+            self._post(self._line, "The adapter works, but the car is not answering. Turn the "
+                                   "ignition to ON and try again.", "bold yellow")
 
-    def _do_vin(self, bus: str, elm: Elm327) -> None:
-        self._post(self._section, f"VIN — {_bus_label(bus)}")
-        _prepare_bus(elm, bus, self._warn)
-        wait = _probe_wait()
-        vin = _read_vin(elm, wait)
-        source = "mode 09 02"
-        if not looks_like_vin(vin):
-            self._post(
-                self._line,
-                "Mode 09 02 gave no usable VIN; trying UDS F190 on the known modules…",
-                "dim",
-            )
-            uds_vin = _read_uds_vin(elm, wait, self._cancel, self._warn)
-            if uds_vin:
-                vin, source = uds_vin, "UDS F190"
+    def _read_any_vin(self, elm: SessionKeeper, conn: ElmObd) -> tuple[str | None, str]:
+        self._vin_asked = True
+        vin = obd_generic.read_vin(conn)
+        if vin:
+            return vin, "mode 09 02"
+        self._post(self._line, "Mode 09 02 gave no VIN; asking the modules (UDS F190)…", "dim")
+        return capture.read_uds_vin(elm, timeout_ms=DEFAULT_TIMEOUT_MS,
+                                    cancel=self._cancel), "UDS F190"
+
+    def _do_vin(self, elm: SessionKeeper) -> None:
+        self._post(self._section, "VIN")
+        vin, source = self._read_any_vin(elm, self._obd(elm))
         if vin is None:
-            self._post(
-                self._line,
-                "No VIN returned (mode 09 02 unserved and no UDS F190 reply).",
-                "yellow",
-            )
+            if not self._stopped("no VIN was read"):
+                self._post(self._line, "No VIN was read: nothing answered mode 09 02 or UDS F190. "
+                                       "Is the ignition on?", "bold yellow")
             return
-        self._post(self._write, Text(f"VIN: {vin}  ({source})", style="bold green"))
-        self._post(
-            self._line,
-            f"{len(vin)} characters; looks like a VIN: {looks_like_vin(vin)}",
-            "dim",
-        )
+        self._learn_vin(vin)
+        self._post(self._line, f"VIN: {vin}  ({source})", "bold green")
 
-    def _do_generic_dtc(self, bus: str, elm: Elm327) -> None:
+    def _show_codes(self, codes: dict) -> None:
+        """The three generic code lists, each with how its read went."""
+        rows: list[tuple[str, ...]] = []
+        for kind, label in _CODE_KINDS:
+            status = codes["read"][kind]
+            rows += [(label, dtc["code"], dtc["description"] or "") for dtc in codes[kind] or []]
+            if status != "ok":
+                why = _READ_TEXT.get(status, status)
+                rows.append((label, "—", f"incomplete: {why}" if codes[kind] else why))
+            elif not codes[kind]:
+                rows.append((label, "none", ""))
+        self._post(self._write_table, "Engine trouble codes (modes 03/07/0A)",
+                   ["List", "Code", "Description"], rows)
+        # Many cars have no permanent list, but every car must have the stored one.
+        failed = [label.lower() for kind, label in _CODE_KINDS
+                  if codes["read"][kind] != "ok"
+                  and (kind == "stored" or codes["read"][kind] != "not_supported")]
+        found = len({dtc["code"] for kind, _label in _CODE_KINDS for dtc in codes[kind] or []})
+        text, style = f"{found} engine code(s).", "bold red" if found else "green"
+        if failed:
+            text = f"The {' and '.join(failed)} codes could not be read completely. " + (
+                text if found else "This is not a clean result.")
+            style = "bold red" if found else "bold yellow"
+        self._post(self._line, text, style)
+
+    def _store_codes(self, vin: str | None, codes: dict) -> None:
+        store = self._writable_store()
+        if store is not None:
+            store.add_generic_codes(self._session, vin, codes)
+
+    def _do_generic_dtc(self, typed: str | None, elm: SessionKeeper) -> None:
         """Stored/pending/permanent codes with plain OBD-II services."""
-        wait = _probe_wait()
-        self._post(self._section, f"Generic OBD-II DTCs — {_bus_label(bus)}")
-        _prepare_bus(elm, bus, self._warn)
-        rows: list[tuple[str, ...]] = []
-        total = 0
-        for mode, label in _GENERIC_DTC_MODES:
-            if self._cancel.is_set():
-                self._post(self._line, "Cancelled.", "yellow")
-                break
-            payload = _payload_after(elm.cmd(mode, wait=wait), "%02X" % (int(mode, 16) + 0x40))
-            if payload is None:
-                rows.append((label, "—", "no response"))
-                continue
-            codes = _decode_generic_dtcs(payload)
-            if not codes:
-                rows.append((label, "—", "none"))
-                continue
-            for code in codes:
-                total += 1
-                rows.append((label, code, _dtc_description(code)))
-        self._post(
-            self._write_table,
-            "Generic DTCs (modes 03/07/0A)",
-            ["Service", "Code", "Description"],
-            rows,
-        )
-        self._post(self._line, f"{total} code(s) reported.", "bold red" if total else "green")
+        self._post(self._section, "Engine trouble codes (OBD-II)")
+        vin = self._tag_vin(elm, typed)
+        codes = obd_generic.read_codes(self._obd(elm))
+        self._store_codes(vin, codes)
+        self._show_codes(codes)
 
-    def _do_live(self, bus: str, elm: Elm327) -> None:
+    def _do_live(self, elm: SessionKeeper) -> None:
         """Dump the current value of every PID the vehicle says it supports."""
-        wait = _probe_wait()
-        self._post(self._section, f"Live values — all supported PIDs ({_bus_label(bus)})")
-        _prepare_bus(elm, bus, self._warn)
-        supported = _supported_pids(elm, wait, self._cancel)
-        self._post(self._line, f"{len(supported)} supported PID(s); querying…", "dim")
+        self._post(self._section, "Live values — all supported PIDs")
+        conn = self._obd(elm)
+        obd_generic.require_link(conn)
+        commands, _rejected = obd_generic.select_live(["ELM_VOLTAGE"])
+        commands += [command for command in obd_generic.supported_pids(conn)
+                     if not command.name.startswith(_NOT_VALUES)]
+        self._post(self._line, f"{len(commands)} value(s); reading…", "dim")
         rows: list[tuple[str, ...]] = []
-        voltage = _parse_voltage(elm.cmd("ATRV"))
-        if voltage is not None:
-            rows.append(("ELM_VOLTAGE", "ATRV", f"{voltage:.1f}", "V"))
-        for pid in supported:
+        for command in commands:
             if self._cancel.is_set():
-                self._post(self._line, "Cancelled.", "yellow")
                 break
-            request = "01%02X" % pid
-            payload = _payload_after(elm.cmd(request, wait=wait), "41%02X" % pid)
-            known = _PID_BY_CODE.get(pid)
-            if payload is None:
-                rows.append(("%02X" % pid, request, "no response", ""))
-                continue
-            if known is None:
-                rows.append(("%02X" % pid, request, payload.hex().upper(), ""))
-                continue
-            name, needed, decoder, unit = known
-            if len(payload) < needed:
-                rows.append((name, request, payload.hex().upper(), unit))
-                continue
-            try:
-                rows.append((name, request, f"{decoder(payload):g}", unit))
-            except (IndexError, ValueError, ZeroDivisionError):
-                rows.append((name, request, payload.hex().upper(), unit))
-        self._post(self._write_table, "Live PID dump", ["PID", "Request", "Value", "Unit"], rows)
+            row = obd_generic.read_live(conn, [command])[0]
+            cells = _live_cells(row)
+            rows.append((row["name"], row["command"], cells["value"], cells["unit"]))
+        self._post(self._write_table, "Live PID dump", ["Name", "Request", "Value", "Unit"], rows)
+        self._stopped()
 
-    def _do_scan(self, bus: str, elm: Elm327) -> None:
-        """One-shot VIN + stored DTCs + supported-PID count (the CLI's scan)."""
-        wait = _probe_wait()
-        self._post(self._section, f"Scan — {_bus_label(bus)}")
-        _prepare_bus(elm, bus, self._warn)
-        vin = _read_vin(elm, wait)
-        payload = _payload_after(elm.cmd("03", wait=wait), "43")
-        codes = _decode_generic_dtcs(payload) if payload is not None else []
-        supported = _supported_pids(elm, wait, self._cancel)
-        rows = [
-            ("VIN", vin or "—"),
-            ("Stored DTCs (mode 03)", str(len(codes))),
-            ("Supported OBD-II PIDs", str(len(supported))),
-        ]
-        self._post(self._write_table, "Scan summary", ["Item", "Value"], rows)
-        if codes:
-            self._post(
-                self._write_table,
-                "Stored codes",
-                ["Code", "Description"],
-                [(code, _dtc_description(code)) for code in codes],
-            )
+    def _do_scan(self, typed: str | None, elm: SessionKeeper) -> None:
+        """One-shot VIN + engine codes + supported-PID count (the CLI's scan)."""
+        self._post(self._section, "Scan")
+        conn = self._obd(elm)
+        obd_generic.require_link(conn)
+        vin, _source = self._read_any_vin(elm, conn)
+        self._learn_vin(vin)
+        conn = self._obd(elm)  # the VIN search may have aimed the adapter elsewhere
+        codes = obd_generic.read_codes(conn)
+        self._store_codes(self._tag_vin(elm, typed), codes)
+        self._post(self._write_table, "Scan summary", ["Item", "Value"], [
+            ("VIN", vin or "not read"),
+            ("Supported OBD-II PIDs", str(len(obd_generic.supported_pids(conn)))),
+        ])
+        self._show_codes(codes)
+        self._stopped()
 
-    def _do_modules(self, bus: str, start: int, end: int, identify: bool, elm: Elm327) -> None:
-        wait = _probe_wait()
-        self._post(self._section, f"Module discovery — {_bus_label(bus)}")
-        rows: list[tuple[str, ...]] = []
-        for name in _buses_for(bus):
-            if self._cancel.is_set():
-                self._post(self._line, "Cancelled.", "yellow")
-                break
-            _prepare_bus(elm, name, self._warn)
-            self._post(self._line, f"Probing {_BUS_LABELS[name]} {start:03X}-{end:03X}…", "dim")
-            for entry in _probe_modules_multi(
-                    elm, start, end, ("1003", "22F190"), wait, self._cancel, self._warn
-                ):
-                if self._cancel.is_set():
-                    self._post(self._line, "Cancelled.", "yellow")
-                    break
-                rid, response_id = entry["request_id"], entry["response_id"]
-                self._post(self._line, f"  {rid} → {response_id} ({entry['kind']})", "dim")
-                extra = ""
-                if identify and entry["kind"] != "other":
-                    _address(elm, rid, self._warn)
-                    vin_record = _read_did(elm, 0xF190, wait, expect_header=response_id)
-                    part_record = _read_did(elm, 0xF187, wait, expect_header=response_id)
-                    extra = _did_ascii(vin_record) or _did_ascii(part_record) or ""
-                rows.append((name, rid, response_id, entry["kind"], extra))
-        self._post(
-            self._write_table,
-            f"Modules on {_bus_label(bus)}",
-            ["Bus", "Request", "Response", "Type", "VIN / part"],
-            rows,
-        )
-
-    def _do_dtcs(self, bus: str, module: str | None, start: int, end: int, elm: Elm327) -> None:
-        wait = _probe_wait()
-        self._post(self._section, f"All-module DTCs (UDS 0x19) — {_bus_label(bus)}")
-        rows: list[tuple[str, ...]] = []
-        total = 0
-        modules = 0
-        incomplete = 0
-        for name in _buses_for(bus):
-            if self._cancel.is_set():
-                self._post(self._line, "Cancelled.", "yellow")
-                break
-            _prepare_bus(elm, name, self._warn)
-            if module:
-                targets = [{"request_id": module, "expect": None}]
-            else:
-                self._post(self._line, f"Probing {_BUS_LABELS[name]} {start:03X}-{end:03X}…", "dim")
-                targets = []
-                for entry in _probe_modules_multi(
-                    elm, start, end, ("1003", "22F190"), wait, self._cancel,
-                    self._warn,
-                ):
-                    if self._cancel.is_set():
-                        break
-                    targets.append(
-                        {"request_id": entry["request_id"], "expect": entry["response_id"]}
-                    )
-                    self._post(self._line, f"  {entry['request_id']} responded", "dim")
-            for target in targets:
-                if self._cancel.is_set():
-                    break
-                rid = target["request_id"]
-                expect = target["expect"]
-                modules += 1
-                if not _address(elm, rid, self._warn):
-                    incomplete += 1
-                    rows.append((name, rid, "—", "header rejected"))
-                    continue
-                learned = _enter_session(elm, rid, wait)  # extended session, as in the CLI
-                # Prefer the independent profile mapping: a stray reply to the
-                # session request must not decide who this module is.
-                expect = expect or _known_response_id(rid) or learned
-                header, uds = _parse_uds_frame(elm.cmd("1902FF", wait=wait))
-                if header is None or uds is None:
-                    incomplete += 1
-                    rows.append((name, rid, "—", "no response"))
-                    continue
-                if expect is not None and header != expect:
-                    # Someone else answered: do not attribute its DTCs to `rid`.
-                    incomplete += 1
-                    rows.append((name, rid, "—", f"wrong responder ({header})"))
-                    continue
-                status = _classify_dtc_response(uds)
-                if status != "ok":
-                    incomplete += 1
-                    note = {
-                        "negative": "negative response",
-                        "malformed": "malformed response",
-                        "unexpected": "unexpected response",
-                    }.get(status, status)
-                    rows.append((name, rid, "—", note))
-                    continue
-                dtcs = _parse_dtcs(uds)
-                if not dtcs:
-                    rows.append((name, rid, "—", "no DTCs"))
-                    continue
-                first = True
-                for dtc in dtcs:
-                    total += 1
-                    rows.append(
-                        (
-                            name if first else "",
-                            rid if first else "",
-                            f"{dtc['code']}-{dtc['failure_type']}",
-                            ", ".join(dtc["flags"]),
-                        )
-                    )
-                    first = False
-        self._post(
-            self._write_table,
-            "All-module DTCs (UDS 0x19)",
-            ["Bus", "Module", "Code", "Flags"],
-            rows,
-        )
-        summary = f"{total} DTC(s) across {modules} module(s)"
-        if incomplete:
-            summary += f"; {incomplete} did not answer cleanly"
-        self._post(self._line, summary + ".", "bold red" if total else "green")
-
-    def _do_module_info(
-        self, bus: str, module: str | None, start: int, end: int, elm: Elm327
-    ) -> None:
-        wait = _probe_wait()
-        self._post(self._section, f"Module identification (F186-F191) — {_bus_label(bus)}")
-        rows: list[tuple[str, ...]] = []
-        for name in _buses_for(bus):
-            if self._cancel.is_set():
-                self._post(self._line, "Cancelled.", "yellow")
-                break
-            _prepare_bus(elm, name, self._warn)
-            if module:
-                request_ids: list[tuple[str, str | None]] = [(module, None)]
-            else:
-                request_ids = []
-                for entry in _probe_modules_multi(
-                    elm, start, end, ("1003", "22F190"), wait, self._cancel,
-                    self._warn,
-                ):
-                    if self._cancel.is_set():
-                        break
-                    request_ids.append((entry["request_id"], entry["response_id"]))
-                    self._post(self._line, f"  {entry['request_id']} responded", "dim")
-            for rid, probed_from in request_ids:
-                if self._cancel.is_set():
-                    break
-                if not _address(elm, rid, self._warn):
-                    continue
-                learned = _enter_session(elm, rid, wait)
-                # The probe/table response ID is the independent expectation; what
-                # the session claimed is only a fallback, so an unrelated ECU's
-                # reply cannot be displayed under this module.
-                expect = probed_from or _known_response_id(rid) or learned
-                self._post(
-                    self._line, f"{rid}: {'in session' if learned else 'no response'}", "dim"
-                )
-                if probed_from and learned and learned != probed_from:
-                    self._warn(f"{rid}: session answered from {learned}, expected {probed_from}")
-                first = True
-                for did in _INFO_DIDS:
-                    if self._cancel.is_set():
-                        break
-                    record = _read_did(elm, did, wait, expect_header=expect)
-                    rows.append(
-                        (
-                            name if first else "",
-                            rid if first else "",
-                            record.get("name") or record["did"],
-                            _did_value(record),
-                            _did_ascii(record),
-                        )
-                    )
-                    first = False
-        self._post(
-            self._write_table,
-            "Module identification",
-            ["Bus", "Module", "Item", "Hex", "ASCII"],
-            rows,
-        )
-
-    def _do_read_did(self, bus: str, module: str, dids: list[int], elm: Elm327) -> None:
-        wait = _probe_wait()
-        self._post(self._section, f"Read DID — module {module} on {_bus_label(bus)}")
-        rows: list[tuple[str, ...]] = []
-        for name in _buses_for(bus):
-            if self._cancel.is_set():
-                self._post(self._line, "Cancelled.", "yellow")
-                break
-            _prepare_bus(elm, name, self._warn)
-            if not _address(elm, module, self._warn):
-                continue
-            learned = _enter_session(elm, module, wait)
-            # The profile mapping is independent knowledge and outranks a stray
-            # reply to the session request.
-            expect = _known_response_id(module) or learned
-            for did in dids:
-                if self._cancel.is_set():
-                    break
-                record = _read_did(elm, did, wait, expect_header=expect)
-                rows.append(
-                    (
-                        name,
-                        record["did"],
-                        record.get("name") or "",
-                        _did_value(record),
-                        _did_ascii(record),
-                    )
-                )
-        self._post(
-            self._write_table,
-            f"DIDs from module {module}",
-            ["Bus", "DID", "Name", "Hex", "ASCII"],
-            rows,
-        )
-
-    def _do_readiness(self, bus: str, elm: Elm327) -> None:
-        wait = _probe_wait()
-        self._post(self._section, f"Readiness monitors — {_BUS_LABELS[bus]}")
-        _prepare_bus(elm, bus, self._warn)
-        payload = _payload_after(elm.cmd("0101", wait=wait), "4101")
-        if payload is None or len(payload) < 4:
-            self._post(self._line, "No readiness data (vehicle off or unsupported).", "yellow")
+    def _do_readiness(self, elm: SessionKeeper) -> None:
+        self._post(self._section, "Readiness monitors")
+        data = obd_generic.read_readiness(self._obd(elm))
+        if not data["available"]:
+            self._post(self._line, "Readiness could not be read: "
+                       f"{_READ_TEXT.get(data['status'], data['reason'])}.", "bold yellow")
             return
-        data = _decode_readiness(payload)
-        available = [m for m in data["monitors"] if m[1]]
-        incomplete = [m[0] for m in available if not m[2]]
-        ready = (not data["mil"]) and data["dtc_count"] == 0 and not incomplete
         headline = Text()
-        headline.append(f"ignition {data['ignition']}  ", style="dim")
+        headline.append(f"{data['ignition_type']} ignition  ", style="dim")
         headline.append(
-            "MIL ON  " if data["mil"] else "MIL off  ",
+            "check-engine light ON  " if data["mil"] else "check-engine light off  ",
             style="bold red" if data["mil"] else "bold green",
         )
-        headline.append(f"{data['dtc_count']} stored DTC(s)  ")
+        headline.append(f"{data['dtc_count']} stored code(s)  ")
         headline.append(
-            "READY" if ready else "NOT READY",
-            style="bold green" if ready else "bold yellow",
+            "READY" if data["ready"] else "NOT READY",
+            style="bold green" if data["ready"] else "bold yellow",
         )
         self._post(self._write, headline)
-        rows = [
-            (_MONITOR_LABELS.get(name, name), "complete" if complete else "incomplete")
-            for name, _, complete in available
-        ]
-        self._post(self._write_table, "Monitors", ["Monitor", "State"], rows)
+        self._post(self._write_table, "Monitors", ["Monitor", "State"], [
+            (_monitor_label(monitor["name"]),
+             "complete" if monitor["complete"] else "not finished yet")
+            for monitor in data["monitors"]
+        ])
 
-    def _do_freeze(self, bus: str, elm: Elm327) -> None:
-        wait = _probe_wait()
-        self._post(self._section, f"Freeze frame (mode 02) — {_BUS_LABELS[bus]}")
-        _prepare_bus(elm, bus, self._warn)
-        payload = _payload_after(elm.cmd("0102", wait=wait), "4102")
-        dtc = _decode_obd_dtc(payload) if payload is not None and len(payload) >= 2 else None
-        if dtc is None:
-            self._post(
-                self._line, "No freeze-frame data stored (mode 01 PID 02 is empty).", "yellow"
-            )
-            self._post(
-                self._line, "A snapshot is only captured when an emissions fault sets.", "dim"
-            )
+    def _do_freeze(self, elm: SessionKeeper) -> None:
+        self._post(self._section, "Freeze frame (mode 02)")
+        data = obd_generic.read_freeze(self._obd(elm))
+        if data["dtc"] is None and data["status"] == "ok":
+            self._post(self._line, "No freeze frame is stored. One is only saved when an "
+                                   "emissions fault sets.", "green")
             return
-        self._post(self._line, f"Freeze-frame DTC: {dtc}", "bold red")
+        if data["dtc"] is None:
+            self._post(self._line, "The freeze frame could not be read: "
+                       f"{_READ_TEXT.get(data['status'], data['reason'])}.", "bold yellow")
+            return
+        self._post(self._line, f"Freeze-frame DTC: {data['dtc']}", "bold red")
+        if data["reason"]:
+            self._post(self._line, data["reason"], "yellow")
+        self._post(self._write_table, f"Freeze frame behind {data['dtc']} (frame 0)",
+                   ["PID", "Parameter", "Value"],
+                   [(row["pid"], row["name"], f"{_number(row['value'])} {row['unit']}")
+                    for row in data["params"]])
+
+    # -- modules (UDS) -----------------------------------------------------------
+    def _do_modules(self, bus: str, start: int, end: int, identify: bool, typed: str | None,
+                    elm: SessionKeeper) -> None:
+        self._post(self._section, f"Module discovery — {_bus_label(bus)} {start:03X}-{end:03X}")
+        vin = self._tag_vin(elm, typed)
+        found = capture.discover(elm, bus=bus, start=start, end=end,
+                                 timeout_ms=DEFAULT_TIMEOUT_MS, cancel=self._cancel,
+                                 progress=self._progress)
+        store = self._writable_store()
         rows: list[tuple[str, ...]] = []
-        for pid, label, unit, decoder in _FREEZE_PIDS:
-            if self._cancel.is_set():
-                self._post(self._line, "Cancelled.", "yellow")
-                break
-            payload = _payload_after(elm.cmd("02%02X00" % pid, wait=wait), "42%02X" % pid)
-            if payload is None or len(payload) < 2:
-                continue
-            try:
-                value = decoder(payload[1:])  # drop the frame-number byte
-            except (IndexError, TypeError, ZeroDivisionError):
-                continue
-            rows.append(("0x%02X" % pid, label, f"{value:g} {unit}"))
-        self._post(
-            self._write_table,
-            f"Freeze frame behind {dtc} (frame 0)",
-            ["PID", "Parameter", "Value"],
-            rows,
-        )
-
-    def _do_raw(self, command: str, elm: Elm327) -> None:
-        self._post(self._section, f"Raw command — {command}")
-        # A leftover manual flow-control header from a UDS read would silently
-        # change what a raw request does, so start from automatic flow control.
-        reset_flow_control(elm)
-        lines = elm.cmd(command, wait=_probe_wait())
-        # Track raw-CAN framing from what the adapter actually did: only an
-        # acknowledged ATCAF1 restores auto-formatting, and a rejected or silent
-        # ATCAF0 is assumed to have taken effect (the safe assumption).
-        compact = command.upper().replace(" ", "")
-        if compact == "ATCAF0":
-            self._post(self._set_framing_off, True)
-        elif compact == "ATCAF1":
-            if _acknowledged(lines):
-                self._post(self._set_framing_off, False)
-            else:
-                self._post(
-                    self._line, "ATCAF1 was not acknowledged; still assuming raw framing.", "yellow"
-                )
-        if not lines:
-            self._post(self._line, "(no response)", "dim")
+        if identify:
+            capture.identify_modules(elm, found["modules"], timeout_ms=DEFAULT_TIMEOUT_MS,
+                                     cancel=self._cancel)
+        for module in found["modules"]:
+            rid, extra = module["request_id"], ""
+            if identify and not self._cancel.is_set():
+                extra = " / ".join(filter(None, (module.get("vin"), module.get("part_number")))) \
+                    or "not reported"
+            if store is not None:
+                store.add_module(self._session, vin, module["bus"], module)
+            rows.append((module["bus"], rid, module["response_id"], _module_name(rid),
+                         module["kind"], extra))
+        self._post(self._write_table, f"Modules on {_bus_label(bus)}",
+                   ["Bus", "Request", "Response", "Name", "Answer", "VIN / part"], rows)
+        if self._stopped("not every address was tried"):
             return
-        for line in lines:
-            self._post(self._line, line)
+        if not rows:
+            self._post(self._line, "No module answered. Is the ignition on?", "bold yellow")
+        else:
+            self._post(self._line, f"{len(rows)} module(s) answered.", "green")
 
-    def _do_watch(self, pids: list[str], interval: float, bus: str, elm: Elm327) -> None:
-        wait = _probe_wait()
-        self._post(
-            self._live_start,
-            "Watch",
-            [("PID", "pid"), ("Value", "value"), ("Unit", "unit")],
-            {pid: (pid, "…", "") for pid in pids},
-        )
-        self._post(
-            self._line,
-            f"Polling {', '.join(pids)} every {interval:g}s on {_BUS_LABELS[bus]} — "
-            "press w or Stop to end.",
-            "dim",
-        )
+    def _do_dtcs(self, bus: str, module: str | None, start: int, end: int, typed: str | None,
+                 elm: SessionKeeper) -> None:
+        if module is not None:
+            bus = _target_bus(bus, module)
+        self._post(self._section, f"Module trouble codes (UDS 0x19) — {_bus_label(bus)}")
+        vin = self._tag_vin(elm, typed)
+        result = capture.scan_codes(elm, bus=bus, module=module, start=start, end=end,
+                                    timeout_ms=DEFAULT_TIMEOUT_MS, cancel=self._cancel,
+                                    progress=self._progress)
+        store = self._writable_store()
+        if store is not None:
+            for record in result["modules"]:
+                store.add_dtcs(self._session, vin, record["bus"], record["request_id"],
+                               record["dtcs"], record["raw"], read_status=record["status"])
+        self._show_module_codes(result["modules"])
+        self._code_summary(result["modules"], stopped=self._stopped("not every module was read"))
+
+    def _show_module_codes(self, records: Sequence[dict]) -> None:
+        """Codes that count, then past ones apart; never-tested records only as a number."""
+        rows: list[tuple[str, ...]] = []
+        past: list[tuple[str, ...]] = []
+        untested = 0
+        for record in records:
+            where = (record["bus"], _module_label(record["request_id"]))
+            if record["status"] != "ok":
+                rows.append((*where, "—", _READ_TEXT.get(record["status"], record["status"]),
+                             record["detail"] or ""))
+                continue
+            counted = [dtc for dtc in record["dtcs"] if is_counted(dtc)]
+            if not counted:
+                rows.append((*where, "none", "", ""))
+            for index, dtc in enumerate(counted):
+                rows.append((*(where if index == 0 else ("", "")), _dtc_name(dtc),
+                             _STATE_TEXT.get(dtc["state"], dtc["state"]),
+                             dtc.get("description") or ""))
+            past += [(*where, _dtc_name(dtc), dtc.get("description") or "")
+                     for dtc in record["dtcs"] if dtc["state"] == "history"]
+            untested += sum(dtc["state"] == "not_tested" for dtc in record["dtcs"])
+        self._post(self._write_table, "Module trouble codes",
+                   ["Bus", "Module", "Code", "State", "Description"], rows)
+        if past:
+            self._post(self._write_table, "Past faults, not active now (not counted)",
+                       ["Bus", "Module", "Code", "Description"], past)
+        if untested:
+            self._post(self._line, f"{untested} code(s) are listed by the modules but were never "
+                                   "tested since the last clear; they are not faults.", "dim")
+
+    def _code_summary(self, records: Sequence[dict], *, stopped: bool) -> None:
+        read = [record for record in records if record["status"] == "ok"]
+        total = sum(count_dtcs(record["dtcs"]) for record in read)
+        unread = len(records) - len(read)
+        if not records:
+            if not stopped:
+                self._post(self._line, "No module answered, so no codes were read. "
+                                       "Is the ignition on?", "bold yellow")
+            return
+        text = f"{total} trouble code(s) in {len(read)} module(s) read." if read \
+            else "No module could be read, so this says nothing about trouble codes."
+        if read and unread:
+            text += f" {unread} more could not be read."
+        clean = read and not unread and not stopped
+        self._post(self._line, text,
+                   "bold red" if total else "green" if clean else "bold yellow")
+
+    def _store_reading(self, vin: str | None, record: dict, bus: str, module: str,
+                       category: str) -> None:
+        store = self._writable_store()
+        if store is not None:
+            store.add_reading(self._session, vin, bus, module, record["did"], record.get("name"),
+                              record.get("hex"), record.get("ascii"), record["status"],
+                              record.get("raw"), category=category)
+
+    def _do_module_info(self, bus: str, module: str | None, start: int, end: int,
+                        typed: str | None, elm: SessionKeeper) -> None:
+        if module is not None:
+            bus = _target_bus(bus, module)
+        self._post(self._section, f"Module identification (F186-F191) — {_bus_label(bus)}")
+        vin = self._tag_vin(elm, typed)
+        result = capture.scan_identification(elm, bus=bus, module=module, start=start, end=end,
+                                             timeout_ms=DEFAULT_TIMEOUT_MS, cancel=self._cancel,
+                                             progress=self._progress)
+        rows: list[tuple[str, ...]] = []
+        previous = None
+        for record in result["modules"]:
+            key = (record["bus"], record["module"])
+            where = ("", "") if key == previous else (key[0], _module_label(key[1]))
+            previous = key
+            rows.append((*where, record.get("name") or record["did"], did_value(record),
+                         did_ascii(record)))
+            self._store_reading(vin, record, *key, "module-info")
+        self._post(self._write_table, "Module identification",
+                   ["Bus", "Module", "Item", "Hex", "Text"], rows)
+        if self._stopped():
+            return
+        if not any(record["status"] == "ok" for record in result["modules"]):
+            self._post(self._line, "Nothing could be read. Is the ignition on?", "bold yellow")
+
+    def _open_for_read(self, elm: SessionKeeper, bus: str, module: str) -> str | None:
+        """Aim at a module for reading, without relocking one that is held unlocked."""
+        if elm.in_session(bus, module):
+            return address_module(elm, module)
+        return capture.open_module(elm, module, wait=read_wait(DEFAULT_TIMEOUT_MS))
+
+    def _do_read_did(self, bus: str, module: str, dids: list[int], typed: str | None,
+                     elm: SessionKeeper) -> None:
+        self._post(self._section, f"Read DID — {_module_label(module)} on {_bus_label(bus)}")
+        vin = self._tag_vin(elm, typed)
+        configure_bus(elm, bus, DEFAULT_TIMEOUT_MS)
+        expected = self._open_for_read(elm, bus, module)
+        rows: list[tuple[str, ...]] = []
+        for did in dids:
+            if self._cancel.is_set():
+                break
+            record = read_did(elm, did, read_wait(DEFAULT_TIMEOUT_MS), expect_header=expected)
+            self._store_reading(vin, record, bus, module, "read-did")
+            text = did_ascii(record)
+            if record["status"] == "negative":
+                text = nrc_text(negative_code(record["raw"])) or ""
+            rows.append((record["did"], record.get("name") or "", did_value(record), text))
+        self._post(self._write_table, f"DIDs from module {module}",
+                   ["DID", "Name", "Hex", "Text"], rows)
+        self._stopped()
+
+    def _do_raw(self, command: str, kind: str, bus: str, module: str, elm: SessionKeeper) -> None:
+        where = f" → {_module_label(module)} on {_bus_label(bus)}" if kind == "hex" else ""
+        self._post(self._section, f"Raw command — {command}{where}")
+        if kind == "hex":
+            # Always aimed anew: an earlier read or a raw ATSH/ATCRA must not decide who
+            # gets this. configure_bus also restores framing (ATCAF1), without which the
+            # bytes would not be the service they look like.
+            configure_bus(elm, bus, DEFAULT_TIMEOUT_MS)
+            reset_flow_control(elm)
+            address_module(elm, module)
+        lines = elm.cmd(command, wait=read_wait(DEFAULT_TIMEOUT_MS))
+        for line in lines or ["(no response)"]:
+            self._post(self._line, line, "" if lines else "dim")
+        _header, uds = parse_uds_frame(lines) if kind == "hex" else (None, None)
+        refusal = nrc_text(negative_code(uds))
+        if refusal:
+            self._post(self._line, f"The module refused: {refusal}.", "yellow")
+        if command.startswith("ATSH"):
+            self._post(self._line, "Note: hex requests from here go to the Module field's module, "
+                                   "not to this header.", "dim")
+
+    # -- live data -------------------------------------------------------------
+    def _pause(self, started: float, interval: float) -> None:
+        """Wait out the polling interval, staying responsive to Stop."""
+        while (not self._cancel.is_set() and not self._closed
+               and time.monotonic() < started + interval):
+            time.sleep(0.05)
+
+    def _do_watch(self, commands: list, interval: float, elm: SessionKeeper) -> str:
+        conn = self._obd(elm)
+        if any(command.name != "ELM_VOLTAGE" for command in commands):
+            obd_generic.require_link(conn)
+        self._post(self._live_start, "Watch",
+                   [("PID", "pid"), ("Value", "value"), ("Unit", "unit")],
+                   {command.name: (command.name, "…", "") for command in commands})
+        self._post(self._line, f"Reading {len(commands)} value(s) every {interval:g} s — "
+                               "press s to stop.", "dim")
         try:
-            _prepare_bus(elm, bus, self._warn)
             while not self._cancel.is_set() and not self._closed:
                 started = time.monotonic()
-                values: dict[str, dict[str, str]] = {}
-                for pid in pids:
+                values = {}
+                for command in commands:
                     if self._cancel.is_set() or self._closed:
                         break
-                    if pid == _VOLTAGE_KEY:
-                        volts = _parse_voltage(elm.cmd("ATRV"))
-                        values[pid] = {"value": f"{volts:.1f}" if volts is not None else "—"}
-                        continue
-                    code, needed, decoder, unit = _PIDS[pid]
-                    request = "01%02X" % code
-                    payload = _payload_after(elm.cmd(request, wait=wait), "41%02X" % code)
-                    if payload is None or len(payload) < needed:
-                        values[pid] = {"value": "—", "unit": unit}
-                        continue
-                    try:
-                        values[pid] = {"value": f"{decoder(payload):g}", "unit": unit}
-                    except (IndexError, ValueError, ZeroDivisionError):
-                        values[pid] = {"value": "err", "unit": unit}
+                    row = obd_generic.read_live(conn, [command])[0]
+                    values[row["name"]] = _live_cells(row)
                 self._post(self._live_sample, values)
-                deadline = started + interval
-                while (
-                    not self._cancel.is_set()
-                    and not self._closed
-                    and time.monotonic() < deadline
-                ):
-                    time.sleep(0.05)  # keep Stop responsive
+                self._pause(started, interval)
         finally:
             self._post(self._live_finished, "Watch")
+        return "ok"  # Stop is how a watch normally ends
 
     def _do_monitor(
         self,
         bus: str,
         module: str | None,
-        dids: list[int],
-        interval: float,
         start: int,
         end: int,
-        vin: str | None,
-        elm: Elm327,
-    ) -> None:
+        dids: list[int],
+        interval: float,
+        typed: str | None,
+        elm: SessionKeeper,
+    ) -> str | None:
         """Poll UDS DIDs on one or many modules, storing every sample."""
-        wait = _probe_wait()
-        store = _open_writable_store()
-        session = (
-            store.start_session("monitor", {"bus": bus, "dids": len(dids)}, self._port)
-            if store is not None
-            else None
-        )
         self._post(self._section, f"Monitor UDS DIDs — {_bus_label(bus)}")
+        store = self._writable_store()
         if store is None:
-            self._post(
-                self._line,
-                "Local logging is off/unavailable: samples will not be stored.",
-                "yellow",
-            )
-        status = "ok"
+            self._post(self._line, "Local logging is off/unavailable: samples will not be stored.",
+                       "yellow")
+        vin = self._tag_vin(elm, typed)
+        if module is not None:
+            targets = [(bus, module)]
+        else:
+            found = capture.discover(elm, bus=bus, start=start, end=end,
+                                     timeout_ms=DEFAULT_TIMEOUT_MS, cancel=self._cancel,
+                                     progress=self._progress)
+            targets = [(row["bus"], row["request_id"]) for row in found["modules"]]
+        if self._stopped("monitoring did not start"):
+            return None
+        if not targets:
+            self._post(self._line, "No modules responded. Is the ignition on?", "bold yellow")
+            return None
+        self._post(
+            self._live_start, "Monitor",
+            [("Bus", "bus"), ("Module", "module"), ("DID", "did"), ("Value", "value"),
+             ("Text", "text")],
+            {f"{on}:{rid}:{did:04X}": (on, rid, "%04X" % did, "…", "")
+             for on, rid in targets for did in dids},
+        )
+        self._post(self._line, f"Reading {len(dids)} DID(s) from {len(targets)} module(s) every "
+                               f"{interval:g} s — press s to stop.", "dim")
         try:
-            _prepare_bus(elm, bus, self._warn)
-            if module is not None:
-                # An explicit module still gets its independently known response
-                # ID where the profile tables have one, so a stray reply from
-                # another ECU cannot be stored under this module.
-                pairs = [(module, _known_response_id(module))]
-            else:
-                self._post(self._line, f"Probing {_bus_label(bus)} {start:03X}-{end:03X}…", "dim")
-                pairs = [
-                    (entry["request_id"], entry["response_id"])
-                    for entry in _probe_modules_multi(
-                        elm, start, end, ("1003", "22F190"), wait, self._cancel,
-                        self._warn,
-                    )
-                ]
-            if not pairs:
-                self._post(self._line, "No modules responded.", "yellow")
-                return
-            rows = {
-                f"{rid}:{did:04X}": (rid, "%04X" % did, "…") for rid, _ in pairs for did in dids
-            }
-            self._post(
-                self._live_start,
-                "Monitor",
-                [("Module", "module"), ("DID", "did"), ("Value", "value")],
-                rows,
-            )
-            self._post(
-                self._line,
-                f"Polling {len(pairs)} module(s) x {len(dids)} DID(s) every {interval:g}s — "
-                "press o or Stop to end.",
-                "dim",
-            )
+            selected = None
             while not self._cancel.is_set() and not self._closed:
                 started = time.monotonic()
                 values: dict[str, dict[str, str]] = {}
-                for rid, probed_from in pairs:
+                samples: list[dict] = []
+                for on, rid in targets:
                     if self._cancel.is_set() or self._closed:
                         break
-                    if not _address(elm, rid, self._warn):
-                        for did in dids:
-                            values[f"{rid}:{did:04X}"] = {"value": "header rejected"}
-                        continue
-                    learned = _enter_session(elm, rid, wait)  # sessions expire
-                    expect = probed_from or _known_response_id(rid) or learned
-                    if expect is None:
-                        # Without a known responder we cannot attribute an answer.
-                        for did in dids:
-                            values[f"{rid}:{did:04X}"] = {"value": "no session"}
-                        continue
+                    if on != selected:
+                        configure_bus(elm, on, DEFAULT_TIMEOUT_MS)
+                        selected = on
+                    expected = self._open_for_read(elm, on, rid)
                     for did in dids:
                         if self._cancel.is_set() or self._closed:
                             break
-                        record = _read_did(elm, did, wait, expect_header=expect)
-                        shown = record.get("hex") or _did_value(record)
-                        values[f"{rid}:{did:04X}"] = {"value": shown}
-                        if store is not None:
-                            number = None
-                            data_hex = record.get("hex")
-                            if record["status"] == "ok" and data_hex and len(data_hex) <= 4:
-                                try:
-                                    number = int(data_hex, 16)
-                                except ValueError:
-                                    number = None
-                            store.add_sample(
-                                session, vin, bus, rid, record["did"], record.get("name"), number,
-                                record.get("ascii") or record.get("hex"), None, record["status"],
-                                record.get("raw"),
-                            )
+                        record = read_did(elm, did, read_wait(DEFAULT_TIMEOUT_MS),
+                                          expect_header=expected)
+                        values[f"{on}:{rid}:{did:04X}"] = {"value": did_value(record),
+                                                           "text": did_ascii(record)}
+                        data = record.get("hex") or ""
+                        samples.append({
+                            "bus": on, "module": rid, "did": record["did"],
+                            "name": record.get("name"), "status": record["status"],
+                            "value_num": int(data, 16) if 0 < len(data) <= 4 else None,
+                            "value_text": record.get("ascii") or data or None,
+                            "raw": record.get("raw"),
+                        })
+                if store is not None:
+                    store.add_samples(self._session, vin, samples)
                 self._post(self._live_sample, values)
-                deadline = started + interval
-                while (
-                    not self._cancel.is_set()
-                    and not self._closed
-                    and time.monotonic() < deadline
-                ):
-                    time.sleep(0.05)
-        except Exception:
-            status = "error"
-            raise
+                self._pause(started, interval)
         finally:
-            if status == "ok" and self._cancel.is_set():
-                # Discovery/probing can return early on cancel; without this the
-                # session would be recorded as a clean run.
-                status = "cancelled"
             self._post(self._live_finished, "Monitor")
             if store is not None:
-                if vin:
-                    store.upsert_vehicle(vin, year=year_from_vin(vin))
-                store.finish_session(session, status, vin)
-                self._post(
-                    self._line, f"Samples stored in {store.db_file} ({status}).", "dim"
-                )
-                store.close()
+                self._post(self._line, f"Samples stored in {store.db_file}.", "dim")
+        return "ok"
 
-    # -- operation bodies: capture, offline views, guarded writes ----------
-    def _do_capture(self, bus: str, start: int, end: int, vin: str | None, elm: Elm327) -> None:
+    # -- operation bodies: capture and offline views -----------------------
+    def _do_capture(self, bus: str, start: int, end: int, typed: str | None,
+                    elm: SessionKeeper) -> str | None:
         """Full snapshot: module discovery + DTCs + ID block, stored locally."""
-        wait = _probe_wait()
-        store = _open_writable_store()
-        session = (
-            store.start_session("capture", {"bus": bus, "start": start, "end": end}, self._port)
-            if store is not None
-            else None
-        )
         self._post(self._section, f"Capture — {_bus_label(bus)}")
+        store = self._writable_store()
         if store is None:
-            self._post(
-                self._line, "Local logging is off/unavailable: nothing will be stored.", "yellow"
-            )
-        modules = dtc_count = readings = 0
-        discovered = False
-        status = "ok"
-        try:
-            for name in _buses_for(bus):
-                if self._cancel.is_set():
-                    self._post(self._line, "Cancelled.", "yellow")
-                    break
-                _prepare_bus(elm, name, self._warn)
-                self._post(
-                    self._line, f"Capturing {_BUS_LABELS[name]} {start:03X}-{end:03X}…", "dim"
-                )
-                for entry in _probe_modules_multi(
-                    elm, start, end, ("1003", "22F190"), wait, self._cancel,
-                    self._warn,
-                ):
-                    if self._cancel.is_set():
-                        break
-                    rid = entry["request_id"]
-                    expect = entry["response_id"]
-                    modules += 1
-                    if not _address(elm, rid, self._warn):
-                        continue
-                    _enter_session(elm, rid, wait)  # enter extended session
-                    header, uds = _parse_uds_frame(elm.cmd("1902FF", wait=wait))
-                    dtcs: list[dict] = []
-                    if header is None or uds is None:
-                        dtc_status = "no_response"
-                    elif header != expect:
-                        dtc_status = f"wrong responder ({header})"
-                    else:
-                        dtc_status = _classify_dtc_response(uds)
-                        if dtc_status == "ok":
-                            dtcs = _parse_dtcs(uds)
-                    dtc_count += len(dtcs)
-                    if store is not None:
-                        store.add_dtcs(session, vin, name, rid, dtcs, uds)
-                        # Record how the read went, so an unavailable module is
-                        # not stored as a clean "no DTCs" module.
-                        store.event(
-                            session, "dtc-read", rid,
-                            {"status": dtc_status, "count": len(dtcs)},
-                        )
-                    module_vin = None
-                    part = None
-                    for did in _INFO_DIDS:
-                        if self._cancel.is_set():
-                            break
-                        record = _read_did(elm, did, wait, expect_header=expect)
-                        readings += 1
-                        if (
-                            did == 0xF190
-                            and record["status"] == "ok"
-                            and looks_like_vin(record.get("ascii"))
-                        ):
-                            module_vin = record["ascii"]
-                            if vin is None:
-                                vin = module_vin
-                                discovered = True
-                                if store is not None:
-                                    store.upsert_vehicle(vin, year=year_from_vin(vin))
-                                    store.backfill_vin(session, vin)
-                            elif module_vin != vin:
-                                self._post(
-                                    self._line,
-                                    f"VIN mismatch: {rid} reports {module_vin}, keeping {vin}.",
-                                    "yellow",
-                                )
-                        elif did == 0xF187 and record["status"] == "ok":
-                            part = record.get("ascii") or record.get("hex")
-                        if store is not None:
-                            store.add_reading(
-                                session, vin, name, rid, record["did"], record.get("name"),
-                                record.get("hex"), record.get("ascii"), record["status"],
-                                record.get("raw"), category="module-info",
-                            )
-                    if store is not None:
-                        store.add_module(
-                            session,
-                            vin,
-                            name,
-                            {
-                                "request_id": rid,
-                                "response_id": expect,
-                                "kind": entry.get("kind"),
-                                "vin": module_vin,
-                                "part_number": part,
-                            },
-                        )
-                    detail = (
-                        f"  {rid}: {len(dtcs)} DTC(s)"
-                        if dtc_status == "ok"
-                        else f"  {rid}: DTCs {dtc_status}"
-                    )
-                    if module_vin:
-                        detail += f", VIN {module_vin}"
-                    if part:
-                        detail += f", part {part}"
-                    self._post(self._line, detail, "dim")
-        except Exception:
-            status = "error"
-            raise
-        finally:
-            if status == "ok" and self._cancel.is_set():
-                status = "cancelled"  # a Stop press must not look like a clean run
-            if store is not None:
-                if vin:
-                    store.upsert_vehicle(vin, year=year_from_vin(vin))
-                store.finish_session(session, status, vin)
-                store.close()  # one connection per run, not one per capture
-        if discovered:
-            self._post(self._adopt_discovered_vin, vin)
-        self._post(
-            self._write_table,
-            "Capture summary",
-            ["Item", "Value"],
-            [
-                ("VIN", vin or "—"),
-                ("Modules", str(modules)),
-                ("DTCs", str(dtc_count)),
-                ("ID readings", str(readings)),
-                ("Session", status),
-                ("Stored", str(store.db_file) if store is not None else "not stored"),
-            ],
-        )
+            self._post(self._line, "Local logging is off/unavailable: nothing will be stored.",
+                       "yellow")
+        snapshot = capture.capture_snapshot(
+            elm, bus=bus, start=start, end=end, timeout_ms=DEFAULT_TIMEOUT_MS, vin=typed,
+            assumed_vin=self._car_vin, store=store, session_id=self._session,
+            cancel=self._cancel, progress=self._progress)
+        mismatch = snapshot["vin_mismatch"]
+        if snapshot["aborted"] and not snapshot["cancelled"] and mismatch is None:
+            elm.cmd("ATI")  # raises if the adapter is gone, which reconnecting fixes
+        reported = mismatch["reported"] if mismatch else next(
+            (module["vin"] for module in snapshot["modules"] if module["vin"]), None)
+        if reported and mismatch is None:
+            self._learn_vin(reported)
+            if typed is None:
+                self._post(self._adopt_discovered_vin, reported)
+        self._post(self._write_table, "Modules", ["Bus", "Module", "Codes", "VIN / part"],
+                   self._capture_rows(snapshot))
+        with_codes = [record for record in snapshot["dtcs"] if record["dtcs"]]
+        if with_codes:
+            self._show_module_codes(with_codes)
+        state = "stopped by you; partial" if snapshot["cancelled"] \
+            else f"incomplete: {snapshot['aborted']}" if snapshot["aborted"] else "complete"
+        self._post(self._write_table, "Capture summary", ["Item", "Value"], [
+            ("VIN", snapshot["vin"] or "not known"),
+            ("Modules", str(len(snapshot["modules"]))),
+            ("Capture", state),
+            ("Stored in", str(store.db_file) if store is not None else "not stored"),
+        ])
+        self._code_summary(snapshot["dtcs"], stopped=bool(snapshot["aborted"]))
+        if mismatch is not None:
+            self._post(self._ask_vin, mismatch)
+        return "error" if snapshot["aborted"] and not snapshot["cancelled"] else None
 
-    def _adopt_discovered_vin(self, vin: str | None) -> None:
-        """Put a VIN discovered by capture into the Vehicle field (UI thread)."""
-        if vin:
-            self.query_one("#vin", Input).value = vin
+    @staticmethod
+    def _capture_rows(snapshot: dict) -> list[tuple[str, ...]]:
+        codes = {(row["bus"], row["request_id"]): row for row in snapshot["dtcs"]}
+        rows = []
+        for module in snapshot["modules"]:
+            record = codes.get((module["bus"], module["request_id"]))
+            status = record["status"] if record else "not_read"
+            rows.append((
+                module["bus"], _module_label(module["request_id"]),
+                str(count_dtcs(record["dtcs"])) if status == "ok"
+                else _READ_TEXT.get(status, status),
+                " / ".join(filter(None, (module["vin"], module["part_number"]))) or "—",
+            ))
+        return rows
+
+    def _ask_vin(self, mismatch: dict) -> None:
+        """The typed VIN is not this car's: let the user decide (UI thread)."""
+        reported = mismatch["reported"]
+
+        def answered(confirmed: bool | None) -> None:
+            if confirmed:
+                self._adopt_discovered_vin(reported)
+                self.action_capture()
+            else:
+                self._line("Capture stopped. Clear or correct the VIN field and run it again.",
+                           "yellow")
+
+        self._open_dialog(
+            ConfirmDialog(
+                f"This car reports VIN {reported}, but you entered {mismatch['entered']}.",
+                "The capture stopped so that two cars are not mixed up. Run it again and store "
+                "it under the car's own VIN? This only reads.",
+                confirm_label="Use the car's VIN"),
+            answered, wait=True)
+
+    def _adopt_discovered_vin(self, vin: str) -> None:
+        """Put a VIN the car reported into the Vehicle field (UI thread)."""
+        self._auto_vin = vin
+        self._main.query_one("#vin", Input).value = vin
 
     def _do_module_map(self, ecu_db: str | None) -> None:
-        """Built-in module addresses plus an optional external ECU database map."""
+        """Bundled module addresses plus an optional external ECU database map."""
         self._post(self._section, "Module map")
-        rows: list[tuple[str, ...]] = []
-        for bus in ("can-c", "can-ihs"):
-            for name, request, response in module_addresses(bus):
-                rows.append((bus, name, "%03X" % request, "%03X" % response, "profile"))
+        rows = [(row["bus"], row["name"], row["request"].removeprefix("0x"),
+                 row["response"].removeprefix("0x"), row.get("powertrain") or "", "bundled")
+                for row in known_modules()]
         db = EcuDatabase(path=ecu_db)
         try:
             if db.available:
@@ -3295,6 +2856,7 @@ class PacificaTui(App[None]):
                             row.get("name") or row.get("ecu") or "",
                             ("%03X" % row["request"]) if row.get("request") is not None else "",
                             ("%03X" % row["response"]) if row.get("response") is not None else "",
+                            "",
                             "ecu-db",
                         )
                     )
@@ -3302,7 +2864,7 @@ class PacificaTui(App[None]):
             else:
                 self._post(
                     self._line,
-                    "No external ECU database; showing the built-in map only "
+                    "No external ECU database; showing the bundled list only "
                     "(set PACIFICA_OBD_ECU_DB or give a path).",
                     "dim",
                 )
@@ -3311,14 +2873,14 @@ class PacificaTui(App[None]):
         self._post(
             self._write_table,
             "Known modules",
-            ["Bus", "Module", "Request", "Response", "Source"],
+            ["Bus", "Module", "Request", "Response", "Powertrain", "Source"],
             rows,
         )
 
     def _do_vehicles(self) -> None:
         """Vehicles with stored records (read-only, no adapter)."""
         self._post(self._section, "Stored vehicles")
-        store = _open_readonly_store()
+        store = self._open_readonly_store()
         if store is None:
             self._post(self._line, "No local database found.", "yellow")
             return
@@ -3348,7 +2910,7 @@ class PacificaTui(App[None]):
     def _do_history(self) -> None:
         """Stored vehicles and recent sessions (read-only, no adapter)."""
         self._post(self._section, "History")
-        store = _open_readonly_store()
+        store = self._open_readonly_store()
         if store is None:
             self._post(self._line, "No local database found.", "yellow")
             return
@@ -3376,13 +2938,15 @@ class PacificaTui(App[None]):
         self._post(
             self._write_table,
             "Recent sessions (25)",
-            ["#", "Started", "Command", "Status", "VIN"],
+            ["#", "Started", "Command", "Status", "Codes read", "Samples", "VIN"],
             [
                 (
                     str(session.get("id") or ""),
                     session.get("started_at") or "",
                     session.get("command") or "",
-                    session.get("status") or "",
+                    session.get("status") or "unfinished",
+                    "yes" if session["read_codes"] else "",
+                    str(session["sample_count"] or ""),
                     session.get("vin") or "",
                 )
                 for session in sessions
@@ -3392,7 +2956,7 @@ class PacificaTui(App[None]):
     def _do_show(self, vin: str) -> None:
         """Everything stored for one VIN (read-only, no adapter)."""
         self._post(self._section, f"Stored data for {vin}")
-        store = _open_readonly_store()
+        store = self._open_readonly_store()
         if store is None:
             self._post(self._line, "No local database found.", "yellow")
             return
@@ -3403,10 +2967,13 @@ class PacificaTui(App[None]):
         if not any(summary.get(key) for key in ("modules", "dtcs", "readings", "samples")):
             self._post(self._line, f"Nothing stored for {vin}.", "yellow")
             return
+        for row in summary["dtcs"]:  # rows of older versions have no state
+            row["state"] = row.get("state") or dtc_state(row.get("status"))
+        shown = [row for row in summary["dtcs"] if row["state"] != "not_tested"]
         self._post(
             self._write,
             Text(
-                f"{len(summary['modules'])} module rows · {len(summary['dtcs'])} DTC rows · "
+                f"{len(summary['modules'])} module rows · {len(shown)} DTC rows · "
                 f"{len(summary['readings'])} readings · {len(summary['samples'])} samples",
                 style="bold",
             ),
@@ -3414,16 +2981,16 @@ class PacificaTui(App[None]):
         self._post(
             self._write_table,
             "Stored DTCs",
-            ["When", "Module", "Code", "Failure", "Status"],
+            ["When", "Bus", "Module", "Code", "State"],
             [
                 (
                     row.get("ts") or "",
+                    row.get("bus") or "",
                     row.get("module") or "",
-                    row.get("code") or "",
-                    row.get("failure_type") or "",
-                    row.get("status") or "",
+                    _dtc_name(row),
+                    _STATE_TEXT.get(row["state"], row["state"]),
                 )
-                for row in summary["dtcs"]
+                for row in shown
             ],
         )
         self._post(
@@ -3440,7 +3007,7 @@ class PacificaTui(App[None]):
                     row.get("vin_read") or "",
                     row.get("part_number") or "",
                 )
-                for row in summary["modules"][:50]
+                for row in summary["modules"]
             ],
         )
         self._post(
@@ -3456,7 +3023,7 @@ class PacificaTui(App[None]):
                     row.get("value_ascii") or "",
                     row.get("value_hex") or "",
                 )
-                for row in summary["readings"][:100]
+                for row in summary["readings"]
             ],
         )
         samples = summary["samples"][:50]
@@ -3523,56 +3090,6 @@ class PacificaTui(App[None]):
             "dim",
         )
 
-    def _do_write_did(self, bus: str, module: str, did: int, data: str, elm: Elm327) -> None:
-        """UDS 0x2E WriteDataByIdentifier (already confirmed by the caller)."""
-        wait = _probe_wait()
-        self._post(
-            self._section, f"Write DID 0x2E {did:04X} — {module} on {_bus_label(bus)}"
-        )
-        self._post(self._write, _write_warning())
-        rid, resp = _addressed_session(elm, bus, module, wait)
-        result = uds_write_did(elm, did, data, wait=wait, expect_header=resp)
-        self._post(
-            self._write_table,
-            "Write DID result",
-            ["Item", "Value"],
-            [
-                ("Module", rid),
-                ("Bus", _bus_label(bus)),
-                ("DID", result["did"]),
-                ("Data", data),
-                ("Status", result["status"]),
-                ("Raw", result.get("raw") or "—"),
-            ],
-        )
-
-    def _do_routine(
-        self, bus: str, module: str, rid: int, sub: int, data: str, elm: Elm327
-    ) -> None:
-        """UDS 0x31 RoutineControl (already confirmed by the caller)."""
-        wait = _probe_wait()
-        self._post(
-            self._section,
-            f"Routine 0x31 {rid:04X} sub {sub} — {module} on {_bus_label(bus)}",
-        )
-        self._post(self._write, _write_warning())
-        module_rid, resp = _addressed_session(elm, bus, module, wait)
-        result = routine_control(elm, rid, sub=sub, data_hex=data, wait=wait, expect_header=resp)
-        self._post(
-            self._write_table,
-            "Routine result",
-            ["Item", "Value"],
-            [
-                ("Module", module_rid),
-                ("Bus", _bus_label(bus)),
-                ("Routine", result["rid"]),
-                ("Sub-function", str(result["sub"])),
-                ("Data", data or "—"),
-                ("Status", result["status"]),
-                ("Raw", result.get("raw") or "—"),
-            ],
-        )
-
     # -- live table UI callbacks (UI thread) -------------------------------
     def _live_start(
         self, label: str, columns: list[tuple[str, str]], rows: dict[str, tuple[str, ...]]
@@ -3595,7 +3112,8 @@ class PacificaTui(App[None]):
             for key, cells in values.items():
                 try:
                     for column, value in cells.items():
-                        table.update_cell(key, column, value)
+                        # Columns were sized for the placeholder: a cut number looks real.
+                        table.update_cell(key, column, value, update_width=True)
                 except Exception:  # noqa: BLE001 - the row set was rebuilt under us
                     pass
         self._samples += 1
@@ -3610,10 +3128,12 @@ class PacificaTui(App[None]):
     def _live_button_label(self, label: str, *, active: bool) -> None:
         """Keep the Watch/Monitor button honest about which one is running."""
         try:
-            watch = self.query_one("#btn-watch", Button)
-            monitor = self.query_one("#btn-monitor", Button)
+            watch = self._main.query_one("#btn-watch", Button)
+            monitor = self._main.query_one("#btn-monitor", Button)
         except Exception:  # noqa: BLE001 - DOM gone during teardown
             return
+        if active:  # everything is disabled while busy, except what stops it
+            (watch if label == "Watch" else monitor).disabled = False
         watch.label = "Stop live watch" if (active and label == "Watch") else "Watch live PIDs"
         monitor.label = "Stop monitor" if (active and label == "Monitor") else "Monitor UDS DIDs…"
 
@@ -3641,6 +3161,8 @@ class PacificaTui(App[None]):
         self._shutdown_done = True
         self._begin_shutdown()
         owned = self._lock.acquire(timeout=3.0)
+        if self._own_store and self._store is not None:
+            self._store.close()
         elm, previous = self._elm, self._prev
         self._elm, self._port, self._prev, self._version = None, None, None, ""
         if elm is None:
@@ -3657,13 +3179,15 @@ class PacificaTui(App[None]):
                 self._lock.release()
 
 
-def _bus_label(bus: str) -> str:
-    return _BUS_LABELS.get(bus, bus)
+def run(port: str | None = None, store: Store | None = None, no_log: bool = False,
+        db: Path | str | None = None) -> None:
+    """Launch the interactive TUI.
 
-
-def run() -> None:
-    """Launch the interactive TUI."""
-    app = PacificaTui()
+    ``port`` is used by Connect instead of auto-detection. ``store`` is an open, writable
+    store to record into (the caller closes it); without one, ``db`` names the database
+    file. ``no_log`` stores nothing, whatever else is given.
+    """
+    app = PacificaTui(port=port, store=store, no_log=no_log, db=db)
     try:
         app.run()
     finally:

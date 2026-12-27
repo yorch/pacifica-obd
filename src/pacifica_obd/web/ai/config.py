@@ -36,19 +36,28 @@ DEFAULT_BASE_URLS = {pid: p.default_base_url for pid, p in _presets.PRESETS.item
 #: base_url hosts treated as local (no bus data leaves the machine).
 LOCAL_BASE_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"})
 
-COST_TABLE_DATE = "2026-01"
+COST_TABLE_DATE = "2026-12"
 
-#: model substring -> (USD per 1M input, USD per 1M output). Unknown → 0 with the
-#: UI showing "estimate unavailable" rather than a made-up number.
+#: model id prefix -> (USD per 1M input, USD per 1M output), list prices. The longest
+#: match wins. A model that is not here has no estimate rather than a made-up one.
 _COST_TABLE = {
-    "gpt-": (2.50, 10.00),
-    "o4": (2.50, 10.00),
-    "claude": (3.00, 15.00),
-    "gemini": (1.25, 5.00),
-    "llama": (0.0, 0.0),
-    "qwen": (0.0, 0.0),
-    "mistral": (0.0, 0.0),
-    "fake": (0.0, 0.0),
+    "gpt-4o": (2.50, 10.00),
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4.1": (2.00, 8.00),
+    "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4.1-nano": (0.10, 0.40),
+    "o4-mini": (1.10, 4.40),
+    "claude-opus-5-6": (4.00, 20.00),
+    "claude-opus-5-5": (4.00, 20.00),
+    "claude-opus-5": (5.00, 25.00),
+    "claude-opus-4-": (5.00, 25.00),
+    "claude-sonnet-5": (2.00, 10.00),
+    "claude-sonnet-4-6": (3.00, 15.00),
+    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-haiku-4-5": (1.00, 5.00),
+    "gemini-2.0-flash": (0.10, 0.40),
+    "gemini-2.5-flash": (0.30, 2.50),
+    "gemini-2.5-pro": (1.25, 10.00),
 }
 
 _ENV = {
@@ -294,17 +303,23 @@ class AIConfig:
             # A single bad field must not make the whole file unreadable; keep
             # the raw value so validate() can report it with a clear message.
             config = cls.from_dict(data)
+        chosen = env.get(_ENV["provider"])
+        if _as_bool(env.get("PACIFICA_OBD_AI_OFFLINE")):
+            chosen = "fake"
+        if chosen and config.provider and chosen != config.provider:
+            # The saved model and address belong to the provider in the file.
+            config.model, config.base_url = "", None
         for field_name, env_name in _ENV.items():
             value = env.get(env_name)
             if value:
                 setattr(config, field_name, value)
-        if _as_bool(env.get("PACIFICA_OBD_AI_OFFLINE")):
+        if chosen == "fake":
             config.provider = "fake"
             config.model = config.model or "fake-1"
         return config
 
     def save(self, path=None) -> None:
-        from pacifica_obd.web.ai.keys import read_json_file, write_json_file
+        from pacifica_obd.web.ai.keys import key_endpoints, read_json_file, write_json_file
 
         try:
             raw = read_json_file(path)
@@ -323,18 +338,25 @@ class AIConfig:
         data = dict(raw)
         data.update(self.to_dict(include_keys=False))
         data["keys"] = raw.get("keys") or self.keys or {}
+        # Work out where each key belongs from the *old* file, so that saving a new
+        # address does not approve an existing key for it. Only a key that has never
+        # had an address takes the first one saved for its provider.
+        endpoints = key_endpoints({**raw, "keys": data["keys"]})
+        if endpoints.get(self.provider or "") == "":
+            endpoints[self.provider] = self.url() or ""
+        data["key_endpoints"] = endpoints
         write_json_file(data, path)
 
 
-def estimate_cost(model: str, input_tokens: int, output_tokens: int) -> float:
-    """Approximate USD from a small dated table; 0.0 when the model is unknown."""
-    lowered = (model or "").lower()
-    rates = None
-    for key, value in _COST_TABLE.items():
-        if key in lowered:
-            rates = value
-            break
-    if rates is None:
+def estimate_cost(model: str, input_tokens: int, output_tokens: int, *,
+                  local: bool = False) -> float | None:
+    """Approximate USD from a small dated table; None when the model is not in it."""
+    if local:
         return 0.0
-    in_rate, out_rate = rates
+    # A gateway may put the vendor in front: "openai/gpt-4o-mini".
+    name = (model or "").lower().rsplit("/", 1)[-1]
+    match = max((key for key in _COST_TABLE if name.startswith(key)), key=len, default=None)
+    if match is None:
+        return None
+    in_rate, out_rate = _COST_TABLE[match]
     return round(input_tokens / 1_000_000 * in_rate + output_tokens / 1_000_000 * out_rate, 6)

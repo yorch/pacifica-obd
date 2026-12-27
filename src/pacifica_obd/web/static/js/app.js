@@ -3,18 +3,21 @@
 // This file owns the only global state (the status snapshot) and re-renders the
 // chrome around the view.
 
-import { h, clear, mount, on } from "./dom.js";
-import { api, ingestTokenFromFragment, ApiError } from "./api.js";
+import { h, mount, on } from "./dom.js";
+import { api, ingestTokenFromFragment, setToken } from "./api.js";
 import { navigate, onRoute, parseHash } from "./router.js";
-import { toast, banner, icon, loadingRows, card, emptyState, errorState } from "./components.js";
+import { toast, banner, icon, loadingRows, card, emptyState, errorState, field, closeOverlays,
+         clearStickyToasts } from "./components.js";
+import { timeOf } from "./format.js";
+import { busLabel } from "./vehicle.js";
 
 // Icons are names into components.js's SVG set: 16px, 1.5px stroke, currentColor.
 const NAV = [
   ["Read", [
     { path: "/", label: "Dashboard", glyph: "table" },
     { path: "/live", label: "Live data", glyph: "activity" },
-    { path: "/modules", label: "Modules & DTCs", glyph: "layers" },
-    { path: "/dids", label: "DIDs / ID block", glyph: "tag" },
+    { path: "/modules", label: "Modules & codes", glyph: "layers" },
+    { path: "/dids", label: "Identifiers (DIDs)", glyph: "tag" },
   ]],
   ["Guarded", [
     { path: "/security", label: "Security 0x27", glyph: "lock", guarded: true },
@@ -24,7 +27,7 @@ const NAV = [
     { path: "/assistant", label: "Assistant", glyph: "sparkles" },
   ]],
   ["Data", [
-    { path: "/battery", label: "HV battery", glyph: "gauge" },
+    { path: "/battery", label: "Hybrid battery", glyph: "gauge" },
     { path: "/capture", label: "Capture", glyph: "download" },
     { path: "/db", label: "Database", glyph: "database" },
     { path: "/reports", label: "Reports", glyph: "file" },
@@ -63,7 +66,11 @@ const ALIASES = { "/dashboard": "/" };
 
 const state = {
   view: null,          // active view module ({dispose?})
-  status: null,
+  navigation: 0,       // the current visit; anything older must not touch the page
+  status: null,        // {health, status}, or null while nothing is known
+  online: true,
+  lastSeen: null,
+  needsToken: false,
   settings: { theme: localStorage.getItem("pacifica-obd.theme") || "system" },
 };
 
@@ -94,56 +101,110 @@ const THEMES = ["system", "light", "dark"];
 
 /* ---------------------------------------------------------------- nav rail */
 
+let navWrites = null;
+
+// The links are rebuilt only when the set of screens changes: the status poll runs
+// every few seconds and must not take the keyboard focus away from a link.
 function renderNav(activePath) {
   const groups = document.getElementById("rail-groups");
-  if (!groups) return;
-  clear(groups);
-  const writeEnabled = state.status?.health ? !state.status.health.read_only : false;
-  for (const [title, items] of NAV) {
-    const links = items
-      .filter((item) => !item.writes || writeEnabled)
-      .map((item) => h("a.rail__link", {
-        href: `#${item.path}`,
-        title: item.label,
-        "aria-current": item.path === activePath ? "page" : null,
-      },
-        h("span.glyph", { "aria-hidden": "true" }, icon(item.glyph)),
-        h("span.rail__label", { text: item.label }),
-        item.guarded ? h("span.lockchip", null, icon("lock", { size: 12 })) : null));
-    if (!links.length) continue;
-    groups.appendChild(h("nav.rail__group", { "aria-label": title },
-      h("div.eyebrow", { text: title }), links));
+  const writes = state.status ? !state.status.health.read_only : false;
+  if (writes !== navWrites) {
+    navWrites = writes;
+    mount(groups, NAV.map(([title, items]) => {
+      const links = items.filter((item) => !item.writes || writes)
+        .map((item) => h("a.rail__link", {
+          href: `#${item.path}`, title: item.label, dataset: { path: item.path },
+        },
+          h("span.glyph", { "aria-hidden": "true" }, icon(item.glyph)),
+          h("span.rail__label", { text: item.label }),
+          item.guarded ? h("span.lockchip", null, icon("lock", { size: 12 })) : null));
+      return links.length ? h("nav.rail__group", { "aria-label": title },
+        h("div.eyebrow", { text: title }), links) : null;
+    }));
   }
+  for (const link of groups.querySelectorAll(".rail__link")) {
+    if (link.dataset.path === activePath) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+}
+
+/* --------------------------------------------- the rail as a mobile sheet */
+
+const narrow = window.matchMedia("(max-width: 767px)");
+
+function setRail(open, { focus = true } = {}) {
+  const rail = document.getElementById("rail");
+  const menu = document.getElementById("menu-toggle");
+  const wasOpen = rail.classList.contains("rail--open");
+  rail.classList.toggle("rail--open", open);
+  document.getElementById("rail-backdrop").hidden = !open;
+  menu.setAttribute("aria-expanded", open ? "true" : "false");
+  // Off screen the links must not take focus; behind the open sheet nothing should.
+  rail.inert = narrow.matches && !open;
+  document.querySelector(".main").inert = open;
+  if (!focus) return;
+  if (open) (rail.querySelector("[aria-current]") || document.getElementById("rail-close")).focus();
+  else if (wasOpen) menu.focus();
 }
 
 /* -------------------------------------------------------- status/top bar */
 
 function setBanner(nodes) {
-  const region = document.getElementById("banners");
-  if (!region) return;
-  clear(region);
-  for (const node of [].concat(nodes || [])) if (node) region.appendChild(node);
+  mount(document.getElementById("banners"), [].concat(nodes || []));
 }
 
-function renderStatus(status, health) {
+const JOB_TEXT = {
+  watch: "live data", monitor: "live data", "uds-modules": "module search",
+  "uds-dtc-all": "code scan", "uds-module-info": "part numbers",
+    "uds-read-did": "reading identifiers",
+  "uds-capture": "full capture", "reports-dump": "report", connect: "connecting",
+  "obd-dtc": "engine codes", "obd-readiness": "self-tests", "obd-pids": "value list",
+  "obd-freeze": "freeze frame", "battery-read": "battery read", "battery-sweep": "battery search",
+};
+
+function setText(id, text) {
+  const node = document.getElementById(id);
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function renderStatus() {
   const dot = document.getElementById("conn-dot");
-  const port = document.getElementById("conn-port");
-  const proto = document.getElementById("conn-proto");
-  const bus = document.getElementById("conn-bus");
   const lock = document.getElementById("lock-pill");
   const stop = document.getElementById("stop-btn");
   const connect = document.getElementById("connect-btn");
-  if (!status || !health) return;
+  if (!state.online || !state.status) {
+    dot.dataset.state = state.online ? "idle" : "crit";
+    setText("conn-port", state.needsToken ? "Access token needed"
+      : state.online ? "Checking…" : "Server not responding");
+    setText("conn-proto", state.lastSeen && !state.online
+      ? `last seen ${timeOf(state.lastSeen)}` : "—");
+    setText("conn-bus", "—");
+    lock.hidden = true;
+    stop.disabled = true;
+    connect.disabled = true;
+    return;
+  }
+  const { health, status } = state.status;
   const adapter = health.adapter || {};
-  const attached = adapter.attached || status.attached;
-  const busy = status.job?.busy;
-  dot.dataset.state = busy ? "busy" : attached ? (adapter.status && /no vehicle/i.test(adapter.status) ? "warn" : "ok") : "idle";
-  port.textContent = adapter.port || "no adapter";
-  proto.textContent = adapter.protocol ? `protocol ${adapter.protocol}` : "not connected";
-  bus.textContent = status.bus || "can-c";
-  lock.hidden = !busy;
-  if (busy) lock.textContent = `busy: ${status.job.holder || "job"}`;
-  stop.disabled = !busy;
+  const attached = Boolean(adapter.attached || status.attached);
+  const job = status.job || {};
+  const silent = attached && /no vehicle|not connected|adapter only/i.test(adapter.status || "");
+  dot.dataset.state = job.busy ? "busy" : silent ? "warn" : attached ? "ok" : "idle";
+  setText("conn-port", adapter.port || "No adapter");
+  setText("conn-proto", !attached ? "not connected"
+    : silent ? "car not answering" : adapter.protocol ? `protocol ${adapter.protocol}`
+    : "connected");
+  setText("conn-bus", busLabel(status.bus || "can-c"));
+  lock.hidden = !job.busy;
+  if (job.busy) {
+    const live = job.holder === "watch" || job.holder === "monitor";
+    setText("lock-pill", `Busy: ${JOB_TEXT[job.holder] || job.holder || "reading"}`);
+    // A stream can outlive the screen that started it; this is the way back to it.
+    if (live) lock.setAttribute("href", "#/live");
+    else lock.removeAttribute("href");
+  }
+  stop.disabled = !job.busy;
+  connect.disabled = false;
   connect.textContent = attached ? "Disconnect" : "Connect";
   connect.dataset.action = attached ? "disconnect" : "connect";
 }
@@ -152,140 +213,207 @@ async function refreshStatus() {
   try {
     const [health, status] = await Promise.all([api.health(), api.status()]);
     state.status = { health, status };
-    renderStatus(status, health);
-    renderNav(parseHash().path);
-    updateSafetyChrome(health);
-  } catch {
-    const dot = document.getElementById("conn-dot");
-    if (dot) dot.dataset.state = "crit";
+    state.online = true;
+    state.lastSeen = Date.now();
+    if (state.needsToken) { state.needsToken = false; route(); }
+  } catch (error) {
+    if (error.httpStatus === 401) {
+      state.status = null;
+      state.online = true;
+      if (!state.needsToken) { state.needsToken = true; route(); }
+    } else {
+      state.online = false;
+    }
   }
+  renderStatus();
+  renderNav(currentPath());
+  updateSafetyChrome();
 }
+
+let chromeKey = null;
 
 // The rail subtitle, the top-bar posture badge and the banner region all state
 // the actual safety posture, so a screenshot can never imply a write surface
-// that is not enabled.
-function updateSafetyChrome(health) {
-  const writes = health ? !health.read_only : false;
-  const posture = writes ? "writes" : "read-only";
-  const subtitle = document.getElementById("rail-posture") || document.querySelector(".rail__title small");
-  if (subtitle) {
-    subtitle.textContent = writes ? "writes enabled" : "read-only";
-    subtitle.dataset.posture = posture;
-  }
+// that is not enabled. Before the server has answered, the posture is unknown.
+function updateSafetyChrome() {
+  const health = state.status?.health;
+  const posture = !health ? "unknown" : health.read_only ? "read-only" : "writes";
+  const demo = Boolean(health?.demo ?? state.status?.status?.demo);
+  const key = `${posture}:${demo}:${state.online}`;
+  if (key === chromeKey) return;   // the region is live: refilling it re-announces it
+  chromeKey = key;
+  const words = { unknown: "checking", "read-only": "read-only",
+    writes: "writes enabled" }[posture];
+  const subtitle = document.getElementById("rail-posture");
+  subtitle.textContent = words;
+  subtitle.dataset.posture = posture;
   const badge = document.getElementById("posture-pill");
-  if (badge) {
-    badge.dataset.posture = posture;
-    badge.title = writes
-      ? "This server has the guarded write surface enabled: 0x27 unlock and 2E/31 writes need a typed confirmation."
-      : "This server can read the vehicle, unlock nothing and write nothing.";
-    const text = document.getElementById("posture-text");
-    if (text) text.textContent = writes ? "writes enabled" : "read-only";
-    const mark = document.getElementById("posture-mark");
-    if (mark) mark.setAttribute("d", writes ? "M12 8.5v4.5M12 16h.01" : "M9 12l2 2 4-4");
-  }
-  const region = document.getElementById("safety-banner");
-  if (!region) return;
-  clear(region);
-  region.appendChild(banner(
-    writes
-      ? "Write mode: 0x27 unlock and 2E/31 writes require a typed confirmation. The Security Gateway may still refuse; this tool cannot undo a change."
-      : "Read-only: this server can read the vehicle, unlock nothing and write nothing. The assistant can read; it cannot write.",
-    writes ? "warn" : "info"));
+  badge.dataset.posture = posture;
+  badge.title = {
+    unknown: "The server has not said yet whether it can write.",
+    "read-only": "This server can read the vehicle, unlock nothing and write nothing.",
+    writes: "This server can unlock modules (0x27) and write to them (2E/31), each after a typed "
+      + "confirmation.",
+  }[posture];
+  document.getElementById("posture-text").textContent = words;
+  document.getElementById("posture-mark").setAttribute("d", {
+    unknown: "M12 8h.01M12 11v5", "read-only": "M9 12l2 2 4-4", writes: "M12 8.5v4.5M12 16h.01",
+  }[posture]);
+  document.body.dataset.offline = state.online ? "" : "true";
+  mount(document.getElementById("safety-banner"),
+    demo ? banner("DEMO: this is a made-up car. Nothing on these screens comes from your vehicle.",
+      "demo") : null,
+    state.online ? null
+      : banner("The pacifica-obd server is not responding, so what you see may be "
+      + "out of date. Check that it is still running; this page reconnects by itself.", "err"),
+    posture === "writes" ? banner("Write mode: this server can change settings in the car. Each "
+      + "change asks for a typed confirmation, the car's security gateway may still refuse it, and "
+      + "it cannot be undone from here.", "warn")
+      : posture === "read-only"
+      ? banner("Read-only: this server can read the car but cannot change "
+        + "anything in it.", "info") : null);
 }
 
 /* ------------------------------------------------------------------ router */
+
+function currentPath() {
+  const { path } = parseHash();
+  return ALIASES[path] || path;
+}
 
 function findLabel(path) {
   for (const [, items] of NAV) {
     for (const item of items) if (item.path === path) return item.label;
   }
-  return path === "/" ? "Dashboard" : path.replace(/^\//, "") || "Dashboard";
+  return path.replace(/^\//, "") || "Dashboard";
 }
 
-function mountPlaceholder(root, path) {
-  root.dataset.entering = "";
-  mount(root, card({ title: "Loading", body: loadingRows(4) }));
-  const title = document.getElementById("page-title");
-  if (title) title.textContent = findLabel(path);
-  window.scrollTo({ top: 0 });
+function route() { renderView({ ...parseHash(), path: currentPath() }); }
+
+function pageHead(text) {
+  return h("div.view__head", null, h("div", null, h("h1", { text })));
 }
+
+// The first screen waits for the first status answer, so no view renders the
+// "read-only" or "no bus" default before the truth is known.
+const firstStatus = {};
+firstStatus.done = new Promise((resolve) => { firstStatus.resolve = resolve; });
 
 async function renderView({ path, params }) {
-  const loader = VIEWS[path];
-  const root = document.getElementById("view");
+  const visit = (state.navigation += 1);
+  const alive = () => visit === state.navigation;
   // A deep link may pin the theme for this session without persisting it
   // (`#/live?theme=light`), which is what the screenshot harness uses.
   const deepTheme = params.get("theme");
   if (deepTheme && THEMES.includes(deepTheme)) setTheme(deepTheme, false);
-  if (state.view?.dispose) { try { state.view.dispose(); } catch { /* ignore */ } }
+  leaveView(state.view);
   state.view = null;
+  closeOverlays();
+  clearStickyToasts();
+  setBanner(null);
   renderNav(path);
-  mountPlaceholder(root, path);
+  renderViewTitle(path);
+  // Each visit renders into its own container: a slow screen that finishes after the
+  // user moved on fills a detached node instead of the screen they are looking at.
+  const page = h("div.view__page", null, card({ title: "Loading", body: loadingRows(4) }));
+  page.classList.toggle("view--prose", PROSE.has(path));
+  const main = document.getElementById("view");
+  mount(main, page);
+  window.scrollTo({ top: 0 });
+
+  await firstStatus.done;
+  if (!alive()) return;
+  if (state.needsToken) return mountTokenPrompt(page);
+  const loader = VIEWS[path];
   if (!loader) {
-    mount(root, h("div.view__head", null, h("div", null, h("h1", { text: "Not found" }))),
-      card({ body: emptyState({
-        icon: "help", title: `No screen for ${path}`,
-        hint: "The navigation rail lists every screen this server serves.",
-        action: h("a.btn.btn--primary", { href: "#/", text: "Back to the dashboard" }),
-      }) }));
-    return;
+    mount(page, pageHead("Not found"), card({ body: emptyState({
+      icon: "help", title: `No screen for ${path}`,
+      hint: "The navigation lists every screen.",
+      action: h("a.btn.btn--primary", { href: "#/", text: "Back to the dashboard" }),
+    }) }));
+    return focusHeading(page, visit);
   }
   try {
     const module = await loader();
-    const result = await module.render(root, {
-      navigate, params, refreshStatus,
-      setBanner,
+    if (!alive()) return;
+    const result = await module.render(page, {
+      navigate, params, refreshStatus, setBanner, alive,
       get status() { return state.status; },
     });
+    if (!alive()) return leaveView(result);
     state.view = result || {};
   } catch (error) {
-    mount(root, h("div.view__head", null, h("div", null, h("h1", { text: "Could not load this screen" }))),
-      card({ body: errorState(error) }));
-    return;
+    if (!alive()) return;
+    mount(page, pageHead("Could not load this screen"),
+      card({ body: errorState(error, { onRetry: route }) }));
   }
-  root.classList.toggle("view--prose", PROSE.has(path));
-  root.dataset.entering = "";
-  root.addEventListener("animationend", () => { delete root.dataset.entering; }, { once: true });
+  page.dataset.entering = "";
+  page.addEventListener("animationend", () => { delete page.dataset.entering; }, { once: true });
+  focusHeading(page, visit);
+}
+
+function leaveView(view) {
+  if (view?.dispose) { try { view.dispose(); } catch { /* it is being discarded */ } }
+}
+
+// Keyboard and screen-reader users land on the new screen's heading. Not on the first
+// load (the browser's own start position is right), and not if focus already moved in.
+function focusHeading(page, visit) {
+  if (visit === 1 || page.contains(document.activeElement)) return;
+  const heading = page.querySelector("h1");
+  if (!heading) return;
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+}
+
+function mountTokenPrompt(page) {
+  const token = field({ label: "Access token", type: "password", autocomplete: "off",
+    hint: "The server printed a link with the token when it started. Opening that link also works." });
+  const form = h("form.stack", null, token,
+    h("button.btn.btn--primary", { type: "submit", text: "Continue" }));
+  on(form, "submit", async (event) => {
+    event.preventDefault();
+    setToken(token.querySelector("input").value.trim());
+    await refreshStatus();
+    if (state.needsToken) toast("The server did not accept that token.", "err");
+  });
+  mount(page, pageHead("Access token needed"),
+    card({ title: "This server is protected", body: form }));
 }
 
 function renderViewTitle(path) {
   const label = findLabel(path);
   document.title = `pacifica-obd · ${label}`;
-  const title = document.getElementById("page-title");
-  if (title) title.textContent = label;
+  setText("page-title", label);
 }
 
 /* --------------------------------------------------------------- top bar */
 
 function wireTopBar() {
-  const group = document.getElementById("theme-toggle");
-  if (group) {
-    for (const button of group.querySelectorAll("[data-theme-choice]")) {
-      on(button, "click", () => setTheme(button.dataset.themeChoice));
-    }
+  for (const button of document.querySelectorAll("#theme-toggle [data-theme-choice]")) {
+    on(button, "click", () => setTheme(button.dataset.themeChoice));
   }
-  const menu = document.getElementById("menu-toggle");
   const rail = document.getElementById("rail");
-  on(menu, "click", () => {
-    const open = rail.classList.toggle("rail--open");
-    menu.setAttribute("aria-expanded", open ? "true" : "false");
-  });
+  on(document.getElementById("menu-toggle"), "click", () => setRail(true));
+  on(document.getElementById("rail-close"), "click", () => setRail(false));
+  on(document.getElementById("rail-backdrop"), "click", () => setRail(false));
+  on(rail, "keydown", (event) => { if (event.key === "Escape" && narrow.matches) setRail(false); });
   on(rail, "click", (event) => {
-    if (event.target.closest(".rail__link") && rail.classList.contains("rail--open")) {
-      rail.classList.remove("rail--open");
-      menu.setAttribute("aria-expanded", "false");
-    }
+    if (narrow.matches && event.target.closest(".rail__link")) setRail(false, { focus: false });
   });
-  const skip = document.querySelector(".skip-link");
-  on(skip, "click", (event) => {
+  on(narrow, "change", () => setRail(false, { focus: false }));
+  setRail(false, { focus: false });
+  on(document.querySelector(".skip-link"), "click", (event) => {
     // The hash router owns the fragment, so the skip link must not navigate.
     event.preventDefault();
-    document.getElementById("view")?.focus();
+    document.getElementById("view").focus();
   });
   on(document.getElementById("stop-btn"), "click", async () => {
     try {
-      const id = state.status?.status?.job?.holder_id;
-      if (id) { await api.cancelJob(id); toast("Stop requested", "warn"); }
+      // Ask again: the job that holds the adapter may have changed since the last poll.
+      const { job } = await api.status();
+      if (job?.holder_id) { await api.cancelJob(job.holder_id); toast("Stopping…", "warn"); }
+      else toast("Nothing is running any more", "info");
     } catch (error) { toast(error.message, "err", 0); }
     refreshStatus();
   });
@@ -296,9 +424,8 @@ function wireTopBar() {
       if (button.dataset.action === "disconnect") await api.disconnect();
       else await api.connect({});
     } catch (error) {
-      toast(error instanceof ApiError ? error.message : String(error), "err", 0);
+      toast(error.message, "err", 0);
     } finally {
-      button.disabled = false;
       refreshStatus();
     }
   });
@@ -320,12 +447,11 @@ async function boot() {
     if (state.settings.theme === "system") applyTheme();
   });
   wireTopBar();
-  onRoute((route) => {
-    const path = ALIASES[route.path] || route.path;
-    renderView({ ...route, path });
-    renderViewTitle(path);
-  });
-  refreshStatus();
+  renderStatus();
+  updateSafetyChrome();
+  onRoute(route);
+  await refreshStatus();
+  firstStatus.resolve();
   setInterval(refreshStatus, 4000);
   window.addEventListener("resize", () => state.view?.resize?.());
 }

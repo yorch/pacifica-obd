@@ -435,11 +435,17 @@ fixed per-vehicle secret. If that holds, seed→key is reproducible offline for 
 ECU whose function is known. In the observed model there is no VIN, calibration
 blob or dongle among the inputs; confirm this before relying on it.
 
-The project ships **no** manufacturer algorithms (see
-[`seedkey.py`](../src/pacifica_obd/seedkey.py)): it keeps a pluggable provider
-model (`key_for(seed, **ctx) -> int`) plus a short-secret recovery helper, all
-behind the write path. `security` only requests a seed unless a provider is
-configured, so by default nothing is unlocked.
+**Current state (updated since the paragraph above was written):** the project
+now ships a built-in selector and the FCA/Stellantis PowerNet algorithms it
+chooses between, in `fca_keys.py` — see [FCA seed→key](fca-keys.md) for coverage
+and provenance. [`seedkey.py`](../src/pacifica_obd/seedkey.py) still keeps the
+pluggable provider model (`key_for(seed, **ctx) -> int`, your own file overrides
+the built-in selector) plus the short-secret recovery helper, for modules
+outside that coverage. `security` on its own still only requests a seed and
+sends no key; a key is sent only with `--unlock`, only when exactly one
+algorithm resolves (built-in or supplied), and only after a typed confirmation —
+a wrong key can lock a module. None of the built-in algorithms has been
+verified against a real vehicle by this project.
 
 ### 5.2 What selects the algorithm
 
@@ -491,16 +497,16 @@ So a selector reads as, e.g., "ABS/PowerNet, supplier **Continental**, variant
 **[inferred]** Seed→key is **offline-reproducible in principle for a set of FCA
 ECUs, including the `_PN` ones this van uses**, with two conditions:
 
-1. **The algorithm must be known and ported.** The project ships no manufacturer
-   algorithms; it exposes a provider interface only. Any real algorithm has to
-   be supplied by the operator and validated per ECU. Practical honesty: this is
-   a **weeks-per-ECU testing problem**, not a one-evening script.
-2. **The selector mapping must be established.** To *call* a routine you must
-   supply the same inputs the ECU was matched on (`F110`/`F100`/`F154` plus any
-   variant and seed/key lengths). The mapping from those observed bytes to a
-   specific routine has **not** been established — see
-   [§9](#9-open-unknowns). Until it is, seed→key is *reproducible in principle,
-   unimplemented in practice*.
+1. **The algorithm must be known and ported.** *Updated:* the project now ships
+   `fca_keys.py`, a built-in selector plus the algorithms it chooses between for
+   the module set in [FCA seed→key](fca-keys.md); it also keeps the pluggable
+   provider interface in `seedkey.py` for anything outside that coverage. None of
+   the shipped algorithms has been validated against a real ECU by this project
+   — treat a resolved algorithm as a reasoned guess, not a confirmed key.
+2. **The selector mapping must be established.** The built-in table now covers
+   the discriminators (device id, variant, supplier) for the modules it lists;
+   a module outside that table still has no established mapping — see
+   [§9](#9-open-unknowns).
 
 Some ECUs may additionally require read-only inputs read directly from the
 module itself (e.g. a part number); the supplier/variant naming suggests the
@@ -667,19 +673,25 @@ is validated in the field rather than assumed.
   corpus. Start with the modules a read-then-guarded-write roadmap would touch
   first (`IPC_PN`, the BCM, `RFH_PN`, `EPS_PN`), and only after establishing the
   selector mapping ([§5.4](#54-reproducibility-and-the-selector-table-gap)).
-- Keep the pluggable provider model already in
-  [`seedkey.py`](../src/pacifica_obd/seedkey.py): a user supplies
-  `key_for(seed, **ctx)` or a short-secret `algorithm(seed, secret)`; the project
-  ships no manufacturer algorithm.
-- Must be **import-guarded**: nothing in the read path may import it, so the
-  read-only tool has no security-access capability at all.
+- Keep the pluggable provider model in
+  [`seedkey.py`](../src/pacifica_obd/seedkey.py): a user-supplied
+  `key_for(seed, **ctx)` (or a short-secret `algorithm(seed, secret)`)
+  overrides the built-in selector in `fca_keys.py`.
+- *Superseded:* this section once required that the tool ship no algorithm and
+  that nothing in the read path be able to import the security module, so the
+  read-only tool would have no security-access capability at all. That is no
+  longer true — `fca_keys.py` and `security.py` are part of the shipped runtime
+  (see [§5.1](#51-the-approach)) — but the read paths (`modules`, `dtc-all`,
+  `read-did`, …) still never import them and still never send a key.
 
 ### 7.4 `config` / `write` — guarded, backup-first
 
+The commands in this section are a **proposal and are not implemented**.
 Follow the shape the repo already uses for `dtc --clear` (explicit flag +
 confirmation + `--force` required in `--json` mode), and raise the bar:
 
 ```
+# proposed - not implemented
 uv run pacifica-obd config read  --module BCM --bus can-ihs          # read-only, safe
 uv run pacifica-obd config read  --module BCM --group "Cabin Net"    # decode via adaptations
 uv run pacifica-obd config backup --module BCM --out bcm-backup.json # REQUIRED before any write
@@ -811,11 +823,11 @@ green; record everything locally (never commit VINs — see `.gitignore` and
    CAN-C/CAN-IHS and the `adapter` column agrees, but the numeric bit-rate
    implied is not stored. **Do not hardcode it** — probe `STPRS` per bus instead
    ([§3.4](#34-inittype-7-versus-9-correlates-with-can-c-versus-can-ihs)).
-2. **The seed/key selector mapping.** `seedkey.py` accepts a provider, but the
-   mapping from `(selector, variant, supplier, algorithm id, seed length, key
-   length)` to a key is **not established by this project**. Until it is,
-   seed→key is *reproducible in principle, unimplemented in practice*
-   ([§5.4](#54-reproducibility-and-the-selector-table-gap)).
+2. **The seed/key selector mapping.** *Updated:* a built-in selector
+   (`fca_keys.py`) now covers part of the module set, with `seedkey.py` as the
+   provider interface for the rest — see [§5.4](#54-reproducibility-and-the-selector-table-gap).
+   What is still open: verification against a real vehicle, and the mapping for
+   any module outside the built-in table.
 3. **The 2021 Atlantis architecture.** The van's MY2021 change is documented
    (Uconnect 5, TBM, "Atlantis replaces Powernet"), and the `F110` Atlantis
    identification read is real — but the dataset still names the modules `*_PN`

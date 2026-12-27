@@ -12,14 +12,16 @@ import re
 import obd
 
 from pacifica_obd.elm import Elm327, Elm327Error
-from pacifica_obd.uds import BUS_PROTOCOL
+from pacifica_obd.profiles import response_id
+from pacifica_obd.uds import BUS_PROTOCOL, acknowledged, point_at
 
 
 class AdapterError(RuntimeError):
     """Raised when the adapter is missing, rejected a command, or failed."""
 
 
-_USB_SERIAL_HINTS = ("usbserial", "usbmodem", "vlinker", "ftdi", "wchusbserial", "slab", "serial")
+_USB_SERIAL_HINTS = ("usbserial", "usbmodem", "vlinker", "ftdi", "wchusbserial", "slab", "serial",
+                     "ttyusb", "ttyacm")
 
 
 def find_port(explicit: str | None = None) -> str | None:
@@ -36,7 +38,7 @@ def find_port(explicit: str | None = None) -> str | None:
 def must_ok(elm, command: str) -> None:
     """Run a configuration command and require an 'OK' acknowledgement."""
     response = elm.cmd(command)
-    if not any("OK" in line.upper() for line in response):
+    if not acknowledged(response):
         raise AdapterError(f"{command!r} rejected by adapter: {response!r}")
 
 
@@ -85,6 +87,33 @@ def configure_bus(elm, bus: str, timeout_ms: int) -> int:
     must_ok(elm, "ATAL")
     must_ok(elm, f"STPTO {timeout_ms}")
     return protocol
+
+
+def address_module(elm, module: int | str) -> str | None:
+    """Aim the adapter at one module: receive filter first, then the header.
+
+    ``module`` is an 11-bit request ID (int or hex text). Returns the address the
+    module replies from, or None when the ID has no known mapping (the filter is
+    then open and the caller must check who answered). Raises
+    :class:`AdapterError` if the adapter refuses either command: carrying on would
+    read, or write to, whichever module was selected before.
+
+    Every read or write of a module goes through here. Setting only the header
+    leaves the previous module's filter in place and hides every reply.
+    """
+    try:
+        request = module if isinstance(module, int) else int(str(module), 16)
+    except ValueError:
+        raise AdapterError(f"not a module address: {module!r}") from None
+    if not 0 <= request <= 0x7FF:
+        raise AdapterError(f"module address out of range: {module!r}")
+    try:
+        expected: int | None = response_id(request)
+    except ValueError:
+        expected = None
+    if not point_at(elm, request, expected):
+        raise AdapterError(f"the adapter would not address module {request:03X}")
+    return None if expected is None else "%03X" % expected
 
 
 def configure_flow_control(elm, header: str, data: str = "3000") -> None:

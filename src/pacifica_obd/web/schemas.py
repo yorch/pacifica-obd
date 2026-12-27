@@ -14,10 +14,12 @@ from pydantic import BaseModel, Field
 
 
 class ConnectRequest(BaseModel):
+    """Only what the client sends is changed; ``port: null`` means "find it"."""
+
     port: str | None = None
-    baud: int = 115200
-    timeout_s: float = 2.0
-    check_voltage: bool = False
+    baud: int | None = Field(default=None, ge=9600, le=4_000_000)
+    timeout_s: float | None = Field(default=None, gt=0, le=60)
+    check_voltage: bool | None = None
 
 
 class BusRequest(BaseModel):
@@ -25,7 +27,7 @@ class BusRequest(BaseModel):
 
 
 class DiscoveryRequest(BaseModel):
-    bus: Literal["can-c", "can-ihs"] = "can-c"
+    bus: Literal["can-c", "can-ihs", "both"] = "can-c"
     start: str | int = "700"
     end: str | int = "7FF"
     timeout_ms: int = 100
@@ -60,7 +62,21 @@ class CaptureRequest(BaseModel):
     start: str | int = "700"
     end: str | int = "7FF"
     timeout_ms: int = 100
+    #: What the user typed. A car that reports another VIN stops the scan, unless
+    #: ``allow_vin_mismatch`` says the user was asked.
     vin: str | None = None
+    #: One the app filled in; whatever the car reports replaces it.
+    assumed_vin: str | None = None
+    allow_vin_mismatch: bool = False
+
+
+class PretripRequest(BaseModel):
+    """What the reads returned, unchanged. None = that read was not done."""
+
+    discovery: dict | None = None
+    dtcs: dict | None = None
+    generic: dict | None = None
+    readiness: dict | None = None
 
 
 class WatchStartRequest(BaseModel):
@@ -99,6 +115,8 @@ class ReportDumpRequest(BaseModel):
     generic: bool = True
     uds: bool = True
     vin: str | None = None
+    assumed_vin: str | None = None
+    allow_vin_mismatch: bool = False
 
 
 class ReportFromSessionRequest(BaseModel):
@@ -129,6 +147,8 @@ class BatteryPreset(BaseModel):
     temp_scale: float = 1.0
     current_did: str | None = None
     current_scale: float = 0.1
+    #: Two's complement: charging and discharging have opposite signs.
+    current_signed: bool = True
     module: str = "7E7"
     soc_module: str = "7E2"
     source: str | None = None
@@ -212,7 +232,11 @@ class WriteConfirmRequest(BaseModel):
 
 # -- raw console (design §3.14) -------------------------------------------- #
 class RawCommandRequest(BaseModel):
+    """``module`` and ``bus`` say who gets a hex request; an AT/ST command ignores them."""
+
     command: str = Field(min_length=1, max_length=256)
+    module: str | int | None = None
+    bus: Literal["can-c", "can-ihs"] = "can-c"
     timeout_ms: int = 100
 
 

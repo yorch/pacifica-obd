@@ -39,7 +39,6 @@ but they are not a proof. Two known limits are called out where they apply.
 """
 from __future__ import annotations
 
-import glob
 import os
 import re
 import sys
@@ -122,11 +121,13 @@ def test_no_colour_literals_outside_the_tokens():
             if TOKEN_DEFINITION.match(line):
                 continue
             for hit in COLOUR_LITERAL.findall(line):
-                offenders.append(f"{path.relative_to(ROOT)}:{number}: {hit} in {line.strip()[:70]!r}")
+                offenders.append(
+                    f"{path.relative_to(ROOT)}:{number}: {hit} in {line.strip()[:70]!r}")
     for path in js_files():
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             for hit in COLOUR_LITERAL.findall(line):
-                offenders.append(f"{path.relative_to(ROOT)}:{number}: {hit} in {line.strip()[:70]!r}")
+                offenders.append(
+                    f"{path.relative_to(ROOT)}:{number}: {hit} in {line.strip()[:70]!r}")
     assert not offenders, (
         "a colour literal outside the token definitions (move it to app.css "
         "section 1, or to print.css if it is paper):\n  " + "\n  ".join(offenders)
@@ -223,10 +224,12 @@ def _pairs_for(theme: dict[str, str]) -> list[tuple[str, str, float, float, str]
     rows = []
     for foreground, background in TEXT_PAIRS:
         rows.append((foreground, background,
-                     contrast(_resolve(theme, foreground), _resolve(theme, background)), 4.5, "text"))
+                     contrast(_resolve(theme, foreground), _resolve(theme, background)),
+                     4.5, "text"))
     for foreground, background in MARK_PAIRS:
         rows.append((foreground, background,
-                     contrast(_resolve(theme, foreground), _resolve(theme, background)), 3.0, "mark"))
+                     contrast(_resolve(theme, foreground), _resolve(theme, background)),
+                     3.0, "mark"))
     return rows
 
 
@@ -237,13 +240,16 @@ def test_semantic_contrast_in_both_themes():
         print(f"    -- {name} --")
         for foreground, background, ratio, threshold, kind in _pairs_for(theme):
             verdict = "ok" if ratio >= threshold else "FAIL"
-            print(f"    {verdict:4} {ratio:6.2f}:1  {foreground:<22} on {background:<14} ({kind} >= {threshold})")
+            print(f"    {verdict:4} {ratio:6.2f}:1  {foreground:<22} on {background:<14} "
+                  f"({kind} >= {threshold})")
             if ratio < threshold:
                 failures.append(
-                    f"{name}: {foreground} on {background} = {ratio:.2f}:1, need {threshold}:1 ({kind})")
+                    f"{name}: {foreground} on {background} = {ratio:.2f}:1, "
+                    f"need {threshold}:1 ({kind})")
         for (foreground, background), reason in DECORATIVE_PAIRS.items():
             ratio = contrast(_resolve(theme, foreground), _resolve(theme, background))
-            print(f"    note {ratio:6.2f}:1  {foreground:<22} on {background:<14} (decorative: {reason})")
+            print(f"    note {ratio:6.2f}:1  {foreground:<22} on {background:<14} "
+                  f"(decorative: {reason})")
     # Show the arithmetic for a representative pair so the numbers can be checked.
     print("    arithmetic: relative luminance L = 0.2126R + 0.7152G + 0.0722B over")
     print("    linearised sRGB channels; ratio = (Lmax + 0.05) / (Lmin + 0.05).")
@@ -274,11 +280,14 @@ def test_every_view_uses_the_shared_primitives():
         if not import_block:
             problems.append(f"{name}: no import from components.js")
             continue
-        imported = {token.strip() for token in re.split(r"[,\n]", import_block.group(1)) if token.strip()}
+        imported = {
+            token.strip() for token in re.split(r"[,\n]", import_block.group(1)) if token.strip()
+        }
         if "card" not in imported and name not in BESPOKE_VIEWS:
             problems.append(f"{name}: does not use card()")
         if not imported & {"dataTable", "emptyState", "errorState", "loadingState", "feed"}:
-            problems.append(f"{name}: uses none of dataTable/emptyState/errorState/loadingState/feed")
+            problems.append(
+                f"{name}: uses none of dataTable/emptyState/errorState/loadingState/feed")
         # Rendered prefix: the modules a view actually imports from components.js.
         body = source[import_block.end():]
         for needle, what in (
@@ -292,9 +301,11 @@ def test_every_view_uses_the_shared_primitives():
             if needle in body:
                 problems.append(f"{name}: {what}")
         if '"pad"' in body or "'pad'" in body:
-            problems.append(f"{name}: pads a card body by hand (.pad inside .card__body already pads)")
+            problems.append(
+                f"{name}: pads a card body by hand (.pad inside .card__body already pads)")
     assert not problems, "component drift:\n  " + "\n  ".join(problems)
-    print(f"    {len(VIEW_FILES)} views; all use card() plus a shared state primitive, none hand-rolled")
+    print(f"    {len(VIEW_FILES)} views; all use card() plus a shared state primitive, "
+          "none hand-rolled")
 
 
 # ---------------------------------------------- 5. spacing / radius rules --
@@ -322,12 +333,15 @@ def test_spacing_and_radius_stay_on_the_scale():
             spacing = SPACING_PROPERTY.match(line)
             if spacing:
                 for literal in LITERAL_PX.findall(spacing.group(2)):
-                    counted.append(f"{path.relative_to(ROOT)}:{number}: {spacing.group(1)}: {literal}"
-                                   f"  ({ALLOWED_SPACING_PX.get(literal, 'NOT ALLOWED')})")
+                    counted.append(
+                        f"{path.relative_to(ROOT)}:{number}: {spacing.group(1)}: {literal}"
+                        f"  ({ALLOWED_SPACING_PX.get(literal, 'NOT ALLOWED')})")
             radius = re.match(r"^\s*border-radius\s*:\s*(.*?);", line)
-            if radius and LITERAL_PX.search(radius.group(1)) and not RADIUS_TOKEN.search(radius.group(1)):
-                counted.append(f"{path.relative_to(ROOT)}:{number}: border-radius: {radius.group(1)}"
-                               "  (NOT ALLOWED: use a --radius-* token)")
+            if (radius and LITERAL_PX.search(radius.group(1))
+                    and not RADIUS_TOKEN.search(radius.group(1))):
+                counted.append(
+                    f"{path.relative_to(ROOT)}:{number}: border-radius: {radius.group(1)}"
+                    "  (NOT ALLOWED: use a --radius-* token)")
 
     offenders = [entry for entry in counted if "NOT ALLOWED" in entry]
     # Inline styles may not set spacing at all: that is what a class is for.
@@ -335,8 +349,11 @@ def test_spacing_and_radius_stay_on_the_scale():
         source = path.read_text(encoding="utf-8")
         for match in INLINE_STYLE_BLOCK.finditer(source):
             number = source[:match.start()].count("\n") + 1
-            for key in re.findall(r"(margin[A-Za-z]*|padding[A-Za-z]*|gap|rowGap|columnGap)\s*:", match.group(1)):
-                offenders.append(f"{path.relative_to(ROOT)}:{number}: inline style sets {key} — use a class")
+            keys = re.findall(r"(margin[A-Za-z]*|padding[A-Za-z]*|gap|rowGap|columnGap)\s*:",
+                              match.group(1))
+            for key in keys:
+                offenders.append(
+                    f"{path.relative_to(ROOT)}:{number}: inline style sets {key} — use a class")
 
     assert not offenders, "off-scale spacing/radius:\n  " + "\n  ".join(offenders)
     assert len(counted) <= SPACING_ALLOWED_TOTAL, (

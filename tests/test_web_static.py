@@ -11,6 +11,7 @@ present for a real parse.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,11 @@ REQUIRED = [
     "js/format.js",
     "js/components.js",
     "js/charts.js",
+    "js/ai.js",
+    "js/jobs.js",
+    "js/outcome.js",
+    "js/target.js",
+    "js/vehicle.js",
     "js/views/dashboard.js",
     "js/views/live.js",
     "js/views/modules.js",
@@ -76,6 +82,69 @@ def test_index_html_wires_up_the_shell():
     # No inline script/style: the CSP is strict (script-src 'self').
     assert "<script>" not in html
     assert " style=" not in html
+
+
+def _source(name: str) -> str:
+    return (STATIC / "js" / name).read_text(encoding="utf-8")
+
+
+def test_every_named_import_is_exported():
+    """A missing export is a blank screen that only shows up in a browser."""
+    exported = re.compile(r"export (?:async )?(?:function|const|let|class) (\$*\w+)")
+    lists = re.compile(r"export \{([^}]*)\}")
+    missing = []
+    for path in js_files():
+        if "vendor" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8")
+        for names, target in re.findall(r'import \{([^}]*)\} from "(\.[^"]+)"', text):
+            source = (path.parent / target).resolve().read_text(encoding="utf-8")
+            known = set(exported.findall(source))
+            for group in lists.findall(source):
+                known |= {name.strip() for name in group.split(",")}
+            missing += [f"{path.name}: {name} from {target}"
+                        for name in (part.split(" as ")[0].strip() for part in names.split(","))
+                        if name and name not in known]
+    assert not missing, missing
+
+
+def test_a_link_can_prefill_but_never_execute():
+    """No screen may read a query parameter that starts a read, a write or a prompt."""
+    acting = re.compile(r"""params\??\.(?:get|has)\("(auto|start|collect|sweep|confirm|ai)"\)""")
+    for path in sorted((STATIC / "js" / "views").glob("*.js")):
+        found = set(acting.findall(path.read_text(encoding="utf-8")))
+        if path.name == "modules.js":
+            found -= {"auto"}  # only explains that the scan has to be started by hand
+        assert not found, (path.name, found)
+
+
+def test_the_verdict_comes_from_the_server():
+    dashboard = _source("views/dashboard.js")
+    assert "computeVerdict" not in dashboard
+    assert "pretripVerdict" in dashboard
+
+
+def test_a_key_is_saved_with_the_address_typed_next_to_it():
+    """Otherwise the server binds it to the old address and then withholds it."""
+    call = re.search(r"api\.aiSetKey\(\{(.*?)\}\)", _source("views/settings.js"), re.S)
+    assert call and "base_url" in call.group(1)
+
+
+def test_an_empty_control_is_not_hidden():
+    """`:empty` matches a textarea and an iframe, which hid the assistant's message box."""
+    css = (STATIC / "css" / "app.css").read_text(encoding="utf-8")
+    rule = re.search(r"\.stack > :empty([^{]*)\{ display: none; \}", css)
+    assert rule, "the rule moved; update this test"
+    for control in ("textarea", "input", "select", "iframe"):
+        assert control in rule.group(1), control
+
+
+def test_an_unknown_write_outcome_is_not_offered_again():
+    source = _source("outcome.js")
+    unknown = re.findall(r"^  (\w+): \[\"warn\", `[^`]*\$\{UNKNOWN\}", source, re.M)
+    assert {"pending", "no_response", "wrong_responder"} <= set(unknown), unknown
+    for view in ("views/writes.js", "views/security.js"):
+        assert "onRetry" not in _source(view), view
 
 
 def test_no_markup_injection_helpers_are_used():

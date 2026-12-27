@@ -763,9 +763,12 @@ $PACIFICA_OBD_HOME/profiles.d/*.yaml         (user, merged in filename order)
 CLI flags                                    (per-invocation, highest)
 ```
 
-Deliberately narrow CLI overrides, each of which is **recorded**:
+Deliberately narrow CLI overrides, each of which is **recorded**. None of this
+is implemented: `profile`, `--assume-module` and `--record-addresses` do not
+exist in the current CLI.
 
 ```sh
+# proposed - not implemented
 uv run pacifica-obd profile show                  # resolved profile + provenance
 uv run pacifica-obd profile select --vin <VIN>    # or --year 2022 --powertrain phev
 uv run pacifica-obd modules --bus both --profile chrysler-pacifica-ru-2017-gas

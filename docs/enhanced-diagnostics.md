@@ -28,7 +28,9 @@ Your vLinker FS reports **`STN1170 v4.3.2`** (from `STI`). That matters:
 - STN11xx is **ELM327-compatible** *and* supports **raw CAN** (ISO 11898).
 - Per Appcar's docs, **STN1170/2120/2230/2231 natively support CAN‑IHS on pins
   3/11** — no extra cross-adapter needed for the Pacifica's second bus.
-- Useful commands we can drive today: `ATSH <hdr>`, `ATSP6` (CAN 11/500),
+- Useful commands we can drive today: `ATSH <hdr>`, `ATTP 6` (CAN 11/500,
+  non-saving; the shipped code never uses `ATSP`, which would persist to adapter
+  EEPROM),
   `ATCAF0/1` (CAN auto-format off/on), `ATCFC0/1` (flow control),
   `ATAL` (allow >7-byte messages), `ATH1` (headers), `ATCSM`, `ATMA`.
 
@@ -94,7 +96,8 @@ src/pacifica_obd/
 
 Two implementation strategies:
 
-- **A — leverage the adapter's ISO‑TP** (recommended first): `ATSP6`, `ATSH <req>`,
+- **A — leverage the adapter's ISO‑TP** (recommended first; what is shipped):
+  `ATTP 6` (non-saving), `ATSH <req>`,
   `ATCAF1`, `ATCRA <resp>`; send the UDS payload as hex and read the response.
   This is exactly how a manufacturer-aware tool drives an ELM327 and needs no
   extra libraries.
@@ -133,11 +136,13 @@ Start with A; move to B if multi-frame handling gets painful.
 | **P2** ✅ | `dtc-all` — read DTCs (UDS `0x19 02`) from every responder, decode + JSON | Needs car for data |
 | **P3** ✅ | `read-did` (UDS `0x22`) + `module-info` (F186–F191), reply-correlated | Needs car for data |
 | **P4** ✅ | Local persistence (SQLite + JSONL) + `capture`/`history`/`show` | Partly |
-| **P2** | `dtc-all` — read DTCs (0x19 02) from every responding module, JSON | Yes |
-| **P3** | `read-did <module> <did>` + module info (F187–F190) | Yes |
-| **P4** | Live manufacturer PIDs (periodic 0x22) from the database | Yes |
-| **P5** | Routines/activations (0x31) for an explicit allow-list | Yes + bypass |
-| **P6** | Adaptations (write path) — opt-in, backup-first, seed-key | Yes + bypass |
+| **P4.5** ✅ | Periodic manufacturer DIDs: `monitor`, `did-sweep` and the HV battery screen | Yes (data); works offline (AT/demo) |
+| **P5** ⚠️ | `routine` (0x31) exists, guarded behind `--confirm`; no verified per-vehicle allow-list | Yes + bypass |
+| **P6** ⚠️ | `write-did` (0x2E, guarded) and the `0x27` built-in seed→key selector exist; no backup-first `config` command, no verified algorithm | Yes + bypass |
+
+Next: validating P5/P6 and the seed→key selector against a real vehicle; the
+`config read/backup/write` command proposed in [§7.4](fca-modules.md#74-config--write--guarded-backup-first)
+is not implemented.
 
 ## 9. Risks
 
@@ -162,8 +167,8 @@ uv run pacifica-obd raw ATI ATRV --json
 # point at a module and ask for the VIN DID over UDS
 uv run pacifica-obd raw 22F190 --header 7E0 --protocol 6 --json
 
-# raw CAN mode (no ISO-TP auto-framing)
-uv run pacifica-obd raw 1003 --header 7E0 --protocol 6 --no-auto-format --json
+# raw CAN mode (no ISO-TP auto-framing); the guard needs --force for this one
+uv run pacifica-obd raw 1003 --header 7E0 --protocol 6 --no-auto-format --force --json
 
 # module discovery (P1): CAN-C (HS, pins 6/14), then CAN-IHS (MS, pins 3/11)
 uv run pacifica-obd modules --bus can-c   --identify
@@ -187,5 +192,6 @@ STP 53 -> OK   STPRS -> MS CAN (ISO 15765, 125K/11B)
 ```
 
 With no car attached the scan finds nothing; with the ignition on (and the SGW
-bypass for modules behind it) it populates the module map. Next: **P2**
-(`dtc-all`, reading `0x19` from every responder).
+bypass for modules behind it) it populates the module map. P0–P4.5 above are
+all implemented; see the [command reference](usage.md) for the full, current
+command set, and [§8](#8-phased-plan) for what remains open in P5/P6.

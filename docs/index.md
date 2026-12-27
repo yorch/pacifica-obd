@@ -2,10 +2,11 @@
 
 # pacifica-obd
 
-A command-line **OBD-II and UDS diagnostics toolkit** for a 2021 Chrysler
-Pacifica, talking to a **vLinker FS** USB adapter. Built on
+An **OBD-II and UDS diagnostics toolkit** for a 2021 Chrysler Pacifica, talking
+to a **vLinker FS** USB adapter. Built on
 [python-OBD](https://github.com/brendan-w/python-OBD), managed with
-[uv](https://docs.astral.sh/uv/), scriptable end to end.
+[uv](https://docs.astral.sh/uv/). A local web UI, a terminal UI and a scriptable
+CLI all run on the same read-first logic.
 
 Generic OBD-II reads are the tested core. The same adapter is then driven at the
 raw ELM327/STN level for UDS work: module discovery, all-module DTC reads and
@@ -15,6 +16,9 @@ you have to opt into explicitly.
 ```sh
 uv sync
 uv run pacifica-obd scan      # VIN + stored codes + supported PIDs
+
+uv sync --extra web
+uv run pacifica-obd web --demo --open   # try the web UI with no car attached
 ```
 
 [Get started](getting-started.md){ .md-button .md-button--primary }
@@ -28,12 +32,12 @@ uv run pacifica-obd scan      # VIN + stored codes + supported PIDs
 
 | Task | Support | How |
 |---|---|---|
-| VIN, stored and pending codes, readiness monitors, live data, freeze frame | ✅ | Generic OBD-II: `scan`, `dtc`, `readiness`, `watch`, `freeze` |
-| Codes from the other modules that answer on CAN-C / CAN-IHS | ✅ read-only | `dtc-all` — raw codes and status flags, **no text descriptions** |
+| VIN, stored/pending/permanent codes, readiness monitors, live data, freeze frame | ✅ | Generic OBD-II: `scan`, `dtc`, `readiness`, `watch`, `freeze` |
+| Codes from the other modules that answer on CAN-C / CAN-IHS | ✅ read-only | `dtc-all` — codes, state and status flags; descriptions where the bundled dataset has them |
 | Part, software and hardware numbers per module | ✅ read-only | `module-info`, `read-did` (`F187`–`F191`) |
 | Which modules should exist, and at which addresses | ✅ read-only | `module-map` (plus an optional read-only external ECU database) |
 | Clear engine codes | ⚠️ | `dtc --clear` sends mode `04`. The Security Gateway may refuse it, and it erases freeze frames and readiness history |
-| Write a DID (`2E`) or run a routine (`31`) | ⚠️ experimental | Guarded behind `--confirm`, not reversible by this tool, usually refused by the SGW |
+| Unlock a module (`27`) and write a DID (`2E`) or run a routine (`31`) | ⚠️ experimental | Guarded behind `--confirm` (and `--unlock` for the key), not reversible by this tool, usually refused by the SGW, not verified on a vehicle |
 | Coding, adaptations, module programming | ❌ | Beyond those primitives. Use Appcar DiagFCA / JScan / dealer wiTECH, with an SGW bypass |
 
 ## What it does
@@ -77,12 +81,12 @@ uv run pacifica-obd scan      # VIN + stored codes + supported PIDs
     Every run lands in a local SQLite database plus an append-only JSONL log, so
     this week's codes can be compared with last month's. Nothing is uploaded.
 
--   :material-console:{ .lg .middle } **TUI or JSON**
+-   :material-console:{ .lg .middle } **Web UI, TUI or JSON**
 
     ---
 
-    Browse with the keyboard/mouse in `tui`, or put `--json` on any read command
-    for scripts, spreadsheets and CI.
+    Browse in a local web UI (`web`) or the keyboard/mouse terminal UI (`tui`),
+    or put `--json` on any read command for scripts, spreadsheets and CI.
 
 </div>
 
@@ -91,8 +95,10 @@ uv run pacifica-obd scan      # VIN + stored codes + supported PIDs
     Discovery and `dtc-all` put each module into an extended diagnostic session
     (`10 03`) while they read. Run them parked, with the ignition ON. Nothing
     writes unless you ask it to: the write services (`dtc --clear`, `write-did`,
-    `routine`) are gated behind an explicit confirmation, and `security` only
-    asks for a seed — no seed→key provider is configured, so nothing is unlocked.
+    `routine`) are gated behind an explicit confirmation. `security` on its own
+    only requests a seed and sends no key; `--unlock` sends one, computed by the
+    built-in FCA selector or a provider you supply, and only after you confirm
+    it — a wrong key can lock a module.
 
     On a 2021 Pacifica the **Security Gateway blocks writes** on the stock port,
     so expect a write to be refused without a 12+8 bypass cable. See the

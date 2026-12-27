@@ -10,8 +10,13 @@
 // by the assistant, whose request body carries the prompt. A POST stream is
 // never retried automatically: replaying a chat turn would duplicate a model
 // call (and its cost), so a failure surfaces to the caller instead.
+//
+// Every stream ends with exactly one `onClose(reason, error)`, including after a
+// failure, so a view can keep all its "no longer running" handling there. Before
+// it, `onError(error, 0)` reports the failure (attempt > 0 means "retrying"), and
+// `onEvent("done", data)` hands over the final event.
 
-import { getToken } from "./api.js";
+import { ApiError, errorFromBody, getToken } from "./api.js";
 
 function authHeaders() {
   const headers = { Accept: "text/event-stream", "X-Pacifica-Request": "1" };
@@ -53,7 +58,7 @@ function run({ method, path, body, onEvent, onOpen, onError, onClose, retries, h
     }
     if (!response.ok || !response.body) {
       const text = await response.text().catch(() => "");
-      return fail(new Error(text || `stream failed (${response.status})`));
+      return fail(errorFromBody(text, response));
     }
     attempt = 0;
     if (onOpen) onOpen();
@@ -80,11 +85,16 @@ function run({ method, path, body, onEvent, onOpen, onError, onClose, retries, h
 
   function handleFrame(frame) {
     const { event, data: dataLines } = parseFrame(frame, state);
-    if (event === "closed") { close(); if (onClose) onClose("closed"); return; }
+    if (event === "closed") { close(); if (onClose) onClose("closed", null); return; }
     if (!dataLines.length) return;
     let data = null;
     try { data = JSON.parse(dataLines.join("\n")); } catch { data = dataLines.join("\n"); }
-    if (event === "done") { close(); if (onClose) onClose(data?.reason || "done"); return; }
+    if (event === "done") {
+      close();
+      if (onEvent) onEvent("done", data, state.lastEventId);
+      if (onClose) onClose(data?.reason || "done", null);
+      return;
+    }
     if (onEvent) onEvent(event, data, state.lastEventId);
   }
 
@@ -97,7 +107,15 @@ function run({ method, path, body, onEvent, onOpen, onError, onClose, retries, h
     timer = setTimeout(() => { if (!closed) go(); }, delay);
   }
 
-  function fail(error) { close(); if (onError) onError(error, 0); }
+  function fail(error) {
+    if (closed) return;
+    close();
+    const typed = error instanceof ApiError ? error
+      : new ApiError({ code: "stream_ended", kind: "network",
+                       message: "The connection to the server was lost." }, null);
+    if (onError) onError(typed, 0);
+    if (onClose) onClose("error", typed);
+  }
 
   function close() {
     if (closed) return;

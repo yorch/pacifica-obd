@@ -8,13 +8,18 @@ this first — several of the behaviours below are deliberate and shouldn't be
 ## Layers at a glance
 
 ```text
-front ends        cli.py (argparse + Rich)      tui.py (Textual)
-                  └─ render, dispatch, confirm prompts, --json shaping
+front ends        cli.py (argparse + Rich)   tui.py (Textual)   web/ (FastAPI + static JS)
+                  └─ render, dispatch, confirmation prompts, output shaping
                         │
-domain logic      uds.py      models.py     profiles.py     database.py
-                  └─ ISO-TP reassembly, DTC decode, DID reads, typed models,
-                     vehicle profiles + the addressing rule, and optional
-                     read-only access to an external ECU database
+shared layer      capture.py   obd_generic.py   obd_link.py   verdict.py
+                  diag_session.py   security.py   report.py
+                  └─ whole-car reads, generic reads, sessions/unlock, one verdict
+                        │
+protocol + data   uds.py   models.py   profiles.py   pacifica_data.py
+                  raw_guard.py   obd_guard.py   fca_keys.py
+                  └─ ISO-TP reassembly, DTC decode, DID/write/routine requests,
+                     typed models, vehicle profiles + the addressing rule,
+                     what may be sent, and the key algorithms
                         │
 device layer      adapter.py    elm.py
                   └─ port discovery, bus presets, protocol snapshot/restore,
@@ -27,21 +32,26 @@ hardware          vLinker FS (FTDI FT230X → STN1170-class) → CAN-C / CAN-IHS
 
 Two libraries sit underneath: **python-OBD** (`obd`) for standardized generic
 OBD-II work, and a hand-rolled raw ELM327/STN transport for everything
-manufacturer-specific.
+manufacturer-specific. The CLI, TUI and web UI call the same shared layer rather
+than keeping their own copies of discovery, reads or unlock logic.
 
 ## Module responsibilities
 
 | Module | Owns | Must not do |
 |---|---|---|
-| `cli.py` | argparse subcommands, Rich rendering, `--json` shaping, confirmation prompts | Talk to the bus directly; re-implement ISO-TP or DTC decoding |
-| `adapter.py` | Port discovery, bus selection, protocol snapshot/restore, typed `AdapterError` | Print, call `sys.exit`, or persist adapter EEPROM |
-| `uds.py` | ISO-TP frame reassembly, UDS payload validation, DTC decoding, DID reads | Any I/O or printing — it is pure logic, testable with synthetic frames |
+| `cli.py`, `tui.py`, `web/` | Arguments or screens, rendering, confirmations | Copy protocol logic; talk to the bus directly |
+| `capture.py` | Discovery, per-module codes, identification, VIN, snapshots and dumps | Print |
+| `obd_generic.py`, `obd_link.py` | Generic OBD-II reads, link state, clearing (mode `04`); `obd_link` runs them over an adapter another front end already has open | Report a failed read as a clean one |
+| `verdict.py` | The one pre-trip verdict (`assess`) | Any I/O; talk to the bus |
+| `diag_session.py`, `security.py` | One diagnostic session kept alive for unlock-then-write; one held seed per lease | Request a second seed by default |
+| `adapter.py` | Port discovery, bus selection, module addressing, protocol snapshot/restore, typed `AdapterError` | Print, call `sys.exit`, or persist adapter EEPROM |
+| `uds.py` | ISO-TP frame reassembly, UDS payload validation, DTC decoding, DID/write/routine requests | Any I/O or printing — it is pure logic, testable with synthetic frames |
+| `raw_guard.py`, `obd_guard.py` | Which raw and OBD commands may be sent, and in which tier | Send anything itself |
 | `models.py` | Typed domain objects (`Vehicle`, `Module`, `Dtc`, `Reading`, `CaptureResult`) | Know about argparse or SQL |
 | `profiles.py` | Data-driven `VehicleProfile` (years, powertrain, module buses, identification DIDs) and the addressing rule in `response_id()` | Assume one vehicle; hardcode what belongs in data |
+| `pacifica_data.py`, `database.py` | The bundled dataset; optional read-only access to an external ECU database | Write to either |
 | `elm.py` | The raw AT/ST command channel (`Elm327`) | Interpret UDS semantics |
-| `database.py` | Optional **read-only** view of an external ECU SQLite database (FCA module/DID data); a no-op when absent | Write to it, or be required for the core tool to work |
-| `store.py` | SQLite schema + JSONL log, local to the user | Crash a command: any failure degrades to a no-op |
-| `tui.py` | Textual UI, worker threads, single-adapter locking | Block the event loop or own protocol logic |
+| `store.py`, `private_files.py` | SQLite schema + JSONL log, local to the user; owner-only file/dir permissions | Crash a command: any failure degrades to a no-op |
 
 The device layer raises `AdapterError` rather than exiting, so every front end
 decides how to report and exit. Configuration commands are checked with
@@ -69,14 +79,46 @@ anything is decoded. DTC payloads are classified first (`ok`, `negative`,
 `malformed`, `unexpected`) so a negative response `7F 19 …` is never mistaken for
 a code list.
 
-Services used today are **read** services — `10 03` (session control, to open an
-extended session), `19 02` (report DTCs by status mask), `22` (read data by
-identifier) — plus `09 02` / `01` / `02` / `03` / `07` / `0A` through python-OBD
-for generic OBD-II. Three write/security services are implemented as explicitly
-guarded escape hatches, and are only reachable through the commands that demand
-`--confirm`: `27` (security access — a seed request only, unless a seed→key
-provider is configured), `2E` (write data by identifier) and `31` (routine
-control).
+Reads use `10 03` (session control, to open an extended session), `19 02`
+(report DTCs by status mask) and `22` (read data by identifier), plus
+`09 02` / `01` / `02` / `03` / `07` / `0A` through python-OBD for generic
+OBD-II. A negative response that carries NRC `0x78` ("response pending") is
+waited out rather than treated as a failure, and nothing is ever resent on a
+truncated or ambiguous reply. Three write/security services sit behind the
+commands that demand `--confirm`: `27` (security access), `2E` (write data by
+identifier) and `31` (routine control). `27` on its own requests a seed and
+sends no key; with `--unlock` the CLI computes a key — using the built-in FCA
+selector in `fca_keys.py` when the module resolves unambiguously, or a
+`--provider` file you supply — and sends it only after a typed confirmation. See
+[FCA seed→key](fca-keys.md) for what is and is not shipped, and the next section
+for how the session around an unlock is kept alive for the write that follows.
+
+### Sessions, unlock and TesterPresent
+
+A module leaves its diagnostic session, and locks again, after it has heard
+nothing for about 5 seconds (ISO 14229 S3), and entering a new session (`10 03`)
+re-locks it too. So "unlock, then write" only works inside one unbroken session.
+`diag_session.SessionKeeper` is that session: it tracks which module is already
+in session (so a write does not needlessly resend `10 03`), and while a seed is
+being reviewed or an unlock is in use it sends TesterPresent (`3E 80`) to hold
+the session open, for up to 60 seconds by default. `write-did` and `routine`
+expose this as `--unlock`; the interactive `security --unlock` holds one seed
+the same way. **This is experimental**: it follows the UDS standard and is
+exercised against a simulated adapter, but it has not been verified against a
+real module, and the Security Gateway may refuse the whole sequence anyway.
+
+### Read status and the pre-trip verdict
+
+Every read reports one status: `ok`, `no_response`, `negative`, `not_read` or
+`not_supported` — counts and lists mean nothing unless the status is `ok`, so a
+failed read is never shown as "zero codes". Each stored DTC also carries a
+`state` (`active`, `pending`, `stored`, `history`, `not_tested`); only the first
+three count toward a total. `verdict.assess()` is the one function that turns a
+discovery result, a per-module DTC read, a generic OBD-II read and a readiness
+read into `DO_NOT_DRIVE`, `ATTENTION`, `INCOMPLETE` or `READY`, used by the web
+dashboard and the AI pretrip task. It is pure (no I/O) and never downgrades a
+fault it already found because something else could not be read; it lists what
+is missing instead.
 
 ## Addressing: `+8` versus `−0x280`
 
@@ -122,8 +164,11 @@ STPTO <ms>     per-request timeout
 
 and on close it restores the protocol that was active when the port opened
 (`STPRS` / `STPR` snapshot → `STP` / `ATTP` restore). **`ATSP` is never issued by
-the tool** — it persists the protocol to adapter EEPROM; the TUI additionally
-warns if you type a persistent `ATSP`/`ATPP` into its raw console. A snapshot
+the tool** — it persists the protocol to adapter EEPROM. `raw_guard.py` places
+`ATSP`, `ATPP` and the adapter's other EEPROM-writing commands (`STWBR`,
+`STSBR`, `STSDI`, …) in the deny tier everywhere that classifier is used (the
+CLI's `raw`, the TUI's raw console and the web Raw console), so the CLI sends
+one only with `--force`, and the TUI and web consoles never send it. A snapshot
 failure is non-fatal by design — it must not stop a diagnostic command.
 
 Two exceptions to "configured, then restored":
@@ -140,7 +185,7 @@ Two local artifacts, written for every non-trivial run:
 
 | File | Contents |
 |---|---|
-| `pacifica.db` (SQLite) | `vehicles`, `sessions`, `events`, `modules`, `dtcs`, `readings`, `samples` |
+| `pacifica.db` (SQLite) | `vehicles`, `sessions`, `events`, `modules`, `dtcs`, `dtc_reads`, `readings`, `samples`, `ai_usage`, `ai_conversations`, `ai_messages` |
 | `events.jsonl` (append-only) | One JSON object per interaction — every command, module probe, DTC read and DID read |
 
 | Table | Holds |
@@ -150,8 +195,10 @@ Two local artifacts, written for every non-trivial run:
 | `events` | Append-only interaction log (probe, dtc-read, …) with a JSON detail blob |
 | `modules` | Discovery results: bus, request/response ID, kind, VIN read, part number |
 | `dtcs` | Decoded codes with module, bus, failure type, status flags and raw payload |
+| `dtc_reads` | Which module/bus combinations were read and with what status, so "no codes" and "not read" are told apart later |
 | `readings` | DID values: hex + ASCII, status, raw payload, category (`did`, `module-info`) |
-| `samples` | `monitor` time series: numeric value where the DID is short enough to be one |
+| `samples` | `monitor` and live-recording time series: numeric value where the DID is short enough to be one |
+| `ai_usage`, `ai_conversations`, `ai_messages` | The assistant's spend counters and, only when the user opts in, saved conversations — never sent to a provider |
 
 Location is resolved in this order:
 
@@ -161,6 +208,11 @@ $PACIFICA_OBD_HOME                        directory for both files
 $XDG_DATA_HOME/pacifica-obd               Linux convention
 ~/.local/share/pacifica-obd               default on macOS
 ```
+
+The data directory is created `0700` and its database, log, reports and salt
+files `0600` (`private_files.py`); an existing, looser file is tightened
+best-effort rather than left open. `history`, `show` and `vehicles` never write
+a session row, since they only inspect what is already stored.
 
 `--db PATH` and `--no-log` (or `PACIFICA_OBD_NO_LOG=1`) override the environment
 for a single run. Two properties are intentional:
@@ -180,17 +232,22 @@ captures are deliberately not committed to the repository.
   a 12+8 bypass cable. `dtc --clear` sends the standard mode-04 request and may
   simply be refused — that is the vehicle, not the tool.
 - **Read-only by default; writes are opt-in and guarded.** The write paths are
-  `dtc --clear` (mode `04`, behind a typed confirmation or `--force`) and the
-  experimental primitives `write-did` (`2E`) and `routine` (`31`), which refuse to
-  run without `--confirm` and print a warning that they are not reversible by this
-  tool. `security` (`27`) only requests a seed: no seed→key provider is shipped, so
-  the ECU is left locked. Adaptations, coding and module programming remain out of
-  scope — that is the domain of manufacturer-aware tools (Appcar DiagFCA, JScan)
-  and dealer wiTECH.
+  `dtc --clear` (mode `04`, behind a typed `yes` or `--force`) and the
+  experimental `write-did` (`2E`) and `routine` (`31`), which refuse to run
+  without `--confirm`, print a warning, and are not reversible by this tool.
+  `security` (`27`) alone only requests a seed; sending a key needs `--unlock`
+  and a confirmation, and uses the built-in FCA selector (`fca_keys.py`) or a
+  supplied provider — see [FCA seed→key](fca-keys.md). In the web UI the whole
+  write surface, including `0x27` unlock, exists only when the server is started
+  with `--allow-writes`. Adaptations, coding and module programming remain out
+  of scope — that is the domain of manufacturer-aware tools (Appcar DiagFCA,
+  JScan) and dealer wiTECH.
 - **No adapter EEPROM writes** (see buses, above), and the protocol is always
-  restored before the port closes — including on the interactive `tui` exit path.
-- **One owner of the adapter at a time.** The CLI is synchronous; the TUI holds a
-  lock, so two conversations can never interleave on the same CAN bus.
+  restored before the port closes — including on the interactive `tui` exit
+  path and the web app's shutdown hook.
+- **One owner of the adapter at a time.** The CLI is synchronous, the TUI holds a
+  lock and the web app runs every bus operation on one worker thread, so two
+  conversations can never interleave on the same CAN bus.
 - **Addressing is bounded.** Scans transmit only within the configured range; a
   module whose address is unknown is probed, never guessed.
 - Read/clear operations are decided by the user. Codes are evidence: clearing
@@ -229,18 +286,28 @@ responses, malformed lengths) and feed them through `uds.parse_uds_frame` /
 
 ## Documentation site
 
-This site is built from the Markdown in `docs/` with **MkDocs Material**; the
-Markdown is the source of truth and the deep-dive documents are served as-is.
+This site is built from the Markdown in `docs/` (plus the repository
+`README.md`) by `tools/build_site.py` — a hand-built static-site generator, not
+MkDocs. See [`SITE.md`](../SITE.md) for the full build/layout/limitations story;
+the short version:
 
 ```sh
-# strict = any warning (broken link, missing nav target, bad anchor) fails the build
-uv run --with-requirements requirements-docs.txt mkdocs build --strict --site-dir build/docs
-uv run --with-requirements requirements-docs.txt mkdocs serve
+uv run --with-requirements requirements-docs.txt python tools/build_site.py --out /tmp/psite --verbose
+python -m http.server -d /tmp/psite 8000   # optional: preview at :8000
 ```
 
-`--site-dir build/docs` keeps the output inside the already-ignored `build/`
-directory, so a local build never litters the working tree (the default is
-`site/`, which is not ignored). `.github/workflows/pages.yml` runs the same strict
-build on every push to `main` and deploys `site/` to GitHub Pages with
-`actions/deploy-pages`; in CI that directory is an ephemeral artifact and is never
-committed.
+`.github/workflows/pages.yml` runs the same build on every push to `main` and
+deploys the output to GitHub Pages with `actions/deploy-pages`; the output
+directory is a workflow artifact and is never committed.
+
+## Tests and CI
+
+```sh
+uv sync --extra web
+uv run ruff check                      # lint (config in pyproject.toml)
+uv run python tests/run_all.py         # every tests/test_*.py, in parallel, isolated temp homes
+node tests/browser/smoke.js            # the web UI in a real browser (needs Playwright + Chromium)
+```
+
+`.github/workflows/ci.yml` runs the lint, `tests/run_all.py`, a docs-site build
+and the browser smoke test on every pull request and on `main`.

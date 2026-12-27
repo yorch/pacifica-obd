@@ -4,9 +4,10 @@
 uv run pacifica-obd [GLOBAL FLAGS] <command> [COMMAND FLAGS]
 ```
 
-Every command accepts the global flags below, and every command that reads data
-supports `--json` — before **or** after the subcommand, both work. Configuration
-commands (`ports`, `history`, `show`, `vehicles`, `tui`) take no adapter flags.
+Every command accepts the global flags below, before **or** after the subcommand.
+Commands that never open the adapter (`ports`, `history`, `show`, `vehicles`)
+ignore the adapter flags. On `web`, the serial device is `--serial-port` because
+`--port` is the TCP port.
 
 ## Global flags
 
@@ -46,25 +47,29 @@ file.
 
 | Code | Meaning |
 |---|---|
-| `0` | Success (an empty result is still success). |
-| `1` | Nothing to read: no local database yet (`history`, `show`, `vehicles`), or no module answered (`monitor`). |
-| `2` | Adapter/usage failure: no serial port, port busy, adapter rejected a command, bad arguments, or a guarded write attempted without `--confirm`. |
-| `3` | `dump` started but the adapter failed mid-scan. The files it had collected are still written and marked `aborted` (JSON field) / "Partial capture" (HTML banner). |
+| `0` | Done. An empty result (no trouble codes) is also a success. |
+| `1` | Nothing there: no module answered, no local database, no records for that VIN. |
+| `2` | Could not run: bad arguments, no adapter, the car is not answering, or a confirmation is missing. |
+| `3` | Ran, but not (fully) successful: a read was refused or got no answer, a write or unlock was not accepted, or the scan stopped part-way. A scan of many modules still exits `0` when only some refused: it lists them (`incomplete` in `--json`). |
+| `130` | Stopped with Ctrl-C (`watch` and `monitor` end this way normally and exit `0`). |
+
+`pacifica-obd <command> --help` prints the same table.
+
+### "Not read" is not "none"
+
+Every read carries a status. A read that failed (no answer, refused, not
+supported, not asked) is shown as such and has no count; it is never reported as
+zero codes. Codes a module never tested, and codes it only remembers from the
+past, are kept apart from current ones and not counted. `dtc-all --all` also
+lists the never-tested ones.
 
 ### Partial captures
 
-`dump` collects the generic OBD‑II pass and the UDS pass separately and commits
+`dump` collects the generic OBD‑II pass and the UDS pass separately and keeps
 results as it goes. If the adapter drops mid‑scan (USB dropout, another app
-grabbing the port), the command:
-
-1. keeps everything already read (the module it was on included, with whatever
-   DTCs/DIDs it had returned),
-2. sets `"aborted"` in the JSON, shows a **Partial capture** banner in the HTML —
-   and the field is `null` when the scan completed,
-3. writes the files anyway, then exits `3`.
-
-So a dropout no longer discards a multi‑minute scan, and scripts can tell a
-partial result (`3`) from a complete one (`0`).
+grabbing the port), the command keeps what was read, marks the dump `aborted`
+(a **Partial capture** banner in the HTML), writes the files and exits `3`.
+Ctrl-C part-way through a scan likewise keeps the partial result.
 
 ## Command map
 
@@ -87,15 +92,17 @@ partial result (`3`) from a complete one (`0`).
 | [`module-info`](#module-info) | UDS | Identification block (`F186`–`F191`) per module. |
 | [`capture`](#capture) | UDS | Full snapshot (modules + DTCs + DIDs), stored locally. |
 | [`monitor`](#monitor) | UDS | Poll UDS DIDs on modules and store every sample. |
+| [`dump`](#dump) | both | Everything readable, written to json / xml / html. |
 | [`security`](#security) | UDS | ⚠️ Request a `0x27` security seed from a module. |
 | [`write-did`](#write-did) | UDS | ⚠️ Write a DID (`2E`). Guarded, experimental. |
 | [`routine`](#routine) | UDS | ⚠️ Run a routine (`31`). Guarded, experimental. |
+| [`seedkey-brute`](#seedkey-brute) | — | Recover a short per-ECU secret from seed/key pairs (offline). |
 | [`raw`](#raw) | raw | Send arbitrary AT/ST/OBD/UDS commands to the adapter. |
 | [`history`](#history) | — | Stored vehicles and recent sessions. |
 | [`show`](#show) | — | Everything stored for one VIN. |
 | [`vehicles`](#vehicles) | — | Vehicles with stored records. |
 | [`tui`](#tui) | both | Interactive Textual UI over the same helpers. |
-| [`web`](#web) | both | Local web UI (read-only; optional `[web]` extra). |
+| [`web`](#web) | both | Local web UI (read-only by default; optional `[web]` extra). |
 
 ## ports
 
@@ -134,9 +141,10 @@ If the PCM refuses `09 02`, try the UDS route:
 
 ## scan
 
-One shot: connection status, protocol, VIN, stored DTCs, and how many PIDs the
-vehicle reports as supported. This is the fastest "is it working?" check, and it
-stores the VIN when persistence is enabled.
+One shot: connection status, protocol, VIN, stored codes, and how many PIDs the
+vehicle reports as supported. This is the quickest "is it working?" check, and it
+stores the VIN when persistence is enabled. If the car does not answer it exits
+`2`; it does not report zero codes.
 
 ```sh
 uv run pacifica-obd scan
@@ -145,10 +153,9 @@ uv run pacifica-obd scan --json
 
 ## dtc
 
-Read stored (mode `03`), pending (mode `07`) and — when the installed
-python-OBD exposes it — permanent (mode `0A`) trouble codes for the PCM/TCM.
-python-OBD 0.7.3 has no permanent-DTC command, so on that version the mode `0A`
-table always reads "none"; stored and pending are always read.
+Read stored (mode `03`), pending (mode `07`) and permanent (mode `0A`) trouble
+codes from the engine/transmission computer. In `--json`, `read` gives the status
+of each list; a list that could not be read is `null`.
 
 ```sh
 uv run pacifica-obd dtc
@@ -167,6 +174,8 @@ uv run pacifica-obd dtc --clear --json --force   # JSON mode has no prompt
 |---|---|
 | `--clear` | Clear codes after reading. Erases freeze-frame data and resets readiness monitors. |
 | `--force` | Skip the confirmation prompt (required for `--clear` together with `--json`). |
+
+The clear is sent once, and the codes are read back to check what happened.
 
 !!! warning "The SGW usually blocks this on a 2021"
 
@@ -200,7 +209,7 @@ uv run pacifica-obd watch --pids RPM,SPEED --json | tee drive.jsonl
 |---|---|---|
 | `--pids A,B,C` | see below | Comma-separated python-OBD PID names. |
 | `--interval F` | `0.5` | Seconds between polls. |
-| `--csv PATH` | — | Write every sample to a CSV file. The file is **created fresh** (truncated if it exists), so use a new name per capture. |
+| `--csv PATH` | — | Write every sample to a new CSV file. The file is **created fresh** (truncated if it exists), so use a new name per capture. |
 
 The default set is `RPM`, `SPEED`, `COOLANT_TEMP`, `ENGINE_LOAD`,
 `THROTTLE_POS`, `INTAKE_TEMP`, `MAF`, `FUEL_LEVEL`, `ELM_VOLTAGE`. In JSON mode
@@ -251,10 +260,11 @@ uv run pacifica-obd modules --bus can-c --identify            # + VIN and part n
 |---|---|---|
 | `--bus can-c\|can-ihs` | `can-c` | `can-c` = HS 500 kbit/s (pins 6/14); `can-ihs` = MS 125 kbit/s (pins 3/11). |
 | `--start ID` / `--end ID` | `700` / `7FF` | Inclusive 11-bit request-ID range (hex). |
-| `--session HEX` | `1003` | Probe request — the extended-session request by default. |
+| `--session HEX` | `1003` | First probe request. Read requests only; anything else is refused, because every ID in the range receives it. |
 | `--identify` | off | After a hit, also read `22 F190` (VIN) and `22 F187` (part number). |
 | `--timeout-ms N` | `100` | Per-request adapter timeout (`STPTO`). |
-| `--vin VIN` | — | Attach the stored result to this VIN. |
+| `--vin VIN` | — | Attach the stored result to this VIN. Stops if the car reports another. |
+| `--allow-vin-mismatch` | off | Keep your `--vin` even if the car reports a different one. |
 
 ## module-map
 
@@ -276,9 +286,9 @@ so. The database is opt-in: the tool ships no default and never requires one.
 
 ## dtc-all
 
-Discover modules, then read `19 02` from each one — the all-module code read that
-generic OBD-II cannot do. Every target is reported, including the ones that
-answered with a negative response, so a gap is visible rather than implied.
+Discover modules, then read `19 02` from each one — the all-module code read
+that generic OBD-II cannot do. Every target is reported, including the ones that
+refused or did not answer, so a gap is visible rather than implied.
 
 ```sh
 uv run pacifica-obd dtc-all
@@ -293,11 +303,15 @@ uv run pacifica-obd dtc-all --bus both --json | jq '.total_dtcs'
 | `--start ID` / `--end ID` | `700` / `7FF` | Address range scanned when `--module` is omitted. |
 | `--module ID` | — | Query one request ID instead of scanning (e.g. `7E0`). |
 | `--timeout-ms N` | `100` | Per-request adapter timeout. |
-| `--vin VIN` | — | Attach stored DTCs to this VIN. |
+| `--all` | off | Also list codes the modules never tested. |
+| `--vin VIN`, `--allow-vin-mismatch` | — | As for `modules`. |
 
-Per-module `status` is one of `ok`, `negative`, `malformed`, `unexpected` or
-`no_response`; `incomplete: true` in the JSON means at least one target did not
-answer cleanly.
+Per-module `status` is `ok`, `negative` (refused), `no_response` or `not_read`
+(the adapter would not address it). `dtcs` means nothing unless the status is
+`ok`. Each code has a `state`: `active`, `pending`, `stored`, `history` or
+`not_tested`; only the first three are counted in `total_dtcs`, which is `null`
+when no module could be read. `incomplete: true` means at least one module was not
+read cleanly.
 
 ## read-did
 
@@ -378,9 +392,29 @@ uv run pacifica-obd capture --bus both
 uv run pacifica-obd capture --bus both --json | jq '{vin, modules: (.modules|length), dtcs: (.dtcs|length)}'
 ```
 
-The JSON snapshot has `vin`, `buses`, `modules` (request/response/kind/VIN/part),
-`dtcs` and `readings`. Without `--json` it prints a one-line summary and the
-database path it wrote to.
+The JSON snapshot has `vin`, `buses`, `modules`, `dtcs` and `readings`. Without
+`--json` it prints a summary and the database path it wrote to. A `--vin` that
+contradicts the car stops the capture (see `modules`).
+
+## dump
+
+Everything the tool can read, written as files: the generic OBD‑II pass and the
+UDS module pass.
+
+```sh
+uv run pacifica-obd dump --out ~/car-dumps
+uv run pacifica-obd dump --formats html --bus can-c --no-generic
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--out DIR` | data dir `dumps/<timestamp>` | Output folder. Files are written `0600`. |
+| `--formats LIST` | `json,xml,html` | Which files to write. |
+| `--no-generic` / `--no-uds` | off | Skip one of the two passes. |
+| `--bus`, `--start`, `--end`, `--timeout-ms` | `both`, `700`, `7FF`, `100` | As above. |
+| `--vin VIN`, `--allow-vin-mismatch` | — | As for `modules`. |
+
+A dump contains your VIN and codes. Keep it out of any shared repository.
 
 ## monitor
 
@@ -415,43 +449,66 @@ also stored as a number, so `monitor` doubles as a poor-man's data logger.
     by the vehicle. Change one thing at a time, and record the original value
     first.
 
+### Unlock, then write
+
+A module forgets an unlock when a new diagnostic session starts, and a session
+left quiet ends after a few seconds. So the unlock and the write must happen in
+one run: add `--unlock` to `write-did` or `routine`. The tool opens one session,
+requests **one** seed, shows the key and the exact bytes, waits for you to type
+`send`, keeps the session alive with TesterPresent (up to 60 s), sends the key
+and then the write.
+
+```sh
+uv run pacifica-obd write-did --module 742 --device-id 11872 --did F1A0 --data 01 \
+    --unlock --confirm
+```
+
+**This is experimental.** It follows the UDS standard and is tested against a
+simulated module only; it has not been verified on a vehicle.
+
 ## security
 
-Request a UDS `0x27` security seed from a module and, for the modules this
-project ships, compute the FCA/Stellantis PowerNet key **without an external
-provider file** (see [`fca-keys.md`](fca-keys.md)). The default is a **dry run**:
-it reads the seed and reports the algorithm it *would* use — it never sends a
-key. Sending a key needs `--unlock --confirm`.
+Request a UDS `0x27` security seed from a module and, with `--unlock`, send the
+key. For the modules this project covers, a built-in selector picks the FCA
+algorithm with no external provider file (see [`fca-keys.md`](fca-keys.md)).
+Without `--unlock` it is a dry run: it reads the seed and never sends a key.
 
 ```sh
 uv run pacifica-obd security --module 742 --device-id 11872 --level 1 --explain  # offline
-uv run pacifica-obd security --module 742 --device-id 11872 --level 1            # dry run
+uv run pacifica-obd security --module 742 --device-id 11872 --level 1            # seed only
+uv run pacifica-obd security --module 742 --device-id 11872 --level 1 --unlock   # asks first
 uv run pacifica-obd security --module 742 --device-id 11872 --level 1 --unlock --confirm
-uv run pacifica-obd security --module 7E0 --json
 ```
+
+With `--unlock` at a terminal, the command shows one seed, its key and the request,
+and sends only after you type `send` within 60 s. With `--json`, or with no
+terminal, there is nobody to ask and `--confirm` is required. Either way only one
+seed is requested: some modules count each request as an attempt. An unlock ends
+with the command, so to change something use `--unlock` on `write-did` or
+`routine`.
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--module ID` | **required** | Request ID of the target module. |
 | `--level N` | `1` | Security level (odd = request seed). |
-| `--provider FILE` | — | Custom `key_for(seed, **ctx)`; overrides the built-in selector. |
+| `--provider FILE` | — | Your own `key_for(seed, **ctx)`; overrides the built-in selector. |
 | `--ecu NAME` | from `--module` | ECU name for the built-in selector. |
 | `--device-id N`, `--variant N`, `--supplier CODE` | — | Discriminators for the built-in selector. |
-| `--explain` | off | Print the chosen algorithm + ids and exit (no adapter). |
-| `--unlock` | off | Also send the key. Needs `--confirm`. |
-| `--confirm` | off | **Required** with `--unlock`. |
+| `--explain` | off | Print the chosen algorithm and exit (no adapter). |
+| `--unlock` | off | Also send the key, after showing it and asking. |
+| `--confirm` | off | With `--unlock`: send without asking. |
 | `--bus`, `--timeout-ms` | `can-c`, `100` | Bus and per-request timeout. |
 
-The built-in selector picks exactly one algorithm or it **refuses**: an
-ambiguous or unmapped module exits `2` and never sends a key (a wrong key can
-lock a module). It uses a module's device id automatically only when the dataset
-pins a single one; otherwise pass `--device-id`/`--variant` (IPC `11872` is the
-MY2020+ PowerNet unit, `11871` the MY2017 one).
+The built-in selector picks exactly one algorithm or it **refuses**: a wrong key
+can lock a module. The device id is **never filled in for you**. If several
+algorithms match, the refusal lists them and names the option to pass, such as
+`--device-id` (IPC: `11871` or `11872`). With `--unlock`, an unresolved module
+stops with exit `2` before the adapter is opened.
 
-`status` is one of `ok` (seed returned), `already_unlocked` (an all-zero seed),
-`no_key_provider` (seed returned, no key sent — the dry run), `unlocked`,
-`rejected`, `negative`, `unexpected` or `no_response`. With `--json` the result
-also carries `algorithm` and `ids` when the built-in selector resolved one.
+`status` is one of `ok` (seed returned), `already_unlocked`, `no_key_provider`
+(seed returned, no key sent), `unlocked`, `rejected`, `negative`, `pending`
+(outcome unknown: do not retry blindly), `no_response`, `wrong_responder`,
+`malformed`, `unexpected`, `not_sent`, `key_error` or `key_overflow`.
 
 ## write-did
 
@@ -468,7 +525,12 @@ uv run pacifica-obd write-did --module 7E0 --did F190 --data 01 --confirm --json
 | `--did HEX` | **required** | 4-hex Data Identifier to write. |
 | `--data HEX` | **required** | Even-length hex payload. |
 | `--confirm` | off | **Required.** Without it the command exits `2`. |
+| `--unlock` | off | Unlock first, in the same session (experimental). |
+| `--level`, `--provider`, `--ecu`, `--device-id`, `--variant`, `--supplier` | as `security` | Choose the key for `--unlock`. |
 | `--bus`, `--timeout-ms` | `can-c`, `100` | Bus and per-request timeout. |
+
+A write whose outcome is unknown (`pending`) is never resent. Read the value
+back before doing anything else.
 
 ## routine
 
@@ -486,7 +548,20 @@ uv run pacifica-obd routine --module 7E0 --rid 0203 --sub 3 --confirm --json
 | `--sub N` | `1` | `1` start, `2` stop, `3` request results. |
 | `--data HEX` | — | Optional even-length hex payload. |
 | `--confirm` | off | **Required.** Without it the command exits `2`. |
+| `--unlock` | off | As for `write-did`, with the same key options. |
 | `--bus`, `--timeout-ms` | `can-c`, `100` | Bus and per-request timeout. |
+
+## seedkey-brute
+
+Offline helper: given `SEED:KEY` pairs you captured and a Python file with
+`algorithm(seed, secret) -> key`, try every secret of 1 to 4 bytes.
+
+```sh
+uv run pacifica-obd seedkey-brute --pair 1A2B:3C4D --pair 5E6F:7081 --algorithm algo.py
+```
+
+`--pair` is repeatable and `--width` (default `2`) is the secret width in bytes.
+The algorithm file is executed: only use one you wrote or have read.
 
 ## raw
 
@@ -497,7 +572,7 @@ the layer below python-OBD — the one the UDS commands are built on.
 uv run pacifica-obd raw ATI STI
 uv run pacifica-obd raw ATRV STPRS
 uv run pacifica-obd raw 22F190 --header 7E0 --protocol 6 --json
-uv run pacifica-obd raw 1003 --header 7E0 --protocol 6 --no-auto-format --json
+uv run pacifica-obd raw 1003 --header 7E0 --protocol 6 --no-auto-format --force --json
 uv run pacifica-obd raw "ATSH 7E0" 22F187 --allow-long --headers
 ```
 
@@ -506,7 +581,7 @@ quoted (or use `--header 7E0`).
 
 | Flag | Meaning |
 |---|---|
-| `--header HDR` | Set the CAN header first (`ATSH`, e.g. `7E0`). |
+| `--header ID` | Address a module first (`ATSH`, plus its known reply address), e.g. `7E0`. |
 | `--protocol N` | Try a protocol first (`ATTP`, **non-saving**, e.g. `6` = CAN 11-bit/500k) — unlike `ATSP`, which would persist to adapter EEPROM. |
 | `--headers` | Show response headers (`ATH1`). |
 | `--no-auto-format` | `ATCAF0` — raw CAN, no ISO-TP framing. **Needs `--force`.** |
@@ -520,13 +595,19 @@ quoted (or use `--header 7E0`).
 `raw` classifies every command **before opening the port**, using the same
 `pacifica_obd.raw_guard` rules as the web Raw console:
 
-- **read** — OBD `01/03/07/09/0A`; UDS `10` (sessions `01`/`03`), `19`, `22`,
-  `23`, `24`, `3E`; addressing/info AT commands. Sent as-is.
-- **confirm** — anything else that is not a known hazard. Needs `--confirm`.
+- **read** — OBD `01/02/03/07/09/0A`; UDS `10` (sessions `01`/`03`), `19`, `22`,
+  `23`, `24`, `3E`; a short list of addressing and information AT/ST commands.
+  Sent as-is.
+- **confirm** — anything else that is not a known hazard (including UDS `2A`).
+  Needs `--confirm`.
 - **deny** — `27`, `2E`, `31`, `2F`, `3D`, `34`–`37`, `11`, `14`, `28`, `85`,
-  OBD `04`, manual flow control (`ATFCSM/H/D`), resets and monitor modes,
-  protocol EEPROM writes, `ATCAF0`, `ATCEA`. Needs `--force`, and the reason is
-  printed either way.
+  including their suppress-reply forms and `10 02`/`10 82`; OBD `04`; manual
+  flow control; resets and monitor modes; anything that writes the adapter's
+  memory (`ATSP`, `ATPP`, `ATSD`, `STWBR`, `STSBR`, …); `ATCAF0`, `ATCEA`.
+  Needs `--force`, and the reason is printed.
+
+The web console and the terminal UI use the same tiers, but never send a
+deny-tier command. `GET /api/raw/allowlist` returns the exact lists.
 
 A refused command exits `2` **before** the adapter is opened, and the parser
 rejects a smuggled second command (`;`, a newline, a backtick). The CLI is the
@@ -563,7 +644,8 @@ uv run pacifica-obd history --limit 100 --json
 
 ## show
 
-Everything stored for one VIN: DTC rows and DID readings, newest first.
+Everything stored for one VIN: DTC rows and DID readings, newest first. Exits `1`
+if there is no database or nothing is stored for that VIN.
 
 ```sh
 uv run pacifica-obd show --vin <VIN>
@@ -581,109 +663,125 @@ uv run pacifica-obd vehicles --json
 
 ## tui
 
-An interactive Textual interface over the same helpers: live PIDs, readiness,
-freeze frame, VIN, module discovery, all-module DTCs and DID reads. Operations
-run on worker threads, and a lock guarantees a single owner of the adapter at a
-time — a second request is refused with a visible message instead of interleaving
-two conversations on one CAN bus.
+A terminal interface over the same shared layer: codes, live data, readiness,
+freeze frame, VIN, module scans, DID reads, capture, local history, the raw
+console and guarded writes. Press `?` or F1 for the keys.
 
 ```sh
 uv run pacifica-obd tui
+uv run pacifica-obd tui --port /dev/cu.usbserial-1420 --db ~/car.db
+uv run pacifica-obd tui --no-log
 ```
 
-Press ++ctrl+c++ (or quit from the UI) and the previous adapter protocol is
-restored before the port closes.
+Anything that changes the car or the adapter opens a dialog that starts on
+Cancel and shows the exact request; you type the module ID (for a key or write) or
+the exact raw command before it can be sent. Deny-tier raw commands are refused.
+Operations run one at a time: a second request while one is running is refused.
+On quit, the previous adapter protocol is restored.
 
 ## web
 
-A local web UI served from the same source tree. It is an **optional extra**:
-the CLI and TUI keep working without it. The default is **read-only**; the
-guarded write surface (`0x27` unlock, `2E` write, `31` routine) and the
-bring-your-own-key AI layer are opt-in.
+A local web UI. It is an **optional extra**; the CLI and terminal UI work without
+it.
 
 ```sh
 uv sync --extra web                     # installs fastapi + uvicorn + httpx
 uv run pacifica-obd web                 # http://127.0.0.1:8765 (read-only)
-uv run pacifica-obd web --port 9000
-uv run pacifica-obd web --demo          # synthetic adapter + a seeded database
+uv run pacifica-obd web --demo --open   # made-up car, no adapter needed
 uv run pacifica-obd web --token         # requires a bearer token; prints a #t=… URL
-uv run pacifica-obd web --open          # open a browser
 uv run pacifica-obd web --allow-writes  # enable the guarded write surface
-uv run --extra web pacifica-obd-web     # same server, standalone entry point
+uv run pacifica-obd-web                 # same server, standalone entry point
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--host HOST` | `127.0.0.1` | Bind address. Never `0.0.0.0` without `--allow-remote`. |
+| `--host HOST` | `127.0.0.1` | Bind address. Another address needs `--allow-remote`. |
 | `--port N` | `8765` | TCP port. |
-| `--token [TOKEN]` | off | Require `Authorization: Bearer …`. A bare flag generates one and prints a URL with the token in the **fragment** (never sent to the server or written to a log). |
-| `--demo` | off | Synthetic adapter + a seeded `pacifica.db` so the UI is explorable with no car. |
-| `--read-only` | **on** | The default. Removes every write route from the app. |
-| `--allow-writes` | off | Registers the guarded write surface: `0x27` unlock, `2E` write, `31` routine. Each still needs a typed confirmation and is audited. |
-| `--open` | off | Open the UI in a browser. |
+| `--serial-port PATH` | auto-detect | Adapter device. |
+| `--token [TOKEN]` | off | Require a bearer token. A bare flag generates one and prints a URL with it in the fragment, which browsers do not send to the server. |
+| `--demo` | off | Made-up car and data, in a temporary folder removed on exit. Your history, reports and settings are neither read nor changed. |
+| `--read-only` | **on** | The default: no write routes exist. |
+| `--allow-writes` | off | Adds `0x27` unlock, `2E` write and `31` routine. Each needs a typed confirmation and is audited (unless `--no-log`). |
 | `--allow-remote` | off | Permit a non-loopback bind (requires `--token`). |
+| `--open` | off | Open a browser. |
+| `--no-log`, `--db PATH` | — | As for the CLI. `--no-log` also stops AI usage and conversations being saved. |
 
-With the extra missing, the command prints an install hint and exits `1` instead
-of raising an import error:
+With the extra missing, the command prints an install hint and exits `1`.
 
-```text
-uv sync --extra web
-uv run --extra web pacifica-obd web
-```
+**Screens.** Dashboard, Live data, Modules & codes, Identifiers (DIDs), Security
+0x27, Writes, Assistant, Hybrid battery, Capture, Database, Reports, Raw console,
+Settings and Help. The everyday screens use plain words with the technical term
+beside them.
 
-Screens: Dashboard (`#/`), Live data (`#/live`), Modules & DTCs (`#/modules`),
-DIDs / module info (`#/dids`), Security 0x27 (`#/security`), Writes (`#/writes`),
-Assistant (`#/assistant`), Capture (`#/capture`), Database (`#/db`), Reports
-(`#/reports`), Raw console (`#/raw`), Settings (`#/settings`) and Help
-(`#/help`). It reaches parity with the CLI's read commands and adds gauges, a
-time-series chart with replay, a session comparison, CSV export and print-to-PDF
-reports.
+**Live data.** A stream that is not recording stops about 15 s after the last
+viewer leaves. A recording continues without a viewer, for at most four hours,
+and can be stopped from the Live screen. Asking to record when nothing could be
+saved (`--no-log`, or the database cannot be written) fails with
+`recording_unavailable`; turn saving off to only watch.
 
-The **Raw console** (`#/raw`) is the one screen that sends an arbitrary command,
-but it is **not unfiltered**: one bounded command per submit (hex bytes or a
-single `AT…` command; a second smuggled command is refused) is classified into
-three tiers before anything is sent — **read** (sent immediately: OBD modes
-`01 03 07 09 0A`, UDS `10 19 22 23 24 2A 3E`, and a conservative AT allowlist),
-**confirm** (write mode only, a single-use token plus a typed acknowledgement
-naming the exact bytes) and **deny** (never sent: mode `04`, UDS
-`27 2E 31 2F 3D 34 35 36 37 11 14 28 85`, and the reset/EEPROM/monitor AT
-families). Every send is audited. The classifier lives in
-`src/pacifica_obd/raw_guard.py` and the tier table is served to the UI by
-`GET /api/raw/allowlist`. The CLI's `raw` command is unchanged and remains the
-expert escape hatch.
+**Pre-trip verdict.** One of:
 
-The write surfaces are **structurally absent** unless `--allow-writes` is given:
-the routes are not registered, and a request to them returns `403 readonly`. In
-write mode each operation is two-phase (preview → typed confirm), single-use and
-audited. `0x27` holds one seed under a 30 s lease rather than re-reading it; the
-opt-in strict re-read is documented in [Web UI](web-ui.md).
+| Verdict | Meaning |
+|---|---|
+| Do not drive | An active fault in the airbag, brake or steering system, or an active engine misfire. |
+| Attention | Any other trouble code, or the check-engine light. |
+| Incomplete | Nothing bad found, but part of the check could not be read; the missing parts are listed. |
+| Ready | Everything was read and it is clean. |
 
-The AI layer is bring-your-own-key, has **no write capability** (a read-only tool
-registry with no write/reach path into `security` or `writes`), and needs no SDK.
-See [How to run the AI layer](web-ui.md#how-to-run--stage-2-security-writes-and-ai).
+Missing data never lowers a fault that was found. The verdict is computed from
+trouble codes by the tool, not by the AI. It does **not** cover tyres, brake wear,
+fluids, lights or anything no module monitors.
 
-The same rule as the CLI/TUI applies: one owner talks to the adapter at a time,
-and each request runs as a job on a single worker thread (a second bus operation
-while a stream is running is refused with `409 bus_busy`).
+**Raw console.** One command per send: read-tier commands go at once, confirm-tier
+commands need `--allow-writes` and a typed acknowledgement of the exact bytes, and
+deny-tier commands are never sent. A hex request goes to the module and bus
+chosen on the screen; the preview names them and the confirmation is bound to
+them.
 
-See [Web UI](web-ui.md) for the design, the API catalogue, and how to run it.
+**Writes.** Without `--allow-writes` the write routes are not registered and a
+request to one returns `403`. With it, each action is previewed and then
+confirmed by typing. The seed is held and the key is sent against it; no second
+seed is requested unless the strict re-read setting (in Settings, off by default) is
+on. The session is kept
+alive for up to 60 s. Unlock-then-write is experimental and not verified on a
+vehicle.
+
+**Requests.** Every `/api` request that changes something needs the
+`X-Pacifica-Request: 1` header and is refused with a foreign `Origin`. Every
+`/api` request is refused if the browser says it comes from another site, and,
+without `--allow-remote`, a request with a non-loopback `Host` is refused.
+Interactive API docs (`/api/docs`) are disabled; the schema is at
+`/api/openapi.json`.
+
+The AI assistant is bring-your-own-key and has **no write capability**. See
+[AI assistant setup](ai-setup.md). One owner talks to the adapter at a time: a
+second bus operation while a stream is running is refused with `409 bus_busy`.
+
+See [Web UI design record](web-ui.md) for the background.
 
 ## Storage and environment
 
 | Variable | Effect |
 |---|---|
-| `PACIFICA_OBD_HOME` | Directory for `pacifica.db` and `events.jsonl`. |
+| `PACIFICA_OBD_HOME` | Folder for `pacifica.db`, `events.jsonl`, dumps and AI settings. |
 | `PACIFICA_OBD_DB` | Explicit SQLite path. |
 | `PACIFICA_OBD_LOG` | Explicit JSONL log path. |
 | `PACIFICA_OBD_NO_LOG=1` | Disable persistence entirely. |
+| `PACIFICA_OBD_ECU_DB` | Optional external ECU database for `module-map`. |
 | `PACIFICA_OBD_WEB_TOKEN` | Bearer token for the web UI (same as `--token`). |
-| `PACIFICA_OBD_AI_PROVIDER` | Override the AI provider id (file values lose to the environment). |
-| `PACIFICA_OBD_AI_MODEL` / `PACIFICA_OBD_AI_BASE_URL` | Override the model / endpoint. |
-| `PACIFICA_OBD_AI_KEY_OPENAI` / `_ANTHROPIC` | Key override (wins over the 0600 `ai.json`). |
-| `PACIFICA_OBD_AI_OFFLINE=1` | Force the deterministic offline provider (tests/demos). |
+| `PACIFICA_OBD_AI_*` | AI provider, model, endpoint and keys; see [AI setup](ai-setup.md#environment-variables). |
 
-`--db PATH` and `--no-log` override the corresponding variables for one run. See
-[Storage model](technical.md#storage-model) for the tables and retention story.
+`--db PATH` and `--no-log` override the corresponding variables for one run. The
+data folder is private to your user (`0700`) and the database, log, reports and
+salt files are `0600`; a report written to your own `--out` is `0600` too.
+
+!!! warning "Tokens logged by older versions"
+
+    Earlier versions could record a web `--token` value in `pacifica.db` and
+    `events.jsonl`. Stored rows are not rewritten. Delete them yourself and do
+    not reuse that token.
+
+See [Storage model](technical.md#storage-model) for the tables.
 
 !!! tip "Isolate experiments"
 

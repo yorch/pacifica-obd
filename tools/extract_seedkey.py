@@ -168,7 +168,8 @@ _TOKEN_RE = re.compile(r"""
     | (?P<chr>'(?:\\.|[^'\\])')
     | (?P<num>0[xX][0-9a-fA-F]+[uUlL]*|\d[\d.]*[eE]?[+-]?\d*[fFdDmM]?[uUlL]*)
     | (?P<ident>@?[A-Za-z_][A-Za-z0-9_]*)
-    | (?P<op><<=|>>=|\+\+|--|>>|<<|&&|\|\||==|!=|<=|>=|\+=|-=|\*=|/=|%=|&=|\|=|\^=|::|[{}()\[\];,:?.!<>=+\-*/%&|^~])
+    | (?P<op><<=|>>=|\+\+|--|>>|<<|&&|\|\||==|!=|<=|>=|\+=|-=|\*=|/=|%=|&=|\|=|\^=|::|"""
+      r"""[{}()\[\];,:?.!<>=+\-*/%&|^~])
     | (?P<ws>\s+)
     | (?P<other>.)
 """, re.X | re.S)
@@ -811,7 +812,7 @@ def find_dispatcher(src: str, map_info, class_name: str):
     """Locate the CalculateKey() dispatcher, whatever it is called locally."""
     names = ["CalculateKey"]
     if map_info:
-        for orig, obf, sig in map_info["methods"]:
+        for orig, obf, _sig in map_info["methods"]:
             if orig == "CalculateKey":
                 names.append(obf.lstrip("@"))
     md = parse_method_body(src, names, class_name)
@@ -823,7 +824,7 @@ def parse_class(src: str, class_name: str = "ad") -> ParsedClass:
     """Parse the top-level ``class class_name`` out of a decompiled file."""
     toks = tokenize(src)
     idx = None
-    for i, (kind, val) in enumerate(toks):
+    for i, (_kind, val) in enumerate(toks):
         if val in ("class", "struct") and i + 1 < len(toks) \
                 and toks[i + 1][1].lstrip("@") == class_name:
             idx = i

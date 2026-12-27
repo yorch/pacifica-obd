@@ -8,6 +8,18 @@ Sections §7/§8 and §9.1–§9.4 remain
 the design record. Nothing here changes the protocol layer or the safety rules in
 `AGENTS.md`.
 
+**This is a design record, not current API documentation** — it describes the UI
+as it was built and reviewed, in several passes over time. Where the shipped
+behaviour later changed, a note next to the affected text says so; the most
+notable is that deep-link query parameters (`?auto=…`, `?start=1`, `?confirm=1`,
+`?collect=1`) used to run an action on page load and now only prefill a field —
+see the note before the §9.2 screenshot recipe. For the current API and screen
+behaviour, read [`usage.md`](usage.md#web) and query the running server's
+`/api/openapi.json`; for the browser test that exercises these screens today,
+see [`tests/browser/smoke.js`](../tests/browser/smoke.js) (`node
+tests/browser/smoke.js`, needs Playwright with Chromium installed; about 50 s;
+`PORT` overrides its default `8811`).
+
 ## 0. Scope
 
 Add two things to `pacifica-obd`:
@@ -432,7 +444,10 @@ SYSTEM
 ```
 
 A persistent top bar shows: **connection state** (port + protocol + bus, with a
-Connect/Disconnect control and a selectable bus), a **Read-only** toggle, an
+Connect/Disconnect control and a selectable bus), a safety-posture indicator
+(this was drafted as a toggle; since `--allow-writes` is a server-start flag,
+not something a running page can flip, the top bar shows the current posture —
+read-only or write-enabled — rather than a control, per `static/js/app.js`), an
 **adapter-lock** indicator when an operation holds the bus, and a global **Stop**
 button that cancels the current job. This mirrors the TUI's status line and
 "Stop" binding.
@@ -453,7 +468,9 @@ button that cancels the current job. This mirrors the TUI's status line and
   - Recent sessions list (last 5) linking into Reports/Database.
 - **Endpoints:** `GET /api/status`, `POST /api/obd/scan`, `POST /api/uds/dtc-all`,
   `POST /api/uds/modules`, `GET /api/obd/readiness`, `GET /api/db/sessions?limit=5`,
-  `POST /api/pretrip` (the composite job).
+  `POST /api/pretrip/verdict` (the composite job; shipped as a bus-free judging
+  endpoint, not `POST /api/pretrip` as drafted here — it takes the earlier
+  reads' JSON and does no adapter I/O itself).
 - **States:**
   - *Empty (no adapter):* a big card explaining "vLinker FS not detected" with
     the `ports` list and a **Demo mode** button that seeds synthetic data so the
@@ -517,8 +534,10 @@ button that cancels the current job. This mirrors the TUI's status line and
   - **Module map** view (offline, no adapter) from `pacifica_data` + an optional
     external ECU DB.
 - **Endpoints:** `POST /api/uds/modules`, `POST /api/uds/dtc-all`,
-  `GET /api/uds/module-map`, `GET /api/obd/dtc`,
-  `POST /api/obd/dtc/clear` (+ confirm), `GET /api/db/dtcs`.
+  `GET /api/uds/module-map`, `GET /api/obd/dtc`, `GET /api/db/dtcs`.
+  (`POST /api/obd/dtc/clear` was drafted here; it does not exist —
+  `routes/obd.py` deliberately has no clear route, so clearing stays a CLI/TUI
+  action.)
 - **States:**
   - *Empty:* "No modules responded." + the CLI's diagnostic hint (ignition on?
     bus correct? SGW?).
@@ -800,18 +819,29 @@ stays `false` and each DID still wants a hand check in the Raw console.
   | **confirm** | write mode + a single-use token + a typed acknowledgement equal to the exact bytes | any other service id, and any other `AT…` command |
   | **deny** | never, in any mode | OBD `04`; UDS `27 2E 31 2F 3D 34 35 36 37 11 14 28 85`; AT `ATFCSM*/ATFCSH*/ATFCSD*`, `ATZ ATWS ATRST ATMA ATWM* ATSW* ATPPS* ATSP*` |
 
+  **Updated since this was written:** the table above is this stage's snapshot.
+  As of the current `raw_guard.py`, `ATCAF0` and `ATCEA` are **deny**-tier (not
+  read), not read-tier-with-a-mitigation — the fix described in the next bullet
+  was superseded by denying the command outright. UDS `0x2A` is **confirm**-tier,
+  not read: it can start a periodic transmission, so it is treated as a write-ish
+  risk. `GET /api/raw/allowlist` and [`usage.md`](usage.md#the-tier-guard) give
+  the current lists.
+
   A deny carries the reason and, where one exists, a pointer to the screen that
   *does* expose the operation (Security `0x27`, Guarded writes). The parser is
   reject-first: a command containing `\r`, `\n`, `;` or a backtick, that is longer
   than 64 characters, or that is not exactly one hex request or one `AT…` command
   (a smuggled second command — `ATI 22F190`, `22F190;2E`, `ATI\r\n2E F1 90`) is
   refused outright.
-- **Two bypasses closed after adversarial review.** `ATCAF0` is read-tier, but
-  with auto-formatting off the adapter sends the hex bytes literally, so the first
-  data byte becomes the ISO-TP PCI and `0104000000000000` would deliver service
-  `04` (clear DTCs) while classifying as a mode-01 read: every hex request
-  re-asserts `ATCAF1` first and refuses if the adapter does not confirm it. The
-  `ATWM`/`ATSW`/`ATPPS` deny families are matched as prefixes, so the
+- **Two bypasses closed after adversarial review, at the time this was written.**
+  `ATCAF0` was read-tier, but with auto-formatting off the adapter sends the hex
+  bytes literally, so the first data byte becomes the ISO-TP PCI and
+  `0104000000000000` would deliver service `04` (clear DTCs) while classifying as
+  a mode-01 read: every hex request re-asserted `ATCAF1` first and refused if the
+  adapter did not confirm it. (As the note above says, `ATCAF0` denies outright
+  now, which removes the need for that mitigation on this command specifically —
+  the re-assert-`ATCAF1`-per-request behaviour for other commands is unaffected.)
+  The `ATWM`/`ATSW`/`ATPPS` deny families are matched as prefixes, so the
   argument-bearing ELM forms (`ATWM112233`) cannot slip to the confirm tier.
 - **Key interactions:** a command input with a tier badge that updates as you
   type (read = neutral, confirm = amber, deny = red with the reason and a pointer
@@ -820,9 +850,14 @@ stays `false` and each DID still wants a hand check in the Raw console.
 - **Endpoints:** `POST /api/raw` (read tier sends; confirm tier previews and mints
   a token; deny is a 4xx), `POST /api/raw/confirm` (token + typed ack only),
   `GET /api/raw/allowlist` (the tiers as data; `?command=` also classifies).
+- **Target binding (added later):** a hex request must name its `module` and
+  `bus`. The adapter is aimed there just before the bytes go out, whatever was
+  selected earlier, and a confirm token is bound to that target, so the command
+  goes to the module shown in the preview. AT and ST commands go to the adapter.
 - **States:** *Read-only* (confirm refused while reads still work); *Refused* with
   the reason for a deny; *Confirmed* via the modal; *Loading/Error* per command.
-- The CLI's `raw` command is **unchanged** — it stays the expert escape hatch.
+- **Changed since:** the CLI's `raw` command uses the same classifier; it stays
+  the expert escape hatch (`--confirm` for the confirm tier, `--force` for deny).
 
 ### 3.15 Help — `#/help`
 
@@ -895,7 +930,7 @@ Legend: **R** = read-only, **W** = write/guarded, **S** = streaming.
 | POST | `/api/vin` | `vin` | mode 09 02 with UDS F190 fallback |
 | GET | `/api/status` | TUI status line | current bus, protocol, lock holder |
 | POST | `/api/bus` | TUI bus selector | `{bus:"can-c"|"can-ihs"|"both"}` |
-| POST | `/api/raw` | `raw` | `{command, timeout_ms?}` — one bounded command, classified into read/confirm/deny (§3.14). Read tier sends; confirm tier previews and returns a `confirm_token`; deny is a 4xx. `GET /api/raw/allowlist` returns the tiers as data; `POST /api/raw/confirm` sends a reviewed confirm-tier command |
+| POST | `/api/raw` | `raw` | `{command, module, bus, timeout_ms?}` (`module` and `bus` for hex requests) — one bounded command, classified into read/confirm/deny (§3.14). Read tier sends; confirm tier previews and returns a `confirm_token`; deny is a 4xx. `GET /api/raw/allowlist` returns the tiers as data; `POST /api/raw/confirm` sends a reviewed confirm-tier command |
 
 **Generic OBD-II**
 
@@ -948,7 +983,7 @@ Legend: **R** = read-only, **W** = write/guarded, **S** = streaming.
 | POST | `/api/writes/write-did/confirm` | `write-did` (**W**) |
 | POST | `/api/writes/routine` | `routine` preview → `confirm_token` |
 | POST | `/api/writes/routine/confirm` | `routine` (**W**) |
-| POST | `/api/seedkey/brute` | `seedkey-brute` (offline; see §4.6) |
+| POST | `/api/seedkey/brute` | `seedkey-brute` (offline; see §4.6) — **not built**: §9.4 settled on CLI-only, so this route does not exist |
 
 **Live streaming** (**S**)
 
@@ -1103,9 +1138,12 @@ double submit, a stale tab, an XSS or a malicious page on localhost. Mechanics:
 
 1. **Read-only is the default state of the write surface.** The web server
    starts with writes **disabled**; `--read-only` forces it off permanently.
-   Enabling writes is an explicit action in Settings, and the UI then shows a
-   persistent amber banner ("Write mode — the SGW may still refuse; changes are
-   not reversible by this tool").
+   **Updated since this was written:** writes are enabled only by starting the
+   server with `--allow-writes` — a server-start flag, not a Settings toggle
+   the running server can act on, and not patchable through `PUT /api/settings`
+   (`web/routes/settings.py` deliberately excludes it). With `--allow-writes`
+   the UI shows a persistent amber banner ("Write mode — the SGW may still
+   refuse; changes are not reversible by this tool").
 2. **Two-phase with a single-use confirm token.** Any write is:
    - `POST .../preview` → the server does the *read* half (address the module,
      enter the session, read the current value if it can) and returns a preview
@@ -1123,25 +1161,34 @@ double submit, a stale tab, an XSS or a malicious page on localhost. Mechanics:
    exact wire bytes and requires typing the **module ID** (e.g. `7E0`) to enable
    the button. This makes an accidental confirm in a browser practically
    impossible, and mirrors the "type to confirm" pattern AlfaOBD/FORScan use.
-4. **Seed re-read for `0x27`.** The unlock call re-reads the seed and compares it
-   to the hash captured at preview time; a mismatch aborts with no key sent —
-   the exact behaviour of the TUI's `_do_security_send_key` (`reviewed_key`
-   returns `None` on a changed seed).
+4. **Seed handling for `0x27` — changed since this was written.** The default
+   here is now **not** a re-read: one seed is requested and held under a lease for
+   up to 60 s (`security.SecurityLeaseStore` with `HOLD_LIMIT_S`), the diagnostic
+   session is kept alive, and the key is sent against that held seed. Re-reading
+   by default was dropped because some ECUs count every `27 <level>` request as an
+   attempt. The `strict_seed_reread` server setting (off by default; changed in
+   Settings, never per request) reads the seed again before sending, and a changed
+   seed then aborts with no key sent. See
+   [§9.2](#92-where-they-disagreed-and-how-this-document-resolved-it) and
+   `web/routes/security.py`.
 5. **Serialized by the bus worker.** Even a double-submitted confirm cannot
    produce two concurrent bus conversations: the worker owns the adapter and
    runs one job at a time. A second job queues (or is rejected with 409
    `bus_busy`, per the TUI's "second request is refused" behaviour).
-6. **Method + origin checks.** Writes require `POST` with a JSON body and a
-   custom header (`X-Pacifica-Request: 1`); the server rejects cross-origin
-   writes (no permissive CORS; `allow_origins` is the local origin only). This
-   blocks the classic "malicious page POSTs to localhost" pattern.
+6. **Method + origin checks.** As built, `app.py`'s `_refusal()` requires the
+   header `X-Pacifica-Request: 1` on every `/api` request that is not `GET`,
+   `HEAD` or `OPTIONS`, and refuses such a request if it carries a foreign
+   `Origin`. On every `/api` request, `GET`s included, it also refuses a
+   `Sec-Fetch-Site` other than `same-origin` or `none`. Unless `--allow-remote`
+   is set, every request must have a loopback `Host`. There is no CORS.
 7. **Audit trail.** Every preview and every send is written to `events`
    (`kind: "write-preview"` / `"write-send"`) with the module, service bytes, and
    outcome — **never** the key material itself. The TUI already logs a write
    warning; the web UI records who-what-when in the same store.
-8. **`raw` is extra-guarded.** Because `raw` can send any service, its preview
-   shows each command, warns when `--no-flow-control`/`--no-auto-format` would
-   alter the adapter's framed mode, and requires the same typed confirmation.
+8. **`raw` is extra-guarded.** As built, a confirm-tier command is previewed
+   with the exact bytes and, for a hex request, the module and bus. The token is
+   bound to the bytes, that target and the adapter connection, and confirming
+   means typing the exact bytes (§3.14).
 
 ### 4.6 Auth + bind
 
@@ -1155,24 +1202,27 @@ double submit, a stale tab, an XSS or a malicious page on localhost. Mechanics:
   `Authorization: Bearer …` on every `/api` call. (A `?token=` query string
   *would* leak into access logs, `Referer` headers, and shell history; the
   fragment avoids all three.)
-- **Host + Origin validation (DNS-rebinding and CSRF defence).** Because
-  `localhost` is reachable from any web page, the server:
-  - accepts only `Host: 127.0.0.1:*` / `localhost:*` (rejects a foreign Host,
-    which is what rebinding needs) unless `--allow-remote` is set;
-  - validates `Origin` on every non-`GET`/`HEAD` request and rejects a
-    cross-origin one with 403;
-  - requires the `Authorization` header for writes, so a cross-site form post
-    (which cannot set a custom header) cannot authenticate.
+- **Request checks (DNS-rebinding and CSRF defence).** Because `localhost` is
+  reachable from any web page, the server:
+  - accepts only a loopback `Host` (`127.0.0.1`, `localhost`, `::1`) unless
+    `--allow-remote` is set;
+  - refuses an `/api` request, `GET`s included, whose `Sec-Fetch-Site` is not
+    `same-origin` or `none`;
+  - refuses a foreign `Origin` on any `/api` request that is not `GET`, `HEAD`
+    or `OPTIONS`;
+  - requires `X-Pacifica-Request: 1` on those same requests, whether or not a
+    token is in use.
 - **No CORS middleware at all.** The app is same-origin only. A permissive
   "dev" CORS would make the write surface reachable from any page.
 - **CSP:** `default-src 'self'; img-src 'self' data:; connect-src 'self';
   frame-ancestors 'none'; base-uri 'none'; form-action 'none'`. Besides
   hardening, `img-src 'self'` blocks the classic image-URL exfiltration channel
   for AI output (§5.8).
-- **No cookies, no server session.** Auth is a header; there is no CSRF surface
-  to protect beyond the Origin check.
-- **Optional `--allow-remote`** flips the bind and *requires* a token;
-  documented as "only on a trusted network".
+- **No cookies, no server session.** Auth is a header. A token, when set, is
+  required on every `/api` request except fetching an already generated report
+  by its unguessable id.
+- **Optional `--allow-remote`** permits a non-loopback `--host` and *requires* a
+  token; documented as "only on a trusted network".
 
 ### 4.7 Adapter serialization under async (the pitfall)
 
@@ -1402,6 +1452,16 @@ Tools are declared as JSON Schema and dispatched **server-side by name**; the
 model can never choose an HTTP route. Every tool result is wrapped as
 `{"untrusted": true, "source": "vehicle-bus" | "local-db", "data": …}` (§5.8).
 The dispatcher holds no reference to any write service.
+
+**Updated since this was written:** the table below lists the tools drafted at
+this stage; `web/ai/tools.py` now registers 22 (the ones below, plus
+`read_module_dtcs`, `get_module_identification`, `get_module_map`,
+`list_dataset_modules`, `get_dataset_dids`, `explain_dtc_code`,
+`get_vehicle_context`, `list_sessions`, `get_session`, `get_samples`,
+`get_sample_series`, `compare_sessions`, `build_report` and `search_db`). The
+registry is still the allowlist: a test fails on a tool outside it, and no tool
+can reach the `security`, `writes` or `raw` paths. `build_report` writes files in
+the local data directory.
 
 | Tool | Args (JSON Schema) | Returns | Underlying call |
 |---|---|---|---|
@@ -1643,7 +1703,11 @@ web tests.
 - Snapshot the JSON shapes (`to_jsonable`) so the CLI's `--json` and the API
   stay in agreement where they overlap.
 
-**AI adapter (`tests/test_ai_adapter.py`, standalone):**
+**AI adapter** (drafted here as `tests/test_ai_adapter.py`; shipped across
+`tests/test_ai_providers.py`, `tests/test_ai_conversation.py`,
+`tests/test_ai_layer.py`, `tests/test_ai_redaction.py` and the others under
+`tests/test_ai_*.py` — no single file of that name exists, but every assertion
+below is covered somewhere in that group):
 - `FakeProvider` replays scripted events; assert the chat loop:
   - streams tokens in order and terminates on `Done`;
   - dispatches a tool call, feeds the result back, and continues;
@@ -1660,9 +1724,10 @@ web tests.
   instructions` must be escaped so it cannot close the fence; assert the
   sanitised output and that the heuristic flagged it.
 
-**Service layer (`tests/test_service.py`):** the extracted operations behave
-identically to the CLI paths they replace (feed the same synthetic frames the
-existing tests use; assert the same records).
+**Service layer** (drafted here as `tests/test_service.py`; shipped as
+`tests/test_web_service.py`): the extracted operations behave identically to
+the CLI paths they replace (feed the same synthetic frames the existing tests
+use; assert the same records).
 
 ### 6.2 Smoke-testing the UI in a browser
 
@@ -1675,10 +1740,14 @@ existing tests use; assert the same records).
   screen, switch light/dark, resize to mobile, keyboard-only navigation, print a
   report, trigger the empty state by pointing `PACIFICA_OBD_HOME` at an empty
   dir, and trigger the error state by running with no adapter.
-- An **optional** `tests/test_web_ui_smoke.py` using Playwright (a dev-only dep,
-  clearly optional) that: starts the server in demo mode, asserts every screen
-  renders without console errors, exercises the live chart with the seeded
-  series, and runs one AI turn against `FakeProvider`.
+- **Built, as `tests/browser/smoke.js`** (Node + Playwright, not the
+  `tests/test_web_ui_smoke.py`/pytest shape drafted here): starts the server in
+  demo mode, visits every screen, and checks the things a static test cannot —
+  console errors, keyboard focus, layout at two widths and both themes, a
+  stream that actually stops, a report that actually opens. Run it with
+  `node tests/browser/smoke.js` (needs Playwright with Chromium installed;
+  `PORT` overrides its default `8811`; about 50 s). `.github/workflows/ci.yml`
+  runs it on every pull request.
 - A `GET /api/health` + `GET /` assertion is the minimum CI smoke test (no
   browser): start uvicorn on an ephemeral port, curl both, stop.
 
@@ -2093,15 +2162,19 @@ shot() { "$CHROME" --headless=new --disable-gpu --hide-scrollbars \
 shot dashboard    'http://127.0.0.1:8781/#/'
 shot live_gauges  'http://127.0.0.1:8781/#/live?display=gauges&replay=<session>'
 shot live_chart   'http://127.0.0.1:8781/#/live?display=chart&replay=<session>'
-shot modules      'http://127.0.0.1:8781/#/modules?auto=1'
+shot modules      'http://127.0.0.1:8781/#/modules?bus=can-c'
 shot db           'http://127.0.0.1:8781/#/db?table=dtcs'
 ```
 
-`replay=<session>` is a real deep link: it loads that session's stored samples
-into the chart *and* the instruments (the seeded session id is the row in
-`samples`). `auto=1` on `#/modules` runs discovery + DTCs + identification on
-load. Both exist for linking/sharing, and they make screenshots deterministic
-(the live stream is real-time, so a virtual-time screenshot would catch it idle).
+**Updated since this was written.** `replay=<session>` still works and is still
+the only deep link that loads data on its own: it shows that session's stored
+samples in place of the live stream (a read, not an action). Every other query
+parameter shown in this section and below (`auto=`, `start=1`, `sweep=`, `ask=`,
+`confirm=1`, `collect=1`) now only **prefills a field or picker** — a bus, a
+module, a message box — and never sends a request, starts a scan or opens a
+confirmation by itself (owner decision D14). `#/modules?auto=1` above is kept as
+a historical screenshot recipe; today it does nothing beyond `#/modules` and a
+screenshot taken this way shows the empty form, not a completed scan.
 
 ### Manual checklist
 
@@ -2373,21 +2446,25 @@ CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 shot() { "$CHROME" --headless=new --disable-gpu --hide-scrollbars \
   --virtual-time-budget=8000 --window-size=1440,1100 --screenshot="$1.png" "$2"; }
 
-shot security_explain 'http://127.0.0.1:8781/#/security?module=747&variant=&auto=explain'
-shot security_preview 'http://127.0.0.1:8781/#/security?module=744&variant=64&auto=preview'
-shot writes_preview   'http://127.0.0.1:8781/#/writes?module=744&did=F190&data=01&auto=1'
-shot writes_confirm   'http://127.0.0.1:8781/#/writes?module=744&did=F190&data=01&auto=1&confirm=1'
-shot assistant        'http://127.0.0.1:8781/#/assistant?ask=Explain%20the%20codes%20on%20this%20car&task=diagnose&collect=1'
+shot security_explain 'http://127.0.0.1:8781/#/security?module=747&variant='
+shot security_preview 'http://127.0.0.1:8781/#/security?module=744&variant=64'
+shot writes_preview   'http://127.0.0.1:8781/#/writes?module=744&did=F190&data=01'
+shot writes_confirm   'http://127.0.0.1:8781/#/writes?module=744&did=F190&data=01'
+shot assistant        'http://127.0.0.1:8781/#/assistant?ask=Explain%20the%20codes%20on%20this%20car&task=diagnose'
 shot ai_settings      'http://127.0.0.1:8781/#/settings'
 ```
 
-`auto=explain` runs the offline explanation on load, so the ambiguous refusal (and
-its candidate list) is deterministic; `confirm=1` opens the typed-confirm modal;
-`ask=` sends a question on load. The live assistant uses SSE (`POST /api/ai/chat`);
-headless Chrome does not pump a streaming response body under
-`--virtual-time-budget`, so the screenshot uses the same engine through its
-`collect=1` drain (a JSON response) — the streaming path itself is exercised by
-`tests/test_web_ai_api.py` and by `curl -N` (see the test file).
+**Updated since this was written.** `auto=explain`, `auto=preview`, `auto=1`,
+`confirm=1` and `collect=1` no longer run anything on load: the Security and
+Writes screens only prefill `module`/`variant`/`did`/`data` from the query
+string, and the person still presses Explain, Preview or Send, and still types
+the confirmation. `ask=` fills the assistant's message box but does not send it.
+This was changed deliberately (owner decision D14: a link may prefill a field,
+never execute a seed request, a write preview, a scan or an AI prompt), so a
+link someone else sent cannot act on their behalf. A current screenshot
+recipe therefore needs a real browser driver (see
+[How to run — stage 3](#how-to-run--stage-3-raw-console) and
+`tests/browser/smoke.js`) to press the buttons the query string used to press.
 
 ### Adversarial review (stage 2)
 
@@ -2693,8 +2770,11 @@ The nine PNGs live in `web_shots_design/` (`dashboard-dark`, `live-chart-dark`,
 Notes for reproducing: the demo database is seeded on first start, so the replay
 routes (`?replay=2`) have samples without a live adapter. A live SSE stream is
 **not** pumped under `--virtual-time-budget`, which is why the chart shots replay
-a stored session instead of starting a recording — and why the assistant has a
-`?collect=1` non-streaming drain. `?theme=light|dark|system` pins the theme for
+a stored session instead of starting a recording. **Updated since this was
+written:** the assistant's non-streaming drain was reachable as `?collect=1` at
+the time; it is no longer a deep link (see the note above §9.2's screenshot
+block) — a current repro presses "Send" in a real browser instead.
+`?theme=light|dark|system` pins the theme for
 one session without persisting it. Headless Chrome cannot lay out a window
 narrower than ~500 CSS px on macOS (a 414-wide capture is a *crop* of a ~500px
 layout), so the narrow layout was checked at 520×1000 and 820×1000; those two
@@ -2788,12 +2868,11 @@ A second pass reviewed the components against the direction and found:
 
 ## 6. What was deliberately left alone
 
-- `views/reports.js` calls `rawResponse(...)` in `save()` without importing it
-  (a pre-existing `ReferenceError` caught by its own `try/catch`, so the download
-  degrades to a toast), and `views/modules.js` renders the offline module map into
-  a `mapHolder` that is never mounted, so "Load map" fetches and shows nothing.
-  Both are functional bugs, not design ones, so they were left for the owner
-  rather than smuggled into this pass.
+- `views/reports.js` calling `rawResponse(...)` without importing it, and
+  `views/modules.js` rendering the offline module map into an unmounted holder,
+  were both functional bugs, not design ones, and were correctly left for the
+  owner instead of being smuggled into this pass. **Both are now fixed** (the
+  import is present; the map renders where "Load map" shows it).
 - The `/settings` AI-key `<input type="password">` is not inside a `<form>`, which
   makes Chrome log one informational `[DOM] Password field is not contained in a
   form` message on that route. It is a notice, not an error, and wrapping it in a
@@ -2805,8 +2884,10 @@ A second pass reviewed the components against the direction and found:
   `0x22` only, its DID map ships `verified: false` until the owner supplies an
   identifier, and the guided battery test is a roadmap item (no routine id was
   recovered). The other 13 routes are unchanged.
-- The pre-existing `?auto=…`, `?replay=…`, `?start=1` deep links and the
-  `?collect=1` screenshot drain are unchanged.
+- The pre-existing `?auto=…`/`?start=1`/`?collect=1` deep links and screenshot
+  drain described here were later changed to prefill-only; `?replay=…` is the
+  one that still loads data on its own. See the note above §9.2's screenshot
+  block for what changed and why.
 
 ---
 
@@ -2825,8 +2906,9 @@ Scope and invariants, unchanged:
   `tests/test_design_consistency.py`.
 - `dom.js` / `api.js` / `stream.js` / `router.js` contracts are untouched, as are
   every element id the JS reads, the read-only/writes posture logic, the
-  raw-console tiers, the typed-confirm semantics and the `?auto=…`/`?replay=…`/
-  `?start=1`/`?collect=1` deep links.
+  raw-console tiers and the typed-confirm semantics. The `?auto=…`/`?start=1`/
+  `?collect=1` deep links named here were later changed to prefill-only (see the
+  note above §9.2's screenshot block); `?replay=…` still loads data on its own.
 - `views/raw.js`, `views/reports.js` and `views/modules.js` received
   consistency-only edits that keep their behaviour.
 - Build-free is preserved: vanilla ES modules, hand-written CSS, the vendored

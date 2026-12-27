@@ -17,6 +17,10 @@
   flag is checked immediately before transmit, and the outcome is written to the
   ``events`` table with the exact bytes.
 
+A hex request names its **target** (module and bus). The adapter is aimed at it in the
+same job, right before the bytes go out, and the confirm token is bound to it: which
+module an earlier read, a scan or a raw ``ATSH`` left selected never matters.
+
 Two bypasses were closed after adversarial review (see ``tests/test_web_raw.py``):
 
 * **Framing.** ``ATCAF0`` is refused outright: with auto-formatting off the
@@ -32,10 +36,18 @@ Two bypasses were closed after adversarial review (see ``tests/test_web_raw.py``
 
 from __future__ import annotations
 
+import asyncio
+from typing import Callable
+
 from fastapi import APIRouter, Request
 
-from pacifica_obd import raw_guard
-from pacifica_obd.adapter import AdapterError
+from pacifica_obd import pacifica_data, raw_guard
+from pacifica_obd.adapter import (
+    AdapterError,
+    address_module,
+    configure_bus,
+    reset_flow_control,
+)
 from pacifica_obd.uds import collect_frames, messages_from_frames, parse_uds_frame
 from pacifica_obd.web import audit, deps, errors, service
 from pacifica_obd.web.confirm import ConfirmError, ConfirmTokenStore
@@ -43,10 +55,12 @@ from pacifica_obd.web.schemas import RawCommandRequest, RawConfirmRequest
 
 router = APIRouter()
 
-RAW_WARNING = (
-    "The exact bytes go to the adapter and can change its state (headers, "
-    "filters, protocol framing). This tool cannot undo that."
-)
+RAW_WARNING = {
+    "hex": "The exact bytes go to the module named here and may change it. This tool cannot "
+           "undo that.",
+    "at": "The exact bytes go to the adapter and can change its state (headers, "
+          "filters, protocol framing). This tool cannot undo that.",
+}
 
 
 def _store(request: Request) -> ConfirmTokenStore:
@@ -72,6 +86,10 @@ def _acknowledged(lines) -> bool:
     return all(text in {"OK", "OK."} for text in seen)
 
 
+def _stale(exc: ConfirmError) -> errors.ApiError:
+    return errors.ApiError("confirm_stale", "confirm", str(exc), status=exc.status)
+
+
 def _refused(decision: raw_guard.Decision) -> errors.ApiError:
     return errors.ApiError(
         "raw_refused", "refused", decision.reason, http_status=403,
@@ -81,29 +99,33 @@ def _refused(decision: raw_guard.Decision) -> errors.ApiError:
     )
 
 
-def _audit_refusal(request: Request, decision: raw_guard.Decision,
-                   *, outcome: str) -> dict:
+async def _audit_refusal(request: Request, decision: raw_guard.Decision, outcome: str) -> None:
     """Record a refused raw command, so the trail covers attempts, not just sends.
 
-    Best-effort like every other audit path (a store failure must never change the
-    response), and it never touches the adapter: this is for the commands that are
-    refused *before* a job is submitted.
+    Best-effort like every other audit path, and it never touches the adapter: this
+    is for the commands that are refused *before* a job is submitted. The worker's own
+    store belongs to the worker thread, so this opens one of its own and closes it.
     """
-    try:
-        worker = getattr(request.app.state, "worker", None)
-        factory = getattr(worker, "store_factory", None)
-        store = factory() if callable(factory) else None
+    factory = deps.get_worker(request).store_factory
+
+    def write() -> None:
+        store = factory() if factory else None
         if store is None:
-            return {"stored": False}
-        session_id = store.start_session("raw-refused", {"command": decision.command})
-        result = audit.record(store, session_id, "raw-refused", decision.command,
-                             {"command": decision.command, "tier": decision.tier,
-                              "service": decision.service, "sent": False,
-                              "outcome": outcome, "reason": decision.reason[:200]})
-        store.finish_session(session_id, "refused")
-        return result
+            return
+        try:
+            session_id = store.start_session("raw-refused", {"command": decision.command})
+            audit.record(store, session_id, "raw-refused", decision.command,
+                         {"command": decision.command, "tier": decision.tier,
+                          "service": decision.service, "sent": False,
+                          "outcome": outcome, "reason": decision.reason[:200]})
+            store.finish_session(session_id, "refused")
+        finally:
+            store.close()
+
+    try:
+        await asyncio.to_thread(write)
     except Exception:  # noqa: BLE001 - auditing must never break a refusal path
-        return {"stored": False}
+        pass
 
 
 def _parse_lines(lines) -> tuple[str | None, str | None, list[dict]]:
@@ -118,40 +140,100 @@ def _parse_lines(lines) -> tuple[str | None, str | None, list[dict]]:
     return response_id, uds_hex, frames
 
 
-def _result(decision: raw_guard.Decision, lines, *, sent: bool) -> dict:
+def _target(decision: raw_guard.Decision, body: RawCommandRequest) -> dict:
+    """``{module, bus}`` a hex request goes to; both None for the adapter itself."""
+    if decision.kind != "hex":
+        return {"module": None, "bus": None}
+    if body.module in (None, ""):
+        raise errors.validation("choose the module this request goes to, such as 7E0",
+                                code="raw_target_required")
+    return {"module": "%03X" % deps.parse_can_id(body.module), "bus": body.bus}
+
+
+def _named(target: dict) -> dict:
+    row = pacifica_data.module_row(target["module"]) if target["module"] else None
+    return {**target, "module_name": (row or {}).get("name")}
+
+
+def _result(decision: raw_guard.Decision, target: dict, lines) -> dict:
     response_id, uds_hex, frames = _parse_lines(lines)
     return {
-        "tier": decision.tier,
-        "command": decision.command,
-        "kind": decision.kind,
-        "service": decision.service,
-        "reason": decision.reason,
-        "note": decision.note,
-        "pointer": decision.pointer,
+        **{key: getattr(decision, key) for key in (
+            "tier", "command", "kind", "service", "reason", "note", "pointer")},
+        **_named(target),
         "lines": [str(line) for line in lines],
         "response_id": response_id,
         "uds": uds_hex,
         "frames": frames,
-        "sent": sent,
+        "sent": True,
     }
 
 
-def _send(adapter, decision: raw_guard.Decision, timeout_ms: int, cancel=None) -> list[str]:
-    """Send exactly the classified bytes, in automatic ISO-TP framing."""
+def _send(adapter, decision: raw_guard.Decision, target: dict, timeout_ms: int,
+          ready: Callable[[], None]) -> list[str]:
+    """Send exactly the classified bytes to the target, in automatic ISO-TP framing.
+
+    ``ready`` raises if it must not go out any more; it runs after the setup.
+    """
     if decision.kind == "hex":
+        configure_bus(adapter, target["bus"], timeout_ms)
+        reset_flow_control(adapter)
+        address_module(adapter, target["module"])
         # Framing off turns the first data byte into the PCI, so a hex "read" could
         # deliver any service; and CAN extended addressing (ATCEA) moves the first
         # data byte into the address position, which ATCAF1 does not undo. Restore
-        # framing, refuse if it is not accepted, and re-check the cancellation that
-        # may have arrived during that exchange.
+        # framing and refuse if it is not accepted.
         if not _acknowledged(adapter.cmd("ATCAF1")):
             raise AdapterError(
                 "the adapter would not restore ISO-TP automatic formatting "
                 "(ATCAF1); refusing to send a hex request"
             )
-        if cancel is not None and cancel.is_set():
-            raise AdapterError("cancelled before the request was sent")
+    ready()
     return list(adapter.cmd(decision.command, wait=service.read_wait(timeout_ms)))
+
+
+async def _transmit(request: Request, decision: raw_guard.Decision, target: dict,
+                    timeout_ms: int, token: str | None = None) -> dict:
+    """Send one classified command and record it. ``token`` is the confirmation, if any."""
+    tokens = _store(request)
+
+    def job(ctx):
+        args = {"command": decision.command, "tier": decision.tier, **target}
+        with ctx.session("raw", args) as record:
+            def note(**detail) -> dict:
+                return audit.record(ctx.store, record.id, "raw-send", decision.command,
+                                    {**args, **detail})
+            try:
+                adapter = ctx.uds()  # acquisition can change the generation: do it first
+                claim = {"kind": "raw", "generation": _generation(ctx)}
+                if token is not None:
+                    tokens.verify(token, **claim)
+                service.ensure_live(ctx.cancel)
+
+                def ready() -> None:
+                    # Again, last: the setup takes time, and Stop or the token's
+                    # expiry can fall within it.
+                    service.ensure_live(ctx.cancel)
+                    if token is not None:
+                        tokens.authorize(token, **claim)
+
+                lines = _send(adapter, decision, target, timeout_ms, ready)
+            except ConfirmError as exc:
+                record.status = exc.status
+                note(sent=False, outcome=exc.status)
+                raise _stale(exc) from exc
+            except service.OperationCancelled:
+                raise
+            except Exception as exc:  # audit, never claim transmission
+                note(sent=None, outcome="error", error=str(exc)[:200])
+                raise
+            result = _result(decision, target, lines)
+            result["audit"] = note(sent=True, outcome="ok", lines=result["lines"][:16],
+                                   response_id=result["response_id"])
+            return result
+
+    return await deps.run_job(deps.get_worker(request), "raw", job, exclusive=True,
+                              timeout_s=30.0)
 
 
 # --------------------------------------------------------------------------- #
@@ -174,13 +256,14 @@ async def raw_send(request: Request, body: RawCommandRequest):
     worker = deps.get_worker(request)
     decision = raw_guard.classify(body.command)
     if decision.kind == "invalid":
-        _audit_refusal(request, decision, outcome="invalid")
+        await _audit_refusal(request, decision, "invalid")
         raise errors.validation(decision.reason, code="raw_invalid")
     if decision.tier == raw_guard.DENY:
-        _audit_refusal(request, decision, outcome="denied")
+        await _audit_refusal(request, decision, "denied")
         raise _refused(decision)
 
     timeout_ms = deps.parse_timeout_ms(body.timeout_ms)
+    target = _target(decision, body)
 
     if decision.tier == raw_guard.CONFIRM:
         if deps.get_settings(request).read_only:
@@ -194,17 +277,16 @@ async def raw_send(request: Request, body: RawCommandRequest):
             # connection that will actually send the bytes.
             ctx.uds()
             entry = _store(request).issue(
-                kind="raw", module=decision.command, bus=worker.bus,
+                kind="raw", module=target["module"] or "adapter", bus=target["bus"] or "",
                 request=decision.command, ack=decision.command,
-                params={"command": decision.command, "timeout_ms": timeout_ms,
+                params={"command": decision.command, "timeout_ms": timeout_ms, **target,
                         "generation": _generation(ctx)},
                 ttl_s=120.0,
             )
-            session_id = ctx.open_session("raw-preview", {"command": decision.command})
-            audit.record(ctx.store, session_id, "raw-preview", decision.command,
-                         {"command": decision.command, "tier": raw_guard.CONFIRM,
-                          "sent": False, "outcome": "previewed"})
-            ctx.close_session(session_id, "ok")
+            with ctx.session("raw-preview", {"command": decision.command, **target}) as record:
+                audit.record(ctx.store, record.id, "raw-preview", decision.command,
+                             {"command": decision.command, "tier": raw_guard.CONFIRM, **target,
+                              "sent": False, "outcome": "previewed"})
             return {"token": entry.token, "ack": entry.ack, "ttl_s": entry.ttl_s}
 
         prepared = await deps.run_job(worker, "raw-preview", preview_job,
@@ -213,6 +295,7 @@ async def raw_send(request: Request, body: RawCommandRequest):
             "tier": raw_guard.CONFIRM,
             "sent": False,
             "command": decision.command,
+            **_named(target),
             "reason": decision.reason,
             "note": decision.note,
             "pointer": decision.pointer,
@@ -220,37 +303,10 @@ async def raw_send(request: Request, body: RawCommandRequest):
             "acknowledgement": prepared["ack"],
             "request": decision.command,
             "expires_in_s": prepared["ttl_s"],
-            "warning": RAW_WARNING,
+            "warning": RAW_WARNING["hex" if decision.kind == "hex" else "at"],
         }
 
-    def job(ctx):
-        session_id = ctx.open_session("raw", {"command": decision.command,
-                                              "tier": raw_guard.READ})
-        try:
-            adapter = ctx.uds()
-            # Checked after acquisition, immediately before the transmit.
-            if ctx.cancelled():
-                raise service.OperationCancelled("cancelled before transmit")
-            lines = _send(adapter, decision, timeout_ms, ctx.cancel)
-        except service.OperationCancelled:
-            ctx.close_session(session_id, "cancelled")
-            raise
-        except Exception as exc:  # noqa: BLE001 - audit, never claim transmission
-            audit.record(ctx.store, session_id, "raw-send", decision.command,
-                         {"command": decision.command, "tier": raw_guard.READ,
-                          "sent": None, "outcome": "error", "error": str(exc)[:200]})
-            ctx.close_session(session_id, "error")
-            raise
-        result = _result(decision, lines, sent=True)
-        result["audit"] = audit.record(
-            ctx.store, session_id, "raw-send", decision.command,
-            {"command": decision.command, "tier": raw_guard.READ, "sent": True,
-             "outcome": "ok", "lines": result["lines"][:16],
-             "response_id": result["response_id"]})
-        ctx.close_session(session_id, "ok")
-        return result
-
-    return await deps.run_job(worker, "raw", job, exclusive=True, timeout_s=30.0)
+    return await _transmit(request, decision, target, timeout_ms)
 
 
 # --------------------------------------------------------------------------- #
@@ -258,13 +314,11 @@ async def raw_send(request: Request, body: RawCommandRequest):
 # --------------------------------------------------------------------------- #
 @router.post("/raw/confirm", summary="Send a reviewed confirm-tier raw command")
 async def raw_confirm(request: Request, body: RawConfirmRequest):
-    worker = deps.get_worker(request)
     try:
         entry = _store(request).consume(body.confirm_token, kind="raw",
                                         acknowledgement=body.acknowledgement)
     except ConfirmError as exc:
-        raise errors.ApiError("confirm_stale", "confirm", str(exc),
-                              status=exc.status) from exc
+        raise _stale(exc) from exc
 
     params = dict(entry.params)
     decision = raw_guard.classify(params.get("command"))
@@ -275,56 +329,9 @@ async def raw_confirm(request: Request, body: RawConfirmRequest):
         raise errors.ApiError("confirm_stale", "confirm",
                               "this token does not name a confirm-tier command",
                               status="tier_mismatch")
-    timeout_ms = int(params.get("timeout_ms", 100))
 
-    def job(ctx):
-        session_id = ctx.open_session("raw", {"command": decision.command,
-                                              "tier": raw_guard.CONFIRM})
-        try:
-            adapter = ctx.uds()   # acquisition can bump the generation: do it first
-            if params.get("generation") != _generation(ctx):
-                audit.record(ctx.store, session_id, "raw-send", decision.command,
-                             {"command": decision.command, "tier": raw_guard.CONFIRM,
-                              "sent": False, "outcome": "generation_mismatch"})
-                ctx.close_session(session_id, "generation_mismatch")
-                raise errors.ApiError(
-                    "confirm_stale", "confirm",
-                    "the adapter connection changed since the preview; submit again",
-                    status="generation_mismatch")
-            # Final gate: the token's TTL can lapse while the adapter is acquired
-            # and the session configured, so re-authorise at the last instant —
-            # and burn the authorisation so one token cannot send twice.
-            try:
-                _store(request).authorize(body.confirm_token, kind="raw",
-                                          generation=_generation(ctx))
-            except ConfirmError as exc:
-                audit.record(ctx.store, session_id, "raw-send", decision.command,
-                             {"command": decision.command, "tier": raw_guard.CONFIRM,
-                              "sent": False, "outcome": exc.status})
-                ctx.close_session(session_id, exc.status)
-                raise errors.ApiError("confirm_stale", "confirm", str(exc),
-                                      status=exc.status) from exc
-            if ctx.cancelled():
-                raise service.OperationCancelled("cancelled before transmit")
-            lines = _send(adapter, decision, timeout_ms, ctx.cancel)
-        except service.OperationCancelled:
-            ctx.close_session(session_id, "cancelled")
-            raise
-        except errors.ApiError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - audit, never claim transmission
-            audit.record(ctx.store, session_id, "raw-send", decision.command,
-                         {"command": decision.command, "tier": raw_guard.CONFIRM,
-                          "sent": None, "outcome": "error", "error": str(exc)[:200]})
-            ctx.close_session(session_id, "error")
-            raise
-        result = _result(decision, lines, sent=True)
-        result["audit"] = audit.record(
-            ctx.store, session_id, "raw-send", decision.command,
-            {"command": decision.command, "tier": raw_guard.CONFIRM, "sent": True,
-             "outcome": "ok", "lines": result["lines"][:16],
-             "response_id": result["response_id"]})
-        ctx.close_session(session_id, "ok")
-        return result
-
-    return await deps.run_job(worker, "raw", job, exclusive=True, timeout_s=30.0)
+    target = {"module": params.get("module"), "bus": params.get("bus")}
+    if decision.kind == "hex" and not (target["module"] and target["bus"]):
+        raise errors.ApiError("confirm_stale", "confirm", "this token names no target module",
+                              status="target_missing")
+    return await _transmit(request, decision, target, params["timeout_ms"], body.confirm_token)

@@ -1,285 +1,327 @@
-// Dashboard (#/) — the app's front door: live status, the "Scan all modules"
-// call to action, the pre-trip health check, KPI tiles and recent sessions.
+// Dashboard (#/): is the car all right? One check of every module with a verdict,
+// the engine's own codes in words, the connection and the latest sessions.
 
 import { h, clear, mount } from "../dom.js";
 import { api } from "../api.js";
 import { navigate } from "../router.js";
 import {
-  card, cardBody, kpi, pill, emptyState, errorState, toast, feed, feedRow,
-  dataTable, verdict, loadingState, keyValues, tonePill,
+  card, cardBody, kpi, pill, emptyState, errorState, toast, dataTable, dtcList, isCounted,
+  verdict, verdictLevel, loadingState, keyValues, progressBar, tonePill,
 } from "../components.js";
-import { dateTimeOf } from "../format.js";
+import { commandText, dateTimeOf, readText, unitText, valueText } from "../format.js";
+import { createTask, scanFraction } from "../jobs.js";
+import { busLabel, lastPretrip, moduleNamer, pidLabel, powertrainOf, powertrainText } from "../vehicle.js";
 
-const HINTS = {
-  adapter: "Plug in the vLinker FS and check `ls /dev/cu.usb*`; then Connect.",
-  not_found: "The resource does not exist.",
-  internal: "Something went wrong server-side; the message is above.",
-};
+const CODE_KINDS = [["stored", "Stored"], ["pending", "Not confirmed yet"],
+  ["permanent", "Permanent"]];
 
-function verdictBlock(word, reasons) {
-  const kind = word === "READY" ? "ok" : word === "DO NOT DRIVE" ? "crit" : "warn";
-  return verdict({
-    kind, word, meta: `checked ${dateTimeOf(new Date().toISOString())}`, reasons,
-  });
-}
-
-function computeVerdict(readiness, dtc) {
-  const reasons = [];
-  const codes = (dtc?.modules || []).flatMap((m) => m.dtcs || []);
-  const critical = codes.filter((c) => /^[BC]/.test(c.code || ""));
-  if (critical.length) reasons.push(`${critical.length} safety-related code(s): ${critical.map((c) => c.code).join(", ")}`);
-  if (dtc?.total_dtcs) reasons.push(`${dtc.total_dtcs} DTC(s) across ${dtc.modules?.length || 0} module(s)`);
-  if (readiness && readiness.available === false) reasons.push("readiness monitors unavailable");
-  else if (readiness && !readiness.ready) reasons.push("readiness monitors not complete or MIL on");
-  const verdict = critical.length ? "DO NOT DRIVE" : (reasons.length ? "ATTENTION" : "READY");
-  return { verdict, reasons: reasons.length ? reasons : ["no codes, readiness complete"] };
-}
+// Kept while the page is open, so coming back to the dashboard does not lose a check
+// that took minutes. It is always shown with the time it was made.
+let lastCheck = null;     // {at, verdict, scan, readiness, problems}
+let engine = null;        // the last /api/obd/dtc answer
+let freeze = null;
 
 export function render(root, ctx) {
-  const timers = [];
-  const disposers = [];
+  let nameOf = (bus, id) => `Module ${id}`;
+  let wasAttached = false;
 
-  const body = h("div");
-  const head = h("div.view__head", null,
-    h("div", null, h("h1", { text: "Dashboard" }),
-      h("div.sub", { text: "Adapter status, a one-press all-module scan, and a pre-trip health check." })),
-    h("div.row", null,
-      h("button.btn", { type: "button", text: "Refresh", onClick: () => load() }),
-      h("button.btn.btn--primary", { type: "button", id: "scan-cta", text: "Scan all modules",
-        onClick: () => runScan() })));
+  const checkButton = h("button.btn.btn--primary", { type: "button", id: "check-run",
+    text: "Check the car", onClick: runCheck });
+  const cancelButton = h("button.btn.btn--danger", { type: "button", id: "check-cancel",
+    text: "Cancel", hidden: true, onClick: () => task.cancel() });
+  const progress = progressBar();
+  const progressText = h("p.sub", { role: "status" });
+  const progressBox = h("div.stack", { hidden: true }, progress, progressText);
+  const checkBody = h("div.stack");
+  const kpis = h("div.grid.grid--kpi");
+  const engineBody = h("div.stack");
+  const connection = h("div");
 
-  const kpis = h("div.grid.grid--kpi", { hidden: true });
-  const statusCard = card({ eyebrow: "Adapter", title: "Connection", body: h("div", { id: "adapter-body" }, loadingState("Reading adapter status…")),
+  const checkCard = card({ title: "Pre-trip check", actions: [cancelButton, checkButton],
+    body: h("div.stack", null, progressBox, checkBody) });
+  const engineCard = card({ title: "Engine codes", body: engineBody,
+    actions: h("button.btn.btn--sm", { type: "button", text: "Read again",
+      onClick: () => readEngine() }) });
+  const connectionCard = card({ title: "Connection", body: connection,
     actions: h("a.btn.btn--sm.btn--ghost", { href: "#/settings", text: "Settings" }) });
-  const ctaCard = card({
-    eyebrow: "Primary action", title: "All-module scan",
-    actions: h("button.btn.btn--sm.btn--danger", { type: "button", id: "scan-cancel", text: "Cancel", disabled: true, onClick: cancelActive }),
-    body: h("div", null,
-      h("p.sub", { text: "Discovers every UDS module on the selected buses (1003 / 22F100 / 22F190), then reads DTCs from each of them. Reads only — nothing is cleared or written." }),
-      h("div", { id: "scan-progress" }, feed({ id: "scan-feed", placeholder: "Not run yet." }))),
-  });
-  const pretripCard = card({
-    eyebrow: "Pre-trip", title: "Health check",
-    actions: h("button.btn.btn--sm", { type: "button", id: "pretrip-btn", text: "Run check", onClick: () => runPretrip() }),
-    body: h("div", { id: "pretrip-body" }, h("p.sub", { text: "Readiness + all-module DTCs + a live snapshot, judged into one verdict." })),
-  });
-  const sessionsCard = card({ eyebrow: "Local database", title: "Recent sessions", flush: true,
-    body: h("div", null, loadingState("Reading recent sessions…", { panel: true })),
+  const sessionsCard = card({ title: "Recent sessions", flush: true,
+    body: loadingState("Loading recent sessions…", { panel: true }),
     actions: h("a.btn.btn--sm.btn--ghost", { href: "#/db", text: "Open database" }) });
 
-  mount(root, head, h("div", null, kpis), h("div.grid.grid--2", null, statusCard, ctaCard),
-    pretripCard, sessionsCard);
+  mount(root,
+    h("div.view__head", null, h("div", null, h("h1", { text: "Dashboard" }),
+      h("div.sub", { text: "The state of your car at a glance." }))),
+    checkCard, kpis, h("div.grid.grid--2", null, engineCard, connectionCard), sessionsCard);
 
-  /* ------------------------------------------------------------- helpers */
+  /* --------------------------------------------------------------- check */
 
-  function setKpis(status, dtc, pids) {
-    clear(kpis);
-    kpis.hidden = false;
-    const adapter = status?.health?.adapter || {};
-    const voltage = adapter.voltage;
-    kpis.appendChild(kpi({ label: "Adapter voltage", value: voltage ? voltage.value : null,
-      unit: voltage ? voltage.unit : "V", foot: tonePill(adapter.attached ? "attached" : "not connected",
-        adapter.attached ? "ok" : "idle") }));
-    kpis.appendChild(kpi({ label: "Stored DTCs", value: dtc ? dtc.total_dtcs : null,
-      foot: dtc ? (dtc.total_dtcs ? tonePill("faults present", "crit") : h("span.sub", { text: "none" })) : h("span.sub", { text: "not read" }) }));
-    kpis.appendChild(kpi({ label: "Modules seen", value: dtc ? (dtc.modules?.length ?? 0) : null,
-      foot: h("span.sub", { text: dtc ? `${(dtc.modules || []).filter((m) => m.status === "ok").length} answered ok` : "not scanned" }) }));
-    kpis.appendChild(kpi({ label: "Supported PIDs", value: pids ?? null,
-      foot: h("a", { href: "#/live", text: "open live data" }) }));
-    kpis.appendChild(kpi({ label: "Powertrain", value: adapter.powertrain || null,
-      foot: h("span.sub", { text: adapter.powertrain ? "detected from responding modules" : "no hybrid-only module answered" }) }));
-  }
-
-  function setAdapterBody(status, error) {
-    const holder = document.getElementById("adapter-body");
-    clear(holder);
-    if (error) { holder.appendChild(errorState(error, { onRetry: () => load() })); return; }
-    const adapter = status?.health?.adapter || {};
-    if (!adapter.attached) {
-      holder.appendChild(emptyState({
-        icon: "plug", title: "vLinker FS not detected",
-        hint: "Plug the adapter into the OBD-II port, turn the ignition on, then press Connect.",
-        action: h("div.row", null,
-          h("button.btn.btn--primary", { type: "button", text: "Connect", onClick: async () => {
-            try { await api.connect({}); toast("Adapter opened"); } catch (e) { toast(e.message, "err", 0); }
-            load();
-          } }),
-          h("a.btn", { href: "#/settings", text: "Ports & settings" })),
-      }));
-      return;
-    }
-    holder.appendChild(keyValues([
-      ["Port", adapter.port || "—"],
-      ["Status", adapter.status || "—"],
-      ["Protocol", adapter.protocol || "—"],
-      ["Adapter", adapter.adapter || "—"],
-      ["Bus", status?.status?.bus || "can-c"],
-    ]));
-  }
-
-  function setSessions(payload, error) {
-    const holder = cardBody(sessionsCard);
-    clear(holder);
-    if (error) { holder.appendChild(errorState(error, { onRetry: () => load() })); return; }
-    if (!payload.available) {
-      holder.appendChild(emptyState({ icon: "database", title: "No local database found",
-        hint: payload.db_path ? `Looked at ${payload.db_path}` : "Persistence may be disabled (--no-log)." }));
-      return;
-    }
-    holder.appendChild(dataTable({
-      columns: [
-        { key: "id", label: "ID", mono: true, num: true },
-        { key: "started_at", label: "Started", render: (row) => dateTimeOf(row.started_at) },
-        { key: "command", label: "Command", mono: true },
-        { key: "status", label: "Status", render: (row) => pill(row.status || "—", row.status) },
-        { key: "vin", label: "VIN", mono: true, render: (row) => row.vin || "—" },
-      ],
-      rows: payload.rows, empty: "No sessions recorded yet.",
-      emptyTitle: "No sessions yet",
-      onRowClick: (row) => navigate("/db", { table: "sessions", highlight: row.id }),
-    }));
-  }
-
-  /* --------------------------------------------------------- scan action */
-
-  let scanning = false;
-
-  async function pollJobs(render) {
-    for (;;) {
-      await new Promise((resolve) => timers.push(setTimeout(resolve, 500)));
-      try {
-        const { jobs } = await api.jobs();
-        const running = jobs.filter((job) => job.state === "running" || job.state === "queued");
-        if (!running.length) return;
-        render(running);
-      } catch { /* keep polling */ }
-    }
-  }
-
-  async function runScan({ silent = false } = {}) {
-    if (scanning) return null;
-    scanning = true;
-    const feed_ = document.getElementById("scan-feed");
-    const cancelButton = document.getElementById("scan-cancel");
-    clear(feed_);
-    if (cancelButton) cancelButton.disabled = false;
-    feedRow(feed_, "scanning modules on can-c…");
-    pollJobs((jobs) => {
-      for (const job of jobs) {
-        if (job.progress && Object.keys(job.progress).length) {
-          feedRow(feed_, `${job.name}: ${JSON.stringify(job.progress)}`);
-        }
+  let step = { base: 0, share: 0 };
+  const task = createTask(ctx, {
+    onProgress(event) {
+      const inside = scanFraction(event, { buses: ["can-c", "can-ihs"] });
+      if (inside !== null) progress.update(step.base + inside * step.share);
+      if (event.request_id && event.bus) {
+        progressText.textContent = `Asking the car's modules (${busLabel(event.bus)}, `
+          + `${event.request_id})…`;
       }
-    });
-    try {
-      const modules = await api.udsModules({ bus: "can-c", start: "700", end: "7FF", timeout_ms: 100 });
-      feedRow(feed_, `discovery: ${modules.modules.length} module(s) responded`, "ok");
-      ctx.refreshStatus();
-      const dtc = await api.udsDtcAll({ bus: "can-c", start: "700", end: "7FF", timeout_ms: 100 });
-      feedRow(feed_, `DTCs: ${dtc.total_dtcs} across ${dtc.modules.length} module(s)`,
-        dtc.total_dtcs ? "negative" : "ok");
-      lastDtc = dtc;
-      lastModules = modules;
-      setKpis(ctx.status, dtc, lastPids);
-      if (!silent) toast(`Scan complete: ${dtc.total_dtcs} DTC(s)`, dtc.total_dtcs ? "warn" : "ok");
-      return { modules, dtc };
-    } catch (error) {
-      feed_.appendChild(errorState(error));
-      if (!silent) toast(error.message, "err", 0);
-      return null;
-    } finally {
-      scanning = false;
-      if (cancelButton) cancelButton.disabled = true;
-    }
-  }
-
-  async function cancelActive() {
-    const id = ctx.status?.status?.job?.holder_id;
-    if (!id) { toast("nothing running", "warn"); return; }
-    try { await api.cancelJob(id); toast("Cancel requested", "warn"); }
-    catch (error) { toast(error.message, "err"); }
-  }
-
-  async function runPretrip() {
-    const holder = document.getElementById("pretrip-body");
-    clear(holder);
-    holder.appendChild(loadingState("Running readiness, all-module DTCs and a live snapshot…"));
-    try {
-      const [readiness, dtc, scan] = await Promise.all([
-        api.obdReadiness().catch((error) => ({ available: false, reason: error.message })),
-        api.udsDtcAll({ bus: "can-c", start: "700", end: "7FF", timeout_ms: 100 }),
-        api.obdScan().catch(() => null),
-      ]);
-      const { verdict, reasons } = computeVerdict(readiness, dtc);
-      clear(holder);
-      holder.appendChild(verdictBlock(verdict, reasons));
-      if (readiness?.monitors?.length) {
-        holder.appendChild(h("div.row", null, readiness.monitors.map((m) =>
-          tonePill(`${m.name} · ${m.complete ? "complete" : "incomplete"}`, m.complete ? "ok" : "warn"))));
-      }
-      if (scan?.stored_dtcs?.length) {
-        holder.appendChild(h("div.sub", { text: `PCM codes: ${scan.stored_dtcs.map((d) => d.code).join(", ")}` }));
-      }
-      lastDtc = dtc;
-      setKpis(ctx.status, dtc, lastPids);
-    } catch (error) {
-      clear(holder);
-      holder.appendChild(errorState(error, { onRetry: runPretrip }));
-    }
-  }
-
-  /* ---------------------------------------------------------------- load */
-
-  let lastDtc = null;
-  let lastModules = null;
-  let lastPids = null;
-
-  async function load() {
-    setAdapterBody(null, null);
-    try {
-      const [status, health] = await Promise.all([api.status(), api.health()]);
-      setAdapterBody({ status, health }, null);
-    } catch (error) {
-      setAdapterBody(null, error);
-    }
-    try {
-      const dtc = await api.obdDtc();
-      lastDtc = { total_dtcs: dtc.total, modules: [] };
-      setKpis(ctx.status, lastDtc, lastPids);
-    } catch {
-      setKpis(ctx.status, lastDtc, lastPids);
-    }
-    try {
-      const pids = await api.obdPids();
-      lastPids = pids.pids.length;
-      setKpis(ctx.status, lastDtc, lastPids);
-    } catch { /* pid count is decorative */ }
-    try {
-      const sessions = await api.dbTable("sessions", { limit: 5, order: "id", dir: "desc" });
-      setSessions(sessions, null);
-    } catch (error) {
-      setSessions(null, error);
-    }
-  }
-
-  load();
-
-  const interval = setInterval(() => { if (!scanning) refreshKpisOnly(); }, 10000);
-  async function refreshKpisOnly() {
-    try {
-      const status = await api.status();
-      const health = await api.health();
-      ctx.status = { status, health };
-      setKpis({ status, health }, lastDtc, lastPids);
-    } catch { /* ignore */ }
-  }
-
-  return {
-    dispose() {
-      clearInterval(interval);
-      for (const timer of timers) clearTimeout(timer);
-      for (const dispose of disposers) dispose();
     },
-    resize() { /* charts live on other screens */ },
-  };
+  });
+
+  async function runCheck() {
+    if (task.running) return;
+    task.begin();
+    const problems = [];
+    const part = async (text, base, share, name, call) => {
+      if (task.cancelled) return null;
+      step = { base, share };
+      progress.update(base);
+      progressText.textContent = text;
+      try {
+        return await task.step(name, call);
+      } catch (error) {
+        problems.push(`${text.replace("…", "")}: ${error.message}`);
+        return null;
+      }
+    };
+    checkButton.hidden = true;
+    cancelButton.hidden = false;
+    progressBox.hidden = false;
+    clear(checkBody);
+    try {
+      const generic = await part("Reading the engine codes…", 0, 0.05, "obd-dtc", api.obdDtc);
+      const readiness = await part("Reading the emissions self-tests…", 0.05, 0.05, "obd-readiness",
+        api.obdReadiness);
+      const scan = await part("Asking the car's modules…", 0.1, 0.9, "uds-dtc-all",
+        () => api.udsDtcAll({ bus: "both", start: "700", end: "7FF", timeout_ms: 100 }));
+      if (!ctx.alive()) return;
+      // The code scan searches for the modules itself, so its list is the discovery.
+      const checks = { discovery: scan, dtcs: scan, generic, readiness };
+      const result = await api.pretripVerdict(checks);
+      if (!ctx.alive()) return;
+      if (generic) { engine = generic; freeze = null; }
+      lastPretrip.checks = checks;
+      lastCheck = { at: new Date().toISOString(), verdict: result, scan, readiness, problems };
+      renderCheck();
+    } catch (error) {
+      if (ctx.alive()) mount(checkBody, errorState(error, { onRetry: runCheck }));
+    } finally {
+      task.end();
+      checkButton.hidden = false;
+      cancelButton.hidden = true;
+      progressBox.hidden = true;
+      if (ctx.alive()) { renderKpis(); renderEngine(); loadSessions(); }
+    }
+  }
+
+  function renderCheck() {
+    if (!lastCheck) {
+      mount(checkBody,
+        h("p.sub", { text: "Reads the trouble codes of every module in the car and the "
+        + "engine's self-tests, then says whether anything needs attention. It only reads; nothing "
+        + "is cleared or changed. It can take a few minutes." }));
+      return;
+    }
+    const { at, verdict: result, scan, readiness, problems } = lastCheck;
+    const [kind, word] = verdictLevel(result.level);
+    const missing = result.missing || [];
+    const reasons = result.reasons?.length ? result.reasons
+      : result.level === "READY" ? ["Every module answered and none has a trouble code."] : [];
+    const list = (title, lines) => (lines.length ? h("div", null, h("h3", { text: title }),
+      h("ul", null, lines.map((text) => h("li", { text })))) : null);
+    mount(checkBody,
+      verdict({ kind, word, reasons,
+        meta: `Checked ${dateTimeOf(at)}. This reads trouble codes. It cannot see tyres, brake `
+          + `wear or leaks.` }),
+      list("Could not be checked", [...missing, ...problems]),
+      codesByModule(scan),
+      readiness?.monitors?.length ? h("details.module", null,
+        h("summary", null, h("span", { text: "Emissions self-tests (readiness monitors)" })),
+        h("div.module-body", null, h("div.row", null, readiness.monitors.map((monitor) =>
+          tonePill(`${pidLabel(monitor.name)}: ${monitor.complete ? "done" : "not finished"}`,
+            monitor.complete ? "ok" : "warn"))))) : null);
+  }
+
+  function codesByModule(scan) {
+    const faulty = (scan?.modules || []).filter((m) => m.status === "ok"
+      && (m.dtcs || []).some(isCounted));
+    if (!faulty.length) return null;
+    return h("div", null, h("h3", { text: "Codes by module" }), faulty.map((m) =>
+      h("details.module", null,
+        h("summary", null, h("span", { text: nameOf(m.bus, m.request_id) }),
+          h("span.sub.mono", { text: m.request_id }),
+          tonePill(countText(m.dtcs.filter(isCounted).length), "warn")),
+        h("div.module-body", null, dtcList(m.dtcs)))));
+  }
+
+  /* --------------------------------------------------------------- tiles */
+
+  const countText = (count) => `${count} code${count === 1 ? "" : "s"}`;
+
+  function renderKpis() {
+    const adapter = ctx.status?.health?.adapter || {};
+    const scan = lastCheck?.scan;
+    const answered = (scan?.modules || []).filter((m) => m.status === "ok").length;
+    const total = scan?.modules?.length || 0;
+    const power = powertrainText(powertrainOf(scan) || adapter.powertrain);
+    const note = (text) => h("span.sub", { text });
+    mount(kpis,
+      kpi({ label: "12 V battery", value: adapter.attached ? adapter.voltage?.value : null,
+        unit: unitText(adapter.voltage?.unit) || "V", foot: note("measured at the adapter") }),
+      kpi({ label: "Engine codes", value: engine?.total ?? null,
+        foot: note(engine?.total ? "see below" : "from the engine computer") }),
+      kpi({ label: "Codes in all modules", value: scan?.total_dtcs ?? null,
+        emptyText: "Not checked",
+        foot: note(scan ? `${answered} of ${total} modules read` : "run the check") }),
+      kpi({ label: "Modules found", value: scan ? total : null, emptyText: "Not checked",
+        foot: h("a", { href: "#/modules", text: "see all modules" }) }),
+      kpi({ label: "Drive system", value: power, emptyText: "Not known yet",
+        foot: note(power ? "from the modules that answered" : "run the check") }));
+  }
+
+  /* -------------------------------------------------------- engine codes */
+
+  async function readEngine() {
+    if (task.running) { toast("Wait for the check to finish", "warn"); return; }
+    mount(engineBody, loadingState("Reading the engine codes…"));
+    try {
+      engine = await api.obdDtc();
+      freeze = null;
+      if (!ctx.alive()) return;
+      renderEngine();
+      renderKpis();
+    } catch (error) {
+      if (ctx.alive()) mount(engineBody, errorState(error, { onRetry: readEngine }));
+    }
+  }
+
+  function renderEngine() {
+    if (!engine) {
+      mount(engineBody, h("p.sub", { text: "Not read yet. These are the codes behind the "
+        + "check-engine light. They are read when the adapter is connected." }));
+      return;
+    }
+    // One row per code: a code can be stored, pending and permanent at the same time.
+    const rows = new Map();
+    const unread = [];
+    for (const [kind, word] of CODE_KINDS) {
+      const codes = engine[kind];
+      if (!codes) {
+        const status = engine.read?.[kind] || "not_read";
+        if (kind === "stored" || status !== "not_supported") {
+          unread.push(`${word} codes: ${readText(status).toLowerCase()}`);
+        }
+        continue;
+      }
+      // Codes that did arrive are shown, but a damaged reply may have lost others.
+      if ((engine.read?.[kind] || "ok") !== "ok") {
+        unread.push(`${word} codes: the reply was damaged, so there may be more`);
+      }
+      for (const dtc of codes) if (!rows.has(dtc.code)) rows.set(dtc.code, { ...dtc, state: kind });
+    }
+    mount(engineBody,
+      rows.size ? dtcList([...rows.values()]) : null,
+      !rows.size && !unread.length ? emptyState({ icon: "check-circle", title: "No engine codes",
+        hint: "The engine computer answered and has no trouble codes." }) : null,
+      unread.length ? h("p.sub", { text: `Not fully read. ${unread.join("; ")}.` }) : null,
+      engine.stored?.length ? freezeBlock() : null);
+  }
+
+  function freezeBlock() {
+    if (!freeze) {
+      return h("button.btn.btn--sm", { type: "button",
+        text: "Show the conditions when it was stored",
+        title: "Freeze frame (OBD-II mode 02)", onClick: async (event) => {
+          event.currentTarget.disabled = true;
+          try { freeze = await api.obdFreeze(); } catch (error) { toast(error.message, "err", 0); }
+          if (ctx.alive()) renderEngine();
+        } });
+    }
+    const params = (freeze.params || []).filter((row) => row.value !== null
+      && row.value !== undefined);
+    if (!params.length) {
+      return h("p.sub",
+        { text: "The car has no stored conditions (freeze frame) for these codes." });
+    }
+    const unitOf = (row) => unitText(row.unit ?? row.value?.unit);
+    return h("div", null,
+      h("h3", { text: `When ${freeze.dtc || "the code"} was stored (freeze frame)` }),
+      keyValues(params.map((row) => [pidLabel(row.name),
+        `${valueText(row.value?.value ?? row.value)} ${unitOf(row)}`.trim()])));
+  }
+
+  /* ---------------------------------------------------------- connection */
+
+  function renderConnection() {
+    const adapter = ctx.status?.health?.adapter || {};
+    if (!adapter.attached) {
+      mount(connection, emptyState({ icon: "plug", title: "Not connected to the car",
+        hint: "Plug the adapter into the port under the dashboard and into this computer, turn the "
+          + "ignition on, then press Connect.",
+        action: h("button.btn.btn--primary", { type: "button", text: "Connect",
+          onClick: async (event) => {
+          event.currentTarget.disabled = true;
+          try { await api.connect({}); } catch (error) { toast(error.message, "err", 0); }
+          await ctx.refreshStatus();
+          if (ctx.alive()) followStatus(true);
+        } }) }));
+      return;
+    }
+    mount(connection, keyValues([
+      ["Status", adapter.status || "Connected"], ["Adapter", adapter.adapter || "—"],
+      ["Port", adapter.port || "—"], ["Protocol", adapter.protocol || "—"],
+      ["Default network", busLabel(ctx.status?.status?.bus || "can-c")],
+    ], { sans: true }));
+  }
+
+  // The shell polls the status; this only reacts when it changed.
+  let seen = null;
+  function followStatus(force = false) {
+    const adapter = ctx.status?.health?.adapter || {};
+    const key = JSON.stringify([adapter, ctx.status?.status?.bus]);
+    if (key === seen && !force) return;
+    seen = key;
+    renderConnection();
+    renderKpis();
+    const attached = Boolean(adapter.attached);
+    // The dashboard never opens the adapter by itself; once it is open, the engine
+    // codes are one short read.
+    if (attached && !wasAttached && !engine && !task.running) readEngine();
+    wasAttached = attached;
+  }
+
+  /* ------------------------------------------------------------ sessions */
+
+  async function loadSessions() {
+    const holder = cardBody(sessionsCard);
+    try {
+      const payload = await api.dbTable("sessions", { limit: 5, order: "id", dir: "desc" });
+      if (!ctx.alive()) return;
+      mount(holder, payload.available === false
+        ? emptyState({ icon: "database", title: "Nothing is being saved",
+          hint: payload.db_path ? `No database at ${payload.db_path}` : "Saving is switched off." })
+        : dataTable({
+          columns: [
+            { label: "When", render: (row) => dateTimeOf(row.started_at) },
+            { label: "What", render: (row) => commandText(row.command) },
+            { label: "Result", render: (row) => pill(row.status || "not finished", row.status) },
+            { label: "VIN", mono: true, render: (row) => row.vin || "—" },
+          ],
+          rows: payload.rows, emptyTitle: "No sessions yet",
+          empty: "Everything you read from the car is listed here.",
+          onRowClick: (row) => navigate("/db", { table: "sessions", highlight: row.id }),
+        }));
+    } catch (error) {
+      if (ctx.alive()) mount(holder, errorState(error, { onRetry: loadSessions }));
+    }
+  }
+
+  renderCheck();
+  renderEngine();
+  followStatus(true);
+  loadSessions();
+  moduleNamer().then((lookup) => { nameOf = lookup; if (ctx.alive() && lastCheck
+    && !task.running) renderCheck(); });
+  const watch = setInterval(followStatus, 1000);
+
+  return { dispose() { clearInterval(watch); } };
 }

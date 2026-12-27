@@ -45,7 +45,9 @@ Schema
 
 ``dtc_text``
     ``dict[str, str]`` mapping an uppercase hex DTC code (e.g. ``"0CD1"``) to a
-    short English description.
+    short English description.  The key is the raw 16-bit code: its top two bits
+    are the P/C/B/U letter, so U0100 is ``"C100"``.  Look codes up through
+    :func:`dtc_text`, which does that conversion.
 
 ``seed_key``
     Marker: per-ECU identifiers exist, and the built-in PowerNet seed->key
@@ -54,19 +56,23 @@ Schema
 
 Public API
 ----------
-:func:`dataset`, :func:`modules`, :func:`dids`, :func:`adaptations`,
-:func:`dtc_text`.
+:func:`dataset`, :func:`modules`, :func:`module_row`, :func:`ecu_for_request`,
+:func:`dids`, :func:`adaptations`, :func:`dtc_text`, :func:`enrich_dtcs`.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from functools import lru_cache
 from importlib import resources
 
 _RESOURCE = "pacifica.json"
 
-__all__ = ["dataset", "modules", "dids", "adaptations", "dtc_text"]
+__all__ = ["dataset", "modules", "module_row", "ecu_for_request", "dids", "adaptations",
+           "dtc_text", "enrich_dtcs"]
+
+_DTC = re.compile(r"([PCBU])([0-9A-F]{4})")
 
 
 @lru_cache(maxsize=1)
@@ -83,6 +89,21 @@ def dataset() -> dict:
 def modules() -> list[dict]:
     """Every addressed Pacifica ECU (gas and hybrid; OBD-II block and CAN-IHS)."""
     return dataset()["modules"]
+
+
+def module_row(request_id: int | str) -> dict | None:
+    """The dataset entry for a request CAN ID (``0x744`` / ``"744"``), or None."""
+    try:
+        want = request_id if isinstance(request_id, int) else int(str(request_id), 16)
+    except ValueError:
+        return None
+    return next((row for row in modules() if int(row["request"], 16) == want), None)
+
+
+def ecu_for_request(request_id: int | str) -> str | None:
+    """The dataset's ECU name for a request CAN ID (``744`` -> ``ORC_PN``)."""
+    row = module_row(request_id)
+    return row["ecu"] if row else None
 
 
 def _lookup(mapping: dict, module: str) -> list[dict]:
@@ -106,9 +127,22 @@ def adaptations(module: str) -> list[dict]:
     return _lookup(dataset()["adaptations"], module)
 
 
-def dtc_text(code: str) -> str | None:
-    """Short English text for ``code`` (hex, optional ``0x``); ``None`` if unknown."""
-    key = code.strip().upper()
-    if key.startswith("0X"):
-        key = key[2:]
+def dtc_text(code: str | None) -> str | None:
+    """Short English text for a trouble code, or None if unknown.
+
+    Pass the whole code, letter included (``"U0100"``): P0100 and U0100 are
+    unrelated faults. Four raw hex digits (``"C100"``, optional ``0x``) also work.
+    """
+    key = str(code or "").strip().upper().removeprefix("0X").split("-")[0]
+    match = _DTC.fullmatch(key)
+    if match:
+        key = "%04X" % ("PCBU".index(match[1]) << 14 | int(match[2], 16) & 0x3FFF)
     return dataset()["dtc_text"].get(key)
+
+
+def enrich_dtcs(dtcs: list[dict]) -> list[dict]:
+    """Attach a description to each DTC record that has none (in place)."""
+    for dtc in dtcs:
+        if dtc.get("description") is None:
+            dtc["description"] = dtc_text(dtc.get("code"))
+    return dtcs

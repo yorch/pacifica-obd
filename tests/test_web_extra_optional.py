@@ -80,7 +80,7 @@ def test_parsing_the_web_arguments_does_not_need_fastapi():
         cli = importlib.import_module("pacifica_obd.cli")
         parser = cli.build_parser()
         args = parser.parse_args(["web", "--port", "9000", "--demo", "--token"])
-        assert args.command == "web" and args.port == 9000 and args.demo is True
+        assert args.command == "web" and args.web_port == 9000 and args.demo is True
 
 
 if __name__ == "__main__":

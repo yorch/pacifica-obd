@@ -69,9 +69,25 @@ def test_a_short_cell_block_is_ambiguous_with_pack_voltage():
 
 
 def test_pack_voltage_decodes_at_scale_0_1():
-    verdict = didsweep.classify("0DDF")  # 3551 x 0.1 = 355.1 V
+    verdict = didsweep.classify("0708")  # 1800 x 0.1 = 180.0 V
     assert verdict.kind == "pack_voltage" and verdict.confidence == "high", verdict
     assert verdict.scale == 0.1 and verdict.units == "V"
+
+
+def test_one_cell_is_never_offered_as_a_confident_pack_voltage():
+    """3551 is 355.1 V or one cell at 3.551 V; the bytes cannot say which."""
+    verdict = didsweep.classify("0DDF")
+    assert verdict.kind == "pack_voltage" and verdict.confidence == "ambiguous", verdict
+    assert "single_cell" in verdict.alternatives, verdict
+    assert didsweep.classify("0DDF", context="pack_voltage").confidence == "high"
+    # a longer record whose first word happens to fit is not a pack voltage either
+    longer = didsweep.classify("0708000000000000")
+    assert longer.confidence == "ambiguous", longer
+    # so a pack where every cell has its own DID yields no preset
+    entries = [{"did": "%04X" % did, "verdict": didsweep.classify("0E74")}
+               for did in range(0xF200, 0xF204)]
+    suggestion = didsweep.preset_suggestion(didsweep.candidates(entries))
+    assert suggestion["available"] is False and suggestion["preset"] is None, suggestion
 
 
 def test_pack_voltage_at_scale_1_overlaps_temperature():
@@ -345,6 +361,7 @@ def test_a_sweep_reports_progress_and_stops_when_cancelled():
 # --------------------------------------------------------------------------- #
 def _fake_cli_run(argv):
     """Run cmd_did_sweep with the adapter faked; return (exit_code, adapter)."""
+    from contextlib import nullcontext
     from unittest import mock
 
     from pacifica_obd import cli
@@ -352,7 +369,7 @@ def _fake_cli_run(argv):
     args = cli.build_parser().parse_args(argv)
     adapter = FakeAdapter(dids={"7E7": {0xF20C: CELLS_FRAME, 0xF20D: PACK_FRAME}})
     code = 0
-    with mock.patch.object(cli, "open_elm", return_value=adapter):
+    with mock.patch.object(cli, "open_elm", return_value=nullcontext(adapter)):
         try:
             cli.cmd_did_sweep(args)
         except SystemExit as exc:
@@ -431,7 +448,8 @@ def test_the_route_validates_and_returns_candidates():
             assert response.json()["error"]["kind"] == "validation", request
 
     async def run():
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8765",
+                               headers={"X-Pacifica-Request": "1"}) as client:
             try:
                 await body(client)
             finally:
@@ -457,7 +475,8 @@ def test_the_route_reports_progress_and_cancels():
     app.state.worker = worker
 
     async def run():
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8765",
+                               headers={"X-Pacifica-Request": "1"}) as client:
             task = asyncio.create_task(client.post("/api/battery/sweep", json={
                 "module": "7E7", "start": "F200", "end": "F217", "timeout_ms": 100}))
             # Wait for progress to appear on the job table, then cancel it.

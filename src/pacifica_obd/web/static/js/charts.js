@@ -19,6 +19,8 @@ export function themeToken(name, fallback = "") {
 
 const MAX_POINTS = 4000;
 
+const numeric = (entry) => (typeof entry?.value === "number" ? entry.value : null);
+
 // Series 5-8 sit close together under deuteranopia, so they are always drawn
 // dashed as well as coloured (colour is never the only channel).
 const DASHES = [[6, 3], [2, 3], [8, 3, 2, 3], [1, 3]];
@@ -40,28 +42,40 @@ export class TimeSeriesChart {
 
   get containerNode() { return this.container; }
 
+  // Everything a stream has buffered so far, so a chart built late (or rebuilt after a
+  // display change) starts with the history instead of an empty axis.
+  seed(samples) {
+    const keep = samples.slice(-MAX_POINTS);
+    this.setRows({
+      xs: keep.map((sample) => sample.at),
+      series: this.series.map((serie) => ({
+        values: keep.map((sample) => numeric(sample.values?.[serie.key])),
+      })),
+    });
+  }
+
   setSeries(series) {
     const changed = series.length !== this.series.length
       || series.some((s, i) => s.key !== this.series[i]?.key);
-    this.series = series.map((s, i) => ({ ...s, colour: s.colour || seriesColorValue(i), visible: true }));
+    this.series = series.map((s, i) => ({ ...s, colour: s.colour || seriesColorValue(i),
+      visible: true }));
     if (changed) this.rebuild();
     this.renderLegend();
   }
 
+  // `payload.at` is the sample time in epoch milliseconds.
   update(payload) {
     if (!this.plot) this.ensurePlot();
-    if (!this.plot) return;
+    if (!this.plot || !Number.isFinite(payload.at)) return;
     // Self-healing columns: `update` may be called before/after a series change
     // without a rebuild in between (a live chart configured after the first
     // sample), and pushing into a missing column threw instead of plotting.
     while (this.data.length < this.series.length + 1) this.data.push([]);
     const xs = this.data[0];
-    xs.push(payload.t / 1000);
+    xs.push(payload.at / 1000);
     this.series.forEach((serie, index) => {
       const row = this.data[index + 1];
-      const entry = payload.values?.[serie.key];
-      const value = entry && typeof entry.value === "number" ? entry.value : null;
-      row.push(value);
+      row.push(numeric(payload.values?.[serie.key]));
     });
     if (xs.length > MAX_POINTS) {
       const drop = xs.length - MAX_POINTS;
@@ -173,7 +187,10 @@ export class TimeSeriesChart {
       legend: { show: false },
       plugins: [self._bookmarkPlugin()],
       hooks: {
-        setSeries: [(u, index) => { if (index != null) { const s = self.series[index - 1]; if (s) s.visible = u.series[index].show; } }],
+        setSeries: [(u, index) => {
+          const series = index === null ? null : self.series[index - 1];
+          if (series) series.visible = u.series[index].show;
+        }],
       },
     };
     this.dom = h("div.chart");
@@ -210,7 +227,8 @@ export class TimeSeriesChart {
   }
 
   resize() {
-    if (this.plot) this.plot.setSize({ width: this.container.clientWidth || 720, height: this.height });
+    if (this.plot) this.plot.setSize({ width: this.container.clientWidth || 720,
+      height: this.height });
   }
 
   destroy() {

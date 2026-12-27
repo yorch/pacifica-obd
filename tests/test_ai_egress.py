@@ -15,21 +15,16 @@ Adversarial review findings covered here:
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
-import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import httpx  # noqa: E402
-from httpx import ASGITransport, AsyncClient  # noqa: E402
 
+import ai_support as support  # noqa: E402
 from pacifica_obd.web.ai import chat as chat_mod  # noqa: E402
 from pacifica_obd.web.ai.config import AIConfig  # noqa: E402
 from pacifica_obd.web.ai.providers import Done, Message, Token, ToolCall  # noqa: E402
-from pacifica_obd.web.app import create_app  # noqa: E402
-from pacifica_obd.web.settings import Settings  # noqa: E402
 
 HEADERS = {"X-Pacifica-Request": "1"}
 #: A key with a quote and a backslash: JSON escaping rewrites both.
@@ -37,17 +32,11 @@ ODD_KEY = 'proxy"token\\secret-0123456789'
 
 
 def _app(**overrides):
-    os.environ["PACIFICA_OBD_HOME"] = tempfile.mkdtemp()
-    return create_app(Settings(demo=True, **overrides))
+    support.clean_env()
+    return support.make_app(**overrides)
 
 
-def _run(app, fn):
-    async def wrapper():
-        async with AsyncClient(transport=ASGITransport(app=app),
-                               base_url="http://127.0.0.1:8765") as client:
-            return await fn(client)
-
-    return asyncio.run(wrapper())
+_run = support.run
 
 
 # --------------------------------------------------------------------------- #
@@ -115,7 +104,7 @@ def test_assistant_text_and_tool_metadata_are_scrubbed_before_replay():
         return [event async for event in engine.stream(messages=[
             Message(role="user", content="go")])]
 
-    events = asyncio.run(drain())
+    asyncio.run(drain())
     assert len(seen) == 2, "the tool round should have produced a second request"
     replay = repr(seen[1])
     assert ODD_KEY not in replay, replay[:400]

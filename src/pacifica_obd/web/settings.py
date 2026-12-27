@@ -61,6 +61,19 @@ class Settings:
             f"http://{host}:{self.port}" for host in LOOPBACK_HOSTS if host != "[::1]"
         } | {f"http://[::1]:{self.port}"}
 
+    def origin_allowed(self, origin: str, host_header: str | None) -> bool:
+        """True if a page from ``origin`` may change something here.
+
+        With ``--allow-remote`` the page is opened under whatever address reaches this
+        machine, so its origin must equal the address asked for. The token, which is
+        mandatory there, is what really decides.
+        """
+        if origin in self.local_origins():
+            return True
+        host = (host_header or "").strip().lower()
+        return self.allow_remote and bool(host) \
+            and origin.lower() in (f"http://{host}", f"https://{host}")
+
 
 def resolve_token(explicit: str | bool | None) -> str | None:
     """Resolve ``--token``: a value, a generated one, or the env override.

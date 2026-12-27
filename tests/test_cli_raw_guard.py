@@ -8,49 +8,38 @@ opened so a refused command never touches the adapter.
 """
 from __future__ import annotations
 
-import argparse
 import contextlib
 import io
 from unittest import mock
+
+from fake_elm import FakeElm
 
 from pacifica_obd import cli
 
 PARSER = cli.build_parser()
 
 
-class FakeElm:
-    def __init__(self, port, baud, timeout=None):
-        self.sent: list[str] = []
-
-    def cmd(self, command, wait=None):
-        self.sent.append(command)
-        return ["OK"]
-
-    def close(self) -> None:
-        pass
-
-
-def run(argv: list[str], *, force_elm: bool = True):
-    """Run cmd_raw with the adapter faked; return (exit_code, elm_or_None)."""
+def run(argv: list[str]):
+    """Run cmd_raw with the adapter faked; return (exit_code, elm_or_None, stderr)."""
     args = PARSER.parse_args(argv)
     made: list[FakeElm] = []
 
-    def factory(port, baud, timeout=None):
-        elm = FakeElm(port, baud, timeout)
+    @contextlib.contextmanager
+    def open_elm(_args):
+        elm = FakeElm()
+        elm.port = "/dev/cu.fake"
         made.append(elm)
-        return elm
+        yield elm
 
     code = 0
     out = io.StringIO()
-    with mock.patch.object(cli, "find_port", return_value="/dev/cu.fake"), \
-            mock.patch.object(cli, "Elm327", side_effect=factory), \
+    with mock.patch.object(cli, "open_elm", side_effect=open_elm), \
             contextlib.redirect_stderr(out):
         try:
             cli.cmd_raw(args)
         except SystemExit as exc:
             code = exc.code if isinstance(exc.code, int) else 1
-    elm = made[0] if made else None
-    return code, elm, out.getvalue()
+    return code, made[0] if made else None, out.getvalue()
 
 
 def test_a_read_command_is_sent():
@@ -77,7 +66,7 @@ def test_the_confirm_tier_needs_confirm():
 def test_force_reaches_the_deny_tier_and_warns():
     code, elm, text = run(["raw", "2E F1 90 01", "--force", "--json"])
     assert code == 0, text
-    assert elm is not None and elm.sent == ["2E F1 90 01"], elm.sent if elm else None
+    assert elm is not None and elm.sent == ["2EF19001"], elm.sent if elm else None
     assert "--force" in text and "cannot undo" in text, text
 
 

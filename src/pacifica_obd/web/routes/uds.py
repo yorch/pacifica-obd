@@ -11,6 +11,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Query, Request
 
+from pacifica_obd import capture as capture_mod
 from pacifica_obd import pacifica_data
 from pacifica_obd.database import EcuDatabase
 from pacifica_obd.profiles import addresses as profile_addresses
@@ -40,20 +41,17 @@ async def modules(request: Request, body: DiscoveryRequest):
     timeout_ms = deps.parse_timeout_ms(body.timeout_ms)
 
     def job(ctx):
-        adapter = ctx.uds()
-        session_id = ctx.open_session("modules", body.model_dump())
-        try:
+        with ctx.session("modules", body.model_dump()) as record:
             result = service.discover_modules(
-                adapter, bus=body.bus, start=start, end=end, timeout_ms=timeout_ms,
+                ctx.uds(), bus=body.bus, start=start, end=end, timeout_ms=timeout_ms,
                 identify=body.identify, cancel=ctx.cancel,
                 progress=lambda event: ctx.progress(**event),
             )
+            record.vin = next((m["vin"] for m in result["modules"] if m.get("vin")), None)
             if ctx.store is not None:
                 for entry in result["modules"]:
-                    ctx.store.add_module(session_id, None, body.bus, entry)
+                    ctx.store.add_module(record.id, record.vin, entry["bus"], entry)
             return result
-        finally:
-            ctx.close_session(session_id)
 
     return await deps.run_job(worker, "uds-modules", job, timeout_s=600.0)
 
@@ -64,23 +62,20 @@ async def dtc_all(request: Request, body: DtcAllRequest):
     start = deps.parse_can_id(body.start)
     end = deps.parse_can_id(body.end)
     timeout_ms = deps.parse_timeout_ms(body.timeout_ms)
+    module = None if body.module is None else deps.parse_can_id(body.module)
 
     def job(ctx):
-        adapter = ctx.uds()
-        session_id = ctx.open_session("dtc-all", body.model_dump())
-        try:
+        with ctx.session("dtc-all", body.model_dump()) as record:
             result = service.read_module_dtcs(
-                adapter, bus=body.bus, start=start, end=end, module=body.module,
+                ctx.uds(), bus=body.bus, start=start, end=end, module=module,
                 timeout_ms=timeout_ms, cancel=ctx.cancel,
                 progress=lambda event: ctx.progress(**event),
             )
             if ctx.store is not None:
-                for record in result["modules"]:
-                    ctx.store.add_dtcs(session_id, None, record["bus"], record["request_id"],
-                                       record["dtcs"], record["raw"])
+                for row in result["modules"]:
+                    ctx.store.add_dtcs(record.id, None, row["bus"], row["request_id"],
+                                       row["dtcs"], row["raw"], read_status=row["status"])
             return result
-        finally:
-            ctx.close_session(session_id)
 
     return await deps.run_job(worker, "uds-dtc-all", job, timeout_s=900.0)
 
@@ -95,22 +90,17 @@ async def read_did(request: Request, body: ReadDidRequest):
         raise errors.validation("at least one DID is required")
 
     def job(ctx):
-        adapter = ctx.uds()
-        session_id = ctx.open_session("read-did", body.model_dump())
-        try:
-            result = service.read_dids(adapter, bus=body.bus, module=module, dids=dids,
+        with ctx.session("read-did", body.model_dump()) as record:
+            result = service.read_dids(ctx.uds(), bus=body.bus, module=module, dids=dids,
                                        timeout_ms=timeout_ms, cancel=ctx.cancel)
+            record.vin = result["vin"]
             if ctx.store is not None:
-                for record in result["dids"]:
+                for row in result["dids"]:
                     ctx.store.add_reading(
-                        session_id, result.get("vin"), body.bus, result["module"],
-                        record["did"], record.get("name"), record.get("hex"),
-                        record.get("ascii"), record["status"], record.get("raw"),
-                        category="did",
-                    )
+                        record.id, record.vin, row["bus"], row["module"], row["did"],
+                        row.get("name"), row.get("hex"), row.get("ascii"), row["status"],
+                        row.get("raw"), category="did")
             return result
-        finally:
-            ctx.close_session(session_id, "ok", result.get("vin"))
 
     return await deps.run_job(worker, "uds-read-did", job, timeout_s=180.0)
 
@@ -122,26 +112,23 @@ async def module_info(request: Request, body: ModuleInfoRequest):
     end = deps.parse_can_id(body.end)
     timeout_ms = deps.parse_timeout_ms(body.timeout_ms)
 
+    module = None if body.module is None else deps.parse_can_id(body.module)
+
     def job(ctx):
-        adapter = ctx.uds()
-        session_id = ctx.open_session("module-info", body.model_dump())
-        try:
+        with ctx.session("module-info", body.model_dump()) as record:
             result = service.module_info(
-                adapter, bus=body.bus, module=body.module, start=start, end=end,
+                ctx.uds(), bus=body.bus, module=module, start=start, end=end,
                 timeout_ms=timeout_ms, cancel=ctx.cancel,
                 progress=lambda event: ctx.progress(**event),
             )
+            record.vin = result["vin"]
             if ctx.store is not None:
-                for record in result["modules"]:
+                for row in result["modules"]:
                     ctx.store.add_reading(
-                        session_id, result.get("vin"), record["bus"], record["module"],
-                        record["did"], record.get("name"), record.get("hex"),
-                        record.get("ascii"), record["status"], record.get("raw"),
-                        category="module-info",
-                    )
+                        record.id, record.vin, row["bus"], row["module"], row["did"],
+                        row.get("name"), row.get("hex"), row.get("ascii"), row["status"],
+                        row.get("raw"), category="module-info")
             return result
-        finally:
-            ctx.close_session(session_id, "ok", result.get("vin"))
 
     return await deps.run_job(worker, "uds-module-info", job, timeout_s=600.0)
 
@@ -152,26 +139,26 @@ async def capture(request: Request, body: CaptureRequest):
     start = deps.parse_can_id(body.start)
     end = deps.parse_can_id(body.end)
     timeout_ms = deps.parse_timeout_ms(body.timeout_ms)
-    buses = ["can-c", "can-ihs"] if body.bus == "both" else [body.bus]
+    vin = deps.parse_vin(body.vin)
 
     def job(ctx):
-        adapter = ctx.uds()
-        session_id = ctx.open_session("capture", body.model_dump())
-        try:
-            result = service.capture_snapshot(
-                adapter, buses=buses, start=start, end=end, timeout_ms=timeout_ms,
-                vin=body.vin, store=ctx.store, session_id=session_id,
-                cancel=ctx.cancel, progress=lambda event: ctx.progress(**event),
+        with ctx.session("capture", body.model_dump()) as record:
+            result = capture_mod.capture_snapshot(
+                ctx.uds(), bus=body.bus, start=start, end=end, timeout_ms=timeout_ms, vin=vin,
+                assumed_vin=body.assumed_vin, allow_vin_mismatch=body.allow_vin_mismatch,
+                store=ctx.store, session_id=record.id, cancel=ctx.cancel,
+                progress=lambda event: ctx.progress(**event),
             )
+            record.vin = result["vin"]
+            if result["aborted"] and not result["cancelled"]:
+                record.status = "error"  # partial: the adapter failed or the VIN differs
             return result
-        finally:
-            ctx.close_session(session_id, "ok", result.get("vin"))
 
     return await deps.run_job(worker, "uds-capture", job, timeout_s=900.0)
 
 
 @router.get("/uds/module-map", summary="Known module addresses (offline, no adapter)")
-async def module_map(request: Request, ecu_db: str | None = Query(default=None)):
+async def module_map(request: Request):
     def build() -> dict:
         data: dict = {"bundled": {}, "external": None}
         for row in pacifica_data.modules():
@@ -183,15 +170,19 @@ async def module_map(request: Request, ecu_db: str | None = Query(default=None))
             })
         for rows in data["bundled"].values():
             rows.sort(key=lambda item: (item["request"], str(item["module"])))
-        db = EcuDatabase(path=ecu_db)
+        # Only the path the operator configured: a client naming a file could make the
+        # server open any database on this machine.
+        db = EcuDatabase()
         try:
             if db.available:
                 data["external"] = {
                     "path": str(db.path),
                     "modules": [
                         {"ecu": row["ecu"], "name": row["name"], "bus": row["bus"],
-                         "request": _id3(None if row["request"] is None else "%03X" % row["request"]),
-                         "response": _id3(None if row["response"] is None else "%03X" % row["response"])}
+                         "request": _id3(
+                             None if row["request"] is None else "%03X" % row["request"]),
+                         "response": _id3(
+                             None if row["response"] is None else "%03X" % row["response"])}
                         for row in db.pn_modules()
                     ],
                 }

@@ -5,9 +5,9 @@ Responsibilities kept here (so the route modules stay thin):
 * the async↔worker wiring — ``app.state.worker`` is the only thing that ever
   touches the adapter;
 * the **guard middleware**: Host validation (DNS-rebinding), bearer-token auth
-  (optional), Origin validation on non-GET requests, and security headers
-  including a strict CSP. No CORS middleware is ever added, so the app is
-  same-origin only;
+  (optional), same-origin checks plus the ``X-Pacifica-Request`` header on every
+  request that is not a plain read, and security headers including a strict CSP. No
+  CORS middleware is ever added, so the app is same-origin only;
 * the **error envelope** handlers;
 * the static mount (build-free front end served straight from the source tree).
 
@@ -17,6 +17,7 @@ is set True, and no write route exists to be disabled.
 
 from __future__ import annotations
 
+import os
 import re
 import secrets
 from contextlib import asynccontextmanager
@@ -28,10 +29,13 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from pacifica_obd.capture import tool_version
+from pacifica_obd.diag_session import HOLD_LIMIT_S
+from pacifica_obd.store import Store, db_path
 from pacifica_obd.web import errors
 from pacifica_obd.web.bus import BusWorker
 from pacifica_obd.web.confirm import ConfirmTokenStore
-from pacifica_obd.web.deps import build_worker, default_store_factory
+from pacifica_obd.web.deps import build_worker
 from pacifica_obd.web.reports import ReportRegistry
 from pacifica_obd.security import SecurityLeaseStore
 from pacifica_obd.web.settings import Settings
@@ -43,12 +47,6 @@ STATIC_DIR = Path(__file__).parent / "static"
 # stays True so an accidental import cannot enable writes.
 READ_ONLY = True
 
-# Routes that can change a module or a stored secret, or spend money. They require
-# the custom header as well as a JSON body and a same-origin Origin (design §4.5).
-_WRITE_PREFIXES = ("/api/writes/", "/api/security/unlock", "/api/ai/keys/",
-                   "/api/ai/chat", "/api/ai/test", "/api/ai/tasks/", "/api/raw")
-_WRITE_EXACT = ("/api/ai/keys", "/api/ai/config", "/api/ai/conversations")
-
 _CSP = (
     "default-src 'self'; img-src 'self' data:; connect-src 'self'; "
     "style-src 'self'; script-src 'self'; font-src 'self'; object-src 'none'; "
@@ -59,15 +57,6 @@ _REPORT_CSP = (
     "default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
     "frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
 )
-
-
-def tool_version() -> str:
-    try:
-        from importlib.metadata import version
-
-        return version("pacifica-obd")
-    except Exception:  # noqa: BLE001
-        return "0.1.0"
 
 
 def _hostname(header: str | None) -> str:
@@ -86,7 +75,7 @@ def _envelope(exc: errors.ApiError, redact) -> JSONResponse:
 
 
 def _report_document_path(path: str) -> bool:
-    """Report documents are addressed by an unguessable 96-bit id, not by token.
+    """Report documents are addressed by an unguessable 128-bit id, not by token.
 
     A browser cannot send an ``Authorization`` header on an iframe/anchor
     navigation, so the review HTML and its downloads rely on the report id being
@@ -98,9 +87,49 @@ def _report_document_path(path: str) -> bool:
     if len(parts) < 4 or parts[0] != "api" or parts[1] != "reports":
         return False
     report_id, action = parts[2], parts[3]
-    if not re.fullmatch(r"[0-9a-f]{12}", report_id):
+    if not re.fullmatch(r"[0-9a-f]{32}", report_id):
         return False
     return action in ("html", "zip") or (action == "download" and len(parts) == 5)
+
+
+def _refusal(request: Request, settings: Settings) -> errors.ApiError | None:
+    """Why this request may not reach a route, or None if it may."""
+    path = request.url.path
+    headers = request.headers
+    if not settings.allow_remote \
+            and _hostname(headers.get("host")) not in ("127.0.0.1", "localhost", "::1"):
+        return errors.ApiError(
+            "foreign_host", "auth", "Host header is not a loopback address", http_status=403,
+            status="rejected", detail={"hint": "bind 127.0.0.1; use --allow-remote to relax"})
+    if not path.startswith("/api"):
+        return None
+    # Some GETs talk to the car or to a paid provider, and any page can make a browser
+    # send a GET. Browsers name the requesting site; other clients leave this out.
+    if headers.get("sec-fetch-site", "none") not in ("same-origin", "none"):
+        return errors.ApiError("cross_site", "auth", "request from another site refused",
+                               http_status=403, status="rejected")
+    if settings.auth_required and not _report_document_path(path):
+        header = headers.get("authorization", "")
+        token = header[7:] if header.lower().startswith("bearer ") else ""
+        # Bytes: compare_digest raises on non-ASCII text. Header text is latin-1.
+        if not secrets.compare_digest(token.encode("latin-1", "replace"),
+                                      (settings.token or "").encode("utf-8")):
+            return errors.ApiError("auth_required", "auth", "missing or invalid bearer token",
+                                   status="rejected")
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    origin = headers.get("origin")
+    if origin and not settings.origin_allowed(origin, headers.get("host")):
+        return errors.ApiError("bad_origin", "auth", "cross-origin request refused",
+                               http_status=403, status="rejected", detail={"origin": origin})
+    # A form on another page cannot set a custom header, so requiring one on every
+    # change is a second, independent check.
+    if headers.get("x-pacifica-request") != "1":
+        return errors.ApiError(
+            "missing_request_header", "auth",
+            "this operation requires the X-Pacifica-Request header", http_status=403,
+            status="rejected")
+    return None
 
 
 def _ai_redactor():
@@ -120,6 +149,12 @@ def _ai_redactor():
 
 def create_app(settings: Settings | None = None, *, worker: BusWorker | None = None) -> FastAPI:
     settings = settings or Settings()
+    if settings.demo and not os.environ.get("PACIFICA_OBD_HOME"):
+        # The launcher isolates every demo. This covers a direct caller that did not
+        # choose a folder: demo data must never end up in the user's own history.
+        from pacifica_obd.web.demo import isolate_data
+
+        isolate_data()
     # Scrub key-shaped material from every log record before it can be emitted.
     try:
         from pacifica_obd.web.ai.keys import install_logging_filter
@@ -141,11 +176,15 @@ def create_app(settings: Settings | None = None, *, worker: BusWorker | None = N
             yield
         finally:
             app.state.worker.stop()
+            if settings.demo:
+                from pacifica_obd.web.demo import discard_data
+
+                discard_data()
 
     app = FastAPI(
         title="pacifica-obd web",
         version=tool_version(),
-        docs_url="/api/docs",
+        docs_url=None,  # Swagger UI loads from a CDN, which the CSP rightly blocks
         redoc_url=None,
         openapi_url="/api/openapi.json",
         lifespan=lifespan,
@@ -153,7 +192,7 @@ def create_app(settings: Settings | None = None, *, worker: BusWorker | None = N
     app.state.settings = settings
     app.state.read_only = bool(settings.read_only)
     app.state.reports = ReportRegistry()
-    app.state.security = SecurityLeaseStore(ttl_s=30.0)
+    app.state.security = SecurityLeaseStore(ttl_s=HOLD_LIMIT_S)
     app.state.confirm = ConfirmTokenStore(ttl_s=120.0)
     app.state.ai_rate_limiter = None  # created lazily by the AI routes
 
@@ -162,14 +201,13 @@ def create_app(settings: Settings | None = None, *, worker: BusWorker | None = N
     app.state.worker = worker
 
     if settings.demo:
-        # Seed the demo DB and hand the worker a ready store.
         from pacifica_obd.web.demo import seed_store
 
-        store = default_store_factory()
-        seed_store(store)
-        worker.store_factory = (lambda: store) if store is not None else (lambda: None)
-        worker._store = store
-        worker._store_ready = True
+        seed_store(worker.store())
+    elif db_path().exists():
+        # Opened once for writing, so that a database of an older version is brought up
+        # to date before the read-only screens use it.
+        Store().close()
 
     # The worker is started eagerly so a non-lifespan ASGI test client still has
     # one; the lifespan handler is idempotent.
@@ -178,56 +216,9 @@ def create_app(settings: Settings | None = None, *, worker: BusWorker | None = N
     # -- guard middleware --------------------------------------------------
     @app.middleware("http")
     async def guard(request: Request, call_next):
-        settings_: Settings = request.app.state.settings
+        refusal = _refusal(request, request.app.state.settings)
+        response = _envelope(refusal, redact) if refusal else await call_next(request)
         path = request.url.path
-
-        if not settings_.allow_remote:
-            hostname = _hostname(request.headers.get("host"))
-            if hostname not in ("127.0.0.1", "localhost", "::1"):
-                return _envelope(
-                    errors.ApiError("foreign_host", "auth",
-                                    "Host header is not a loopback address",
-                                    http_status=403, status="rejected",
-                                    detail={"hint": "bind 127.0.0.1; use --allow-remote to relax"}),
-                    redact,
-                )
-
-        if path.startswith("/api"):
-            if settings_.auth_required and not _report_document_path(path):
-                header = request.headers.get("authorization", "")
-                token = header[7:] if header.lower().startswith("bearer ") else ""
-                if not token or not secrets.compare_digest(token, settings_.token or ""):
-                    return _envelope(
-                        errors.ApiError("auth_required", "auth",
-                                        "missing or invalid bearer token",
-                                        status="rejected"),
-                        redact,
-                    )
-            if request.method not in ("GET", "HEAD", "OPTIONS"):
-                origin = request.headers.get("origin")
-                if origin and origin not in settings_.local_origins():
-                    return _envelope(
-                        errors.ApiError("bad_origin", "auth",
-                                        "cross-origin request refused",
-                                        http_status=403, status="rejected",
-                                        detail={"origin": origin}),
-                        redact,
-                    )
-                needs_header = (
-                    any(path.startswith(prefix) for prefix in _WRITE_PREFIXES)
-                    or path.rstrip("/") in _WRITE_EXACT
-                )
-                if needs_header and request.headers.get("x-pacifica-request") != "1":
-                    return _envelope(
-                        errors.ApiError(
-                            "missing_request_header", "auth",
-                            "this operation requires the X-Pacifica-Request header",
-                            http_status=403, status="rejected",
-                        ),
-                        redact,
-                    )
-
-        response = await call_next(request)
         is_report_html = path.endswith("/html") and "/reports/" in path
         response.headers["Content-Security-Policy"] = _REPORT_CSP if is_report_html else _CSP
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -240,6 +231,14 @@ def create_app(settings: Settings | None = None, *, worker: BusWorker | None = N
     @app.exception_handler(errors.ApiError)
     async def _api_error(request: Request, exc: errors.ApiError):
         return _envelope(exc, redact)
+
+    from pacifica_obd.web.ai.keys import KeyStoreError
+
+    @app.exception_handler(KeyStoreError)
+    async def _key_store_error(request: Request, exc: KeyStoreError):
+        # Something the user can fix (file permissions), not a server fault.
+        return _envelope(errors.ApiError("key_store", "validation", str(exc),
+                                         http_status=409), redact)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(request: Request, exc: RequestValidationError):

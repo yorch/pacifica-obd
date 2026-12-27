@@ -4,6 +4,9 @@ The streams are ordinary jobs on the :class:`BusWorker` thread that publish
 events into their :class:`StreamChannel`; the HTTP handler only fans those events
 out as SSE. Because the acquisition job *holds the bus*, a concurrent scan is
 refused with 409 ``bus_busy`` rather than interleaving on the wire.
+
+A stream nobody watches ends by itself, so a closed tab cannot hold the adapter for
+ever. A recording goes on without a viewer, up to :data:`RECORDING_LIMIT_S`.
 """
 
 from __future__ import annotations
@@ -12,19 +15,32 @@ import asyncio
 import json
 import time
 from datetime import datetime, timezone
+from typing import Callable
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import StreamingResponse
 
+from pacifica_obd import capture
 from pacifica_obd.adapter import configure_bus
-from pacifica_obd.profiles import response_id as module_response_id
-from pacifica_obd.uds import enter_session, read_did
+from pacifica_obd.obd_generic import select_live
+from pacifica_obd.profiles import year_from_vin
+from pacifica_obd.store import logging_enabled
+from pacifica_obd.uds import read_did, read_wait
 from pacifica_obd.web import deps, errors, service
 from pacifica_obd.web.schemas import MonitorStartRequest, StopRequest, WatchStartRequest
 
 router = APIRouter()
 
 DEFAULT_WATCH = ["RPM", "SPEED", "COOLANT_TEMP", "ENGINE_LOAD", "CONTROL_MODULE_VOLTAGE"]
+
+#: How long an unrecorded stream goes on with nobody watching (a reload is shorter).
+ORPHAN_S = 15.0
+RECORDING_LIMIT_S = 4 * 3600.0
+MIN_INTERVAL_MS, MAX_INTERVAL_MS = 50, 60_000
+#: How often to look for viewers while a stream waits for its next cycle.
+LOOK_S = 1.0
+#: How long Stop waits for the bus to become free before it answers.
+STOP_WAIT_S = 3.0
 
 _SSE_HEADERS = {
     "Cache-Control": "no-cache",
@@ -37,221 +53,223 @@ def _now_ms() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
-def _pid_hex(command) -> str | None:
-    text = service.command_text(command)
-    if text.startswith("01") and len(text) >= 4:
-        return text[2:4]
-    return None
+def _connected_vin(ctx, read_vin: Callable[[], str | None]) -> str | None:
+    """The VIN to record under: only what this car reports, never the last one seen."""
+    vin = read_vin()
+    if vin and ctx.store is not None:
+        ctx.store.upsert_vehicle(vin, year=year_from_vin(vin))
+    return vin
 
 
-def _pid_entry(command, resp) -> dict:
-    base = {"key": command.name, "label": command.name, "module": "PCM",
-            "did": _pid_hex(command), "value": None, "unit": None, "text": None}
-    if resp.is_null():
-        base["status"] = "no_response"
-        return base
-    payload = service.jsonable(resp.value)
-    if isinstance(payload, dict) and "value" in payload:
-        base.update({"value": payload.get("value"), "unit": payload.get("unit"), "status": "ok"})
-    else:
-        base.update({"text": str(payload), "status": "ok"})
-    return base
+def _pid_values(conn, commands) -> list[dict]:
+    values = []
+    for row in service.obd_live_rows(conn, commands):
+        entry = {"key": row["name"], "label": row["name"], "module": "PCM", "bus": "can-c",
+                 "did": row["command"][2:4] if row["command"].startswith("01") else None,
+                 "value": None, "unit": None, "text": None, "status": row["status"]}
+        value = row["value"]
+        if isinstance(value, dict) and "value" in value:
+            entry.update(value=value["value"], unit=value.get("unit"))
+        elif value is not None:
+            entry["text"] = str(value)
+        values.append(entry)
+    return values
+
+
+def _did_value(bus: str, rid: str, record: dict) -> dict:
+    text = record.get("hex")
+    return {
+        "key": f"{rid}:{record['did']}", "label": record.get("name") or record["did"],
+        "module": rid, "bus": bus, "did": record["did"],
+        # One or two bytes make a number; anything longer is text or a structure.
+        "value": int(text, 16) if text and len(text) <= 4 else None,
+        "unit": None, "text": record.get("ascii") or text, "status": record["status"],
+        "raw": record.get("raw"),
+    }
+
+
+class _Audience:
+    """When somebody last watched a stream.
+
+    Looked at often, not once per cycle: with a slow cycle a page reload could fall on
+    just that moment and end a stream that was watched all along.
+    """
+
+    def __init__(self, channel):
+        self._channel = channel
+        self._seen = time.monotonic()
+
+    def look(self) -> None:
+        if self._channel.subscribers:
+            self._seen = time.monotonic()
+
+    def away_s(self) -> float:
+        self.look()
+        return time.monotonic() - self._seen
+
+    def wait(self, cancel, until: float) -> None:
+        """Wait for ``cancel`` until then: Stop must free the bus at once."""
+        while not cancel.wait(max(0.0, min(LOOK_S, ORPHAN_S / 4, until - time.monotonic()))):
+            self.look()
+            if time.monotonic() >= until:
+                return
+
+
+def _recording_off(why: str) -> errors.ApiError:
+    return errors.ApiError(
+        "recording_unavailable", "validation",
+        f"this cannot be saved: {why}. Turn saving off to only watch it", http_status=409)
+
+
+def _poll(ctx, record, params: dict, read_cycle: Callable[[Callable], list[dict]],
+          **about) -> dict:
+    """Read, publish and record one cycle after another until something ends it.
+
+    ``record`` is None when the stream is not recorded. ``read_cycle`` gets a function
+    to call now and then during a long cycle.
+    """
+    source, interval = params["source"], params["interval_ms"] / 1000
+    common = {"source": source, "requested_ms": params["interval_ms"],
+              "recording": record is not None}
+    started, audience = time.monotonic(), _Audience(ctx.job.channel)
+    count, reason = 0, "stopped"
+    ctx.job.recording = record.id if record else None
+    ctx.emit("status", {"state": "running", "interval_s": interval, **common, **about})
+    while not ctx.cancelled():
+        cycle = time.monotonic()
+        if record is None and audience.away_s() >= ORPHAN_S:
+            reason = "no_viewers"
+            break
+        if record is not None and cycle - started >= RECORDING_LIMIT_S:
+            reason = "recording_limit"
+            break
+        values, now = read_cycle(audience.look), _now_ms()
+        if ctx.cancelled():
+            break  # an interrupted cycle is not a full set of values
+        count += 1
+        if record is not None:
+            ctx.store.add_samples(record.id, record.vin, [
+                {"bus": v["bus"], "module": v["module"], "did": v["did"] or "?",
+                 "name": v["label"], "value_num": v["value"], "value_text": v["text"],
+                 "unit": v["unit"], "status": v["status"], "raw": v.get("raw"), "ts": now}
+                for v in values])
+        rate = round(count / max(1e-6, time.monotonic() - started), 2)
+        ctx.emit("sample", {"t": now, "seq": count, "source": source, "values": {
+            v["key"]: {name: item for name, item in v.items() if name != "raw"}
+            for v in values}})
+        ctx.emit("status", {"state": "running", "samples": count, "achieved_hz": rate, **common})
+        audience.wait(ctx.cancel, cycle + interval)
+    if record is not None:
+        record.status = "ok"  # being stopped is how a recording normally ends
+    ctx.emit("status", {"state": "stopped", "samples": count, "reason": reason})
+    return {"samples": count, "reason": reason}
+
+
+def _recorded(ctx, name: str, params: dict, run: Callable) -> dict:
+    if not params["store"]:
+        return run(None)
+    with ctx.session(name, params) as record:
+        if record.id is None:
+            # Never "recording" with nothing behind it: the user would drive for hours.
+            raise _recording_off("the database cannot be written")
+        return run(record)
 
 
 def _watch_body(params: dict):
-    def job(ctx):
-        import obd
+    commands, rejected = select_live(params["values"] or DEFAULT_WATCH)
+    if rejected or not commands:
+        # A watch must never become the way to send a mode-04 clear.
+        raise errors.validation(f"not a read-only PID: {', '.join(rejected)}")
 
-        conn = ctx.obd()
-        names = params["values"] or DEFAULT_WATCH
-        requested = [getattr(obd.commands, name) for name in names if hasattr(obd.commands, name)]
-        commands = [c for c in requested if service.is_read_only_command(c)]
-        if not commands:
-            refused = sorted({c.name for c in requested if not service.is_read_only_command(c)}
-                             | {name for name in names if not hasattr(obd.commands, name)})
-            raise ValueError(f"not a read-only PID: {', '.join(refused) or ', '.join(names)}")
-        interval = max(0.05, params["interval_ms"] / 1000)
-        recording = bool(params.get("store"))
-        session_id = ctx.open_session("watch", params) if recording else None
-        vin = None
-        if recording and ctx.store is not None:
-            row = ctx.store.latest_vehicle()
-            vin = row.get("vin") if row else None
-        count = 0
-        started = time.monotonic()
-        ctx.emit("status", {"state": "running", "source": "pid",
-                            "requested_ms": params["interval_ms"], "interval_s": interval,
-                            "signals": [c.name for c in commands], "recording": recording})
-        try:
-            while not ctx.cancelled():
-                cycle = time.monotonic()
-                values: dict[str, dict] = {}
-                for command in commands:
-                    if ctx.cancelled():
-                        break
-                    resp = conn.query(command)
-                    entry = _pid_entry(command, resp)
-                    values[entry["key"]] = entry
-                    if recording and ctx.store is not None:
-                        ctx.store.add_sample(
-                            session_id, vin, "can-c", entry["module"], entry["did"] or "?",
-                            entry["label"], entry["value"], entry["text"], entry["unit"],
-                            entry["status"], None,
-                        )
-                count += 1
-                elapsed = time.monotonic() - started
-                ctx.emit("sample", {"t": _now_ms(), "seq": count, "source": "pid",
-                                    "values": values})
-                ctx.emit("status", {"state": "running", "source": "pid", "samples": count,
-                                    "requested_ms": params["interval_ms"],
-                                    "achieved_hz": round(count / elapsed, 2) if elapsed else None,
-                                    "recording": recording})
-                delay = interval - (time.monotonic() - cycle)
-                if delay > 0:
-                    time.sleep(delay)
-        finally:
-            ctx.close_session(session_id, "ok", vin)
-            ctx.emit("status", {"state": "stopped", "samples": count})
-        return {"samples": count, "achieved_hz": round(count / max(1e-6, time.monotonic() - started), 2)}
+    def job(ctx):
+        def run(record):
+            conn = ctx.obd()
+            service.require_link(conn)
+            if record is not None:
+                record.vin = _connected_vin(ctx, lambda: service.obd_vin(conn))
+            return _poll(ctx, record, params, lambda _look: _pid_values(conn, commands),
+                         signals=[command.name for command in commands])
+
+        return _recorded(ctx, "watch", params, run)
 
     return job
 
 
 def _monitor_body(params: dict):
+    dids = [deps.parse_did(did) for did in params["dids"]]
+    if not dids:
+        raise errors.validation("no DIDs selected")
+    bus, timeout_ms = params["bus"], params["timeout_ms"]
+    wait = read_wait(timeout_ms)
+
     def job(ctx):
-        adapter = ctx.uds()
-        dids = [service.parse_did(did) for did in params["dids"]]
-        if not dids:
-            raise ValueError("no DIDs selected")
-        wait = service.read_wait(params["timeout_ms"])
-        bus = params["bus"]
-        interval = max(0.05, params["interval_ms"] / 1000)
-        recording = bool(params.get("store"))
-        session_id = ctx.open_session("monitor", params) if recording else None
+        def run(record):
+            adapter = ctx.uds()
+            if record is not None:
+                record.vin = _connected_vin(ctx, lambda: service.uds_vin(
+                    adapter, bus=bus, timeout_ms=timeout_ms, cancel=ctx.cancel))
+            if params["module"] is not None:
+                modules = ["%03X" % params["module"]]
+            else:
+                modules = [m["request_id"] for m in service.discover_modules(
+                    adapter, bus=bus, start=params["start"], end=params["end"],
+                    timeout_ms=timeout_ms, cancel=ctx.cancel)["modules"]]
+                if not modules and not ctx.cancelled():
+                    raise ValueError("no modules responded")
+            configure_bus(adapter, bus, timeout_ms)
 
-        if params.get("module") is not None:
-            modules = [service.as_request_id(params["module"])]
-        else:
-            modules = []
-
-        configure_bus(adapter, bus, params["timeout_ms"])
-        if not modules:
-            modules = [target["request_id"] for target in service.probe_modules(
-                adapter, start=params["start"], end=params["end"], wait=wait,
-                receive=module_response_id, cancel=ctx.cancel,
-            )]
-        if not modules:
-            raise ValueError("no modules responded")
-        expects: dict[str, str | None] = {}
-        for rid in modules:
-            mapped, ok = service.address_module(adapter, rid)
-            if not ok:
-                continue
-            expects[rid] = enter_session(adapter, rid, wait) or mapped
-        count = 0
-        started = time.monotonic()
-        ctx.emit("status", {"state": "running", "source": "did", "modules": modules,
-                            "dids": ["%04X" % did for did in dids],
-                            "requested_ms": params["interval_ms"], "recording": recording})
-        try:
-            while not ctx.cancelled():
-                cycle = time.monotonic()
-                values: dict[str, dict] = {}
+            def read_cycle(look) -> list[dict]:
+                values = []
                 for rid in modules:
-                    if ctx.cancelled():
-                        break
-                    mapped, ok = service.address_module(adapter, rid)
-                    if not ok:
-                        continue
-                    expects[rid] = enter_session(adapter, rid, wait) or mapped
+                    expected = capture.open_module(adapter, rid, wait=wait)
                     for did in dids:
-                        record = read_did(adapter, did, wait, expect_header=expects[rid])
-                        key = "%s:%04X" % (rid, did)
-                        number = None
-                        hex_value = record.get("hex")
-                        if hex_value and len(hex_value) <= 4:
-                            try:
-                                number = int(hex_value, 16)
-                            except ValueError:
-                                number = None
-                        entry = {
-                            "key": key, "label": record.get("name") or "%04X" % did,
-                            "module": rid, "did": "%04X" % did, "value": number,
-                            "unit": None, "text": record.get("ascii") or hex_value,
-                            "status": record["status"],
-                        }
-                        values[key] = entry
-                        if recording and ctx.store is not None:
-                            ctx.store.add_sample(
-                                session_id, None, bus, rid, entry["did"], entry["label"],
-                                number, entry["text"], None, entry["status"], record.get("raw"),
-                            )
-                count += 1
-                elapsed = time.monotonic() - started
-                ctx.emit("sample", {"t": _now_ms(), "seq": count, "source": "did",
-                                    "values": values})
-                ctx.emit("status", {"state": "running", "source": "did", "samples": count,
-                                    "requested_ms": params["interval_ms"],
-                                    "achieved_hz": round(count / elapsed, 2) if elapsed else None,
-                                    "recording": recording})
-                delay = interval - (time.monotonic() - cycle)
-                if delay > 0:
-                    time.sleep(delay)
-        finally:
-            ctx.close_session(session_id, "ok", None)
-            ctx.emit("status", {"state": "stopped", "samples": count})
-        return {"samples": count}
+                        if ctx.cancelled():
+                            return values
+                        look()
+                        values.append(_did_value(bus, rid, read_did(
+                            adapter, did, wait, expect_header=expected)))
+                return values
+
+            return _poll(ctx, record, params, read_cycle, modules=modules,
+                         dids=["%04X" % did for did in dids])
+
+        return _recorded(ctx, "monitor", params, run)
 
     return job
 
 
+def _start(request: Request, body, source: str, selection: dict) -> dict:
+    """Validate *before* starting: a refused name must not become a stream."""
+    if body.store and not logging_enabled():
+        raise _recording_off("the server was started without recording (--no-log)")
+    params = {
+        "source": source, **selection, "bus": body.bus, "store": body.store,
+        "module": None if body.module is None else deps.parse_can_id(body.module),
+        "start": deps.parse_can_id(body.start), "end": deps.parse_can_id(body.end),
+        "timeout_ms": deps.parse_timeout_ms(body.timeout_ms),
+        "interval_ms": min(MAX_INTERVAL_MS, max(MIN_INTERVAL_MS, body.interval_ms)),
+    }
+    name, build = ("watch", _watch_body) if source == "pid" else ("monitor", _monitor_body)
+    run = deps.parse(build, params)
+    stream_id = deps.start_stream(deps.get_worker(request), name, run)
+    return {"stream_id": stream_id, "source": source, "params": params}
+
+
 @router.post("/live/watch/start", summary="Start a PID watch (SSE stream)")
 async def watch_start(request: Request, body: WatchStartRequest):
-    worker = deps.get_worker(request)
-    # Validate *before* starting: a watch must never be the path that sends a
-    # mode-04 clear. The allowlist is the same one the service layer uses.
-    if body.source == "pid":
-        import obd as obd_commands
-
-        for name in body.values:
-            command = getattr(obd_commands.commands, name, None)
-            if command is None:
-                raise errors.validation(f"unknown PID: {name}")
-            if not service.is_read_only_command(command):
-                raise errors.validation(f"not a read-only PID: {name}")
-    params = {
-        "source": body.source, "values": body.values, "module": body.module,
-        "bus": body.bus, "start": deps.parse_can_id(body.start),
-        "end": deps.parse_can_id(body.end), "timeout_ms": deps.parse_timeout_ms(body.timeout_ms),
-        "interval_ms": max(50, int(body.interval_ms)), "store": body.store,
-    }
-    body_fn = _watch_body(params) if body.source == "pid" else _monitor_body({**params, "dids": body.values})
-    stream_id = deps.start_stream(worker, "watch" if body.source == "pid" else "monitor", body_fn)
-    return {"stream_id": stream_id, "source": body.source, "params": params}
+    return _start(request, body, body.source,
+                  {"values": body.values} if body.source == "pid" else {"dids": body.values})
 
 
 @router.post("/uds/monitor/start", summary="Start a UDS DID monitor (SSE stream)")
 async def monitor_start(request: Request, body: MonitorStartRequest):
-    worker = deps.get_worker(request)
-    params = {
-        "source": "did", "dids": body.dids, "module": body.module, "bus": body.bus,
-        "start": deps.parse_can_id(body.start), "end": deps.parse_can_id(body.end),
-        "timeout_ms": deps.parse_timeout_ms(body.timeout_ms),
-        "interval_ms": max(50, int(body.interval_ms)), "store": body.store,
-    }
-    stream_id = deps.start_stream(worker, "monitor", _monitor_body(params))
-    return {"stream_id": stream_id, "source": "did", "params": params}
+    return _start(request, body, "did", {"dids": body.dids})
 
 
-@router.get("/live/streams", summary="Active and recent streams")
+@router.get("/live/streams", summary="Active and recent streams, with why each failed")
 async def streams(request: Request):
     worker = deps.get_worker(request)
-    return {
-        "streams": [
-            {**item.snapshot(), "subscribers": item.channel.subscribers}
-            for item in worker.jobs() if item.holds_bus
-        ]
-    }
+    return {"streams": [job.snapshot() for job in worker.jobs() if job.holds_bus]}
 
 
 @router.post("/live/watch/stop", summary="Stop a stream")
@@ -261,8 +279,11 @@ async def watch_stop(request: Request, body: StopRequest):
     if job is None:
         raise errors.not_found(f"no stream {body.stream_id}", code="stream_not_found")
     worker.cancel(body.stream_id)
-    job.channel.publish("done", {"reason": "stopped"})
-    return {"stopped": True, "stream_id": body.stream_id}
+    # The next click is often a scan, which is refused until the bus is really free.
+    deadline = time.monotonic() + STOP_WAIT_S
+    while job.finished is None and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    return {"stopped": True, "stream_id": body.stream_id, "finished": job.finished is not None}
 
 
 @router.post("/uds/monitor/stop", summary="Stop a UDS monitor")

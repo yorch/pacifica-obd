@@ -54,7 +54,8 @@ class CaptureResult:
     vin: str | None = None
     profile_id: str | None = None
     modules: list[Module] = field(default_factory=list)
-    dtc_reads: list[dict] = field(default_factory=list)  # {"bus","request_id","status","dtcs":[Dtc]}
+    # {"bus","request_id","status","dtcs":[Dtc]}
+    dtc_reads: list[dict] = field(default_factory=list)
     readings: list[Reading] = field(default_factory=list)
 
     def as_dict(self) -> dict:

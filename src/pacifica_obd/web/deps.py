@@ -12,8 +12,9 @@ from typing import Any, Callable
 
 from pacifica_obd.adapter import AdapterError
 from pacifica_obd.elm import Elm327Error
+from pacifica_obd.profiles import looks_like_vin, normalize_vin
 from pacifica_obd.store import Store, logging_enabled
-from pacifica_obd.web import errors
+from pacifica_obd.web import errors, service
 from pacifica_obd.web.bus import (
     BusBusy,
     BusWorker,
@@ -55,7 +56,9 @@ def build_backend(settings: Settings):
     )
 
 
-def build_worker(settings: Settings, store_factory: Callable[[], Store | None] | None = None) -> BusWorker:
+def build_worker(
+    settings: Settings, store_factory: Callable[[], Store | None] | None = None
+) -> BusWorker:
     worker = BusWorker(build_backend(settings), bus=settings.bus)
     worker.store_factory = store_factory or default_store_factory
     return worker
@@ -63,8 +66,6 @@ def build_worker(settings: Settings, store_factory: Callable[[], Store | None] |
 
 def parse(fn: Callable, value):
     """Run a service-layer validator; a ``ValueError`` becomes a 400 envelope."""
-    from pacifica_obd.web import service
-
     try:
         return fn(value)
     except ValueError as exc:
@@ -72,21 +73,23 @@ def parse(fn: Callable, value):
 
 
 def parse_can_id(value) -> int:
-    from pacifica_obd.web import service
-
     return parse(service.parse_can_id, value)
 
 
 def parse_did(value) -> int:
-    from pacifica_obd.web import service
-
     return parse(service.parse_did, value)
 
 
 def parse_timeout_ms(value) -> int:
-    from pacifica_obd.web import service
-
     return parse(service.parse_timeout_ms, value)
+
+
+def parse_vin(value: str | None) -> str | None:
+    """A VIN someone typed; a wrong one would file a car's history under another."""
+    vin = normalize_vin(value)
+    if vin and not looks_like_vin(vin):
+        raise errors.validation("not a VIN: 17 letters and digits, without I, O or Q")
+    return vin
 
 
 def get_worker(request) -> BusWorker:

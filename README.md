@@ -1,152 +1,161 @@
 # pacifica-obd
 
-An OBD-II diagnostics toolkit for a **2021 Chrysler Pacifica** talking to a
-**vLinker FS (FTDI FT230X)** USB adapter, built on
+An OBD-II and UDS diagnostics toolkit for a **2021 Chrysler Pacifica** talking to
+a **vLinker FS** (FTDI FT230X) USB adapter, built on
 [python-OBD](https://github.com/brendan-w/python-OBD) and managed with
-[uv](https://docs.astral.sh/uv/).
+[uv](https://docs.astral.sh/uv/). It runs on your own computer and keeps what it
+reads there.
 
-## Why a script instead of a GUI app?
+Three front ends share one diagnostics layer:
 
-`python-OBD` is a **library**. This project wraps it in a small CLI so you can
-script, log, and automate diagnostics — and extend it however you like. If you
-want a ready-made mouse-driven GUI instead, use
-[pyobd](https://github.com/barracuda-fsh/pyobd) (which is itself built on top of
-python-OBD). See the "python-OBD vs pyobd" note at the bottom.
+| Front end | Start it | For |
+|---|---|---|
+| **Web UI** | `uv run pacifica-obd web` | Plain-words dashboard, live charts, history, reports, optional AI assistant |
+| **Terminal UI** | `uv run pacifica-obd tui` | Keyboard and mouse, no browser |
+| **CLI** | `uv run pacifica-obd <command>` | Scripts, JSON output, logging |
 
 ## Setup
 
 ```sh
+git clone https://github.com/yorch/pacifica-obd.git
 cd pacifica-obd
-uv sync          # creates .venv and installs deps
+uv sync                 # CLI and terminal UI
+uv sync --extra web     # also the web UI
 ```
 
-## Usage
+## Web UI
+
+Try it with no car and no adapter:
+
+```sh
+uv sync --extra web
+uv run pacifica-obd web --demo --open
+```
+
+Demo mode shows a made-up car and writes to a temporary folder of its own, so it
+never touches your history. With the adapter plugged in, leave out `--demo`. The
+server listens on `http://127.0.0.1:8765` and is **read-only** unless started
+with `--allow-writes`. See [`docs/usage.md`](docs/usage.md#web).
+
+## CLI
 
 ```sh
 uv run pacifica-obd ports          # list serial ports (finds the vLinker FS)
 uv run pacifica-obd info           # adapter + vehicle + protocol info
-uv run pacifica-obd vin            # read the VIN (mode 09 02)
-uv run pacifica-obd dtc            # read stored + pending trouble codes
+uv run pacifica-obd vin            # read the VIN
+uv run pacifica-obd scan           # one-shot: VIN + codes + PID count
+uv run pacifica-obd dtc            # stored, pending and permanent codes
 uv run pacifica-obd dtc --clear    # read, then clear (asks to confirm)
-uv run pacifica-obd live           # dump current value of every supported PID
-uv run pacifica-obd watch          # live dashboard (Ctrl-C to stop)
+uv run pacifica-obd readiness      # readiness / I-M monitors
+uv run pacifica-obd freeze         # freeze-frame snapshot behind a code
+uv run pacifica-obd live           # current value of every supported PID
 uv run pacifica-obd watch --pids RPM,SPEED,COOLANT_TEMP
-uv run pacifica-obd watch --csv drive.csv            # log every sample to CSV
-uv run pacifica-obd readiness      # readiness / I-M monitors (pre-emissions test)
-uv run pacifica-obd freeze         # freeze-frame snapshot behind a DTC (mode 02)
-uv run pacifica-obd scan           # one-shot: VIN + DTCs + PID count
-uv run pacifica-obd raw ATI ATRV   # raw AT/OBD/UDS commands (see docs)
-uv run pacifica-obd modules        # discover UDS modules on CAN-C (read-only)
+uv run pacifica-obd watch --csv drive.csv
+
+uv run pacifica-obd modules                       # UDS modules on CAN-C
 uv run pacifica-obd modules --bus can-ihs --identify --json
-uv run pacifica-obd dtc-all        # read DTCs from every module on CAN-C
-uv run pacifica-obd dtc-all --bus both --json
-uv run pacifica-obd read-did --module 7E0 F190 F187   # read DIDs from one module
-uv run pacifica-obd module-info --bus both            # identification block per module
-uv run pacifica-obd capture --bus both                # full snapshot, stored locally
-uv run pacifica-obd dump --out ~/car-dumps   # json + xml + html report (keep out of the repo)
-uv run pacifica-obd history                           # stored vehicles + sessions
-uv run pacifica-obd show --vin <VIN>                  # everything stored for a VIN
-```
+uv run pacifica-obd dtc-all --bus both            # codes from every module
+uv run pacifica-obd read-did --module 7E0 F190 F187
+uv run pacifica-obd did-sweep --module 7E7 --start F100 --end F1FF
+uv run pacifica-obd module-info --bus both        # identification block per module
+uv run pacifica-obd monitor --module 7E0 --did F190   # poll DIDs and store them
+uv run pacifica-obd capture --bus both            # full snapshot, stored locally
+uv run pacifica-obd dump --out ~/car-dumps        # json + xml + html report
+uv run pacifica-obd history                       # stored vehicles and sessions
+uv run pacifica-obd show --vin <VIN>              # everything stored for a VIN
+uv run pacifica-obd module-map                    # known addresses, no car needed
 
-Raw/UDS examples:
-
-```sh
+uv run pacifica-obd raw ATI ATRV                  # raw adapter commands (guarded)
 uv run pacifica-obd raw 22F190 --header 7E0 --protocol 6 --json
-uv run pacifica-obd raw 1003 --header 7E0 --protocol 6 --no-auto-format --json
 ```
 
-Flags: `--port /dev/cu.usbserial-XXXX` (default auto), `--baud 115200`,
-`--timeout 1.0`, `--check-voltage`.
+`security`, `write-did`, `routine` and `seedkey-brute` also exist; read
+[Writes and unlocking](#writes-and-unlocking) first. Keep `dump` output outside
+this repository: it holds your VIN and codes.
 
-### Machine-readable output
+Global flags (`--port`, `--baud`, `--timeout`, `--check-voltage`, `--json`,
+`--db`, `--no-log`) work before or after the subcommand. In `--json` mode data
+goes to stdout and status messages to stderr. Exit codes are listed by
+`pacifica-obd --help` and in [`docs/usage.md`](docs/usage.md#exit-codes).
 
-Add `--json` to any read command, before or after the subcommand:
+Turn the ignition **ON** before reading: the adapter powers up from USB, the
+vehicle bus does not.
+
+## What it can and can't do on a 2021 Pacifica
+
+**Works:** generic OBD-II (VIN, readiness, stored, pending and permanent codes,
+live data, freeze frame, clearing engine codes), and UDS reads from the modules
+that answer on CAN-C and CAN-IHS (module discovery, trouble codes,
+identification and other data identifiers).
+
+A read that failed is reported as not read, never as "no codes". Codes a module
+has never tested, or only remembers from the past, are listed separately and not
+counted.
+
+**Limits:**
+
+- The DID and routine maps of many modules are unknown, and code descriptions
+  cover only part of what a module may report.
+- No coding, adaptations or programming. For those look at a manufacturer-aware
+  tool such as Appcar DiagFCA or JScan (not FORScan, which is Ford/Mazda only).
+- The Security Gateway (SGW) on 2018+ cars blocks most writes without a bypass
+  cable. See [`docs/chrysler-sgw.md`](docs/chrysler-sgw.md).
+- A clean code read is not an inspection. It says nothing about tyres, worn
+  brakes, fluids or anything no module monitors.
+
+### Writes and unlocking
+
+Everything is read-only by default. Clearing codes, `write-did`, `routine` and
+sending a security key each need an explicit confirmation. `write-did` and
+`routine` accept `--unlock`, which unlocks the module and writes in the same
+diagnostic session. This is **experimental and has not been verified on a
+vehicle**. A wrong key or value can lock or damage a module, and this tool cannot
+undo a write.
+
+## Local storage and privacy
+
+Runs are logged to a SQLite database (`pacifica.db`) and a JSONL log
+(`events.jsonl`) in `$PACIFICA_OBD_HOME`, else `$XDG_DATA_HOME/pacifica-obd`,
+else `~/.local/share/pacifica-obd`. The folder is private to your user (`0700`,
+files `0600`). Override with `--db`, `PACIFICA_OBD_DB` or `PACIFICA_OBD_LOG`;
+disable with `--no-log` or `PACIFICA_OBD_NO_LOG=1`. Nothing is uploaded unless
+you configure the AI assistant with a remote provider and allow it to send
+vehicle data.
+
+> Versions before this one could record a web access token (`--token`) in
+> `pacifica.db` and `events.jsonl`. Stored rows are not rewritten. If you used
+> `--token`, delete those files or the rows that hold it, and do not reuse the
+> token.
+
+## Development
 
 ```sh
-uv run pacifica-obd --json dtc
-uv run pacifica-obd scan --json
-uv run pacifica-obd readiness --json
+uv sync --extra web
+uv run ruff check
+uv run python tests/run_all.py          # every tests/test_*.py, in parallel
+node tests/browser/smoke.js             # web UI in a real browser (needs playwright)
 ```
-
-`watch --json` streams **newline-delimited JSON** (one object per sample), so it
-pipes cleanly into `jq` or a file:
-
-```sh
-uv run pacifica-obd watch --pids RPM,SPEED --json | tee drive.jsonl
-# {"timestamp": "...", "values": {"RPM": {"value": 812.5, "unit": "..."}, "SPEED": 0}}
-```
-
-In JSON mode, status messages go to **stderr**, so stdout stays valid JSON.
-`dtc --clear --json` requires `--force` (there is no prompt in JSON mode).
-
-### Turn the car on first
-
-The adapter powers up from USB alone, but the **vehicle bus needs the ignition
-on**. With the car off you'll see `status: ELM Connected` and no protocol. Turn
-the ignition to **ON** (engine off is fine, or start it for full live data) and
-re-run.
-
-## What this can and can't do on a 2021 Pacifica
-
-**Generic OBD-II (works here):** VIN, emissions readiness monitors, stored /
-pending / permanent DTCs, live engine + transmission data (RPM, speed, coolant,
-load, throttle, intake temp, MAF, fuel level, etc.), and clearing codes.
-
-**Not covered:** Chrysler-specific modules (BCM, ABS, airbag, HVAC, TPMS,
-programming/coding). Those need a manufacturer-aware tool — for Chrysler/Jeep/
-Dodge/RAM look at **JScan**, not FORScan (FORScan is Ford/Mazda
-only). See [`docs/chrysler-sgw.md`](docs/chrysler-sgw.md) for the 2021 Pacifica
-Security Gateway, the 12+8 bypass cable, and the Appcar / JScan path.
-[`docs/enhanced-diagnostics.md`](docs/enhanced-diagnostics.md) investigates how
-to grow this project toward manufacturer-aware UDS support.
 
 ## Layout
 
 ```
 src/pacifica_obd/
-  __init__.py   entry point
-  cli.py        argparse subcommands + rich output
-  elm.py        raw ELM327/STN transport (for UDS work)
-docs/
-  chrysler-sgw.md          SGW + bypass + tool path
-  enhanced-diagnostics.md  manufacturer-aware diagnostics plan
+  cli.py  tui.py  web/       front ends (web/ai/ is the assistant)
+  capture.py  obd_generic.py  obd_link.py  uds.py  verdict.py
+                             shared reads, decoding and the pre-trip verdict
+  adapter.py  elm.py         serial port and ELM327/STN transport
+  diag_session.py  security.py  seedkey.py  fca_keys.py
+                             sessions, unlock and key algorithms
+  raw_guard.py  obd_guard.py  what may be sent
+  profiles.py  pacifica_data.py  database.py  models.py  data/
+  store.py  report.py  private_files.py  didsweep.py
+docs/                        documentation, published by tools/build_site.py
+tests/                       standalone test scripts, run_all.py, browser/
+tools/                       site builder and code generators
 ```
 
-## Local storage
-
-Every run is logged locally — the interaction log plus any vehicle data read —
-so `capture`, DTC reads, module discovery, and DID reads are queryable later.
-
-- **SQLite** (`pacifica.db`): `vehicles`, `sessions`, `events`, `modules`,
-  `dtcs`, `readings`.
-- **JSONL** (`events.jsonl`): append-only log of every interaction.
-- Location: `$PACIFICA_OBD_HOME`, else `$XDG_DATA_HOME/pacifica-obd`, else
-  `~/.local/share/pacifica-obd`. Override the files with `--db PATH`,
-  `PACIFICA_OBD_DB`, `PACIFICA_OBD_LOG`.
-- Disable with `--no-log` or `PACIFICA_OBD_NO_LOG=1`.
-- Persistence never breaks a command: if the database can't be opened, the tool
-  continues without it.
-
-```sh
-uv run pacifica-obd capture --bus both --json   # read + store everything
-uv run pacifica-obd history                     # vehicles + recent sessions
-uv run pacifica-obd show --vin 3C4PDCAB0LT123456
-```
-
-See [`AGENTS.md`](AGENTS.md) for the data model and conventions.
-
-## python-OBD vs pyobd
-
-| | python-OBD (`obd`) — this project | pyobd |
-|---|---|---|
-| What it is | Library + your own CLI | Finished GUI app (wxPython) |
-| Interface | Scripts / terminal | Point-and-click desktop window |
-| Built on | — | python-OBD (the same library) |
-| Best for | Automation, logging, custom logic, CI | Quickly reading/clearing codes by hand |
-| Setup | `uv sync` (already done) | Needs wxPython + a GUI toolkit |
-
-In short: **pyobd is a front-end; python-OBD is the engine.** This project gives
-you the engine plus a convenient CLI.
+See [`AGENTS.md`](AGENTS.md) for conventions and hardware facts, and
+[`docs/technical.md`](docs/technical.md) for how the layers fit together.
 
 ## References & related work
 
@@ -155,14 +164,16 @@ you the engine plus a convenient CLI.
 - [`grantUser/seedkey-fca-stellantis`](https://github.com/grantUser/seedkey-fca-stellantis)
   — FCA/Stellantis Security Access (0x27) seed→key generators (currently unavailable).
 - [`ludwig-v/psa-seedkey-algorithm`](https://github.com/ludwig-v/psa-seedkey-algorithm)
-  (GPL‑3.0) — PSA/Stellantis seed/key *technique* (2‑byte keys, brute-forced or
-  dumped from calibration). Different platform (PSA, not FCA); referenced for
-  method only, no code copied.
+  (GPL‑3.0) — PSA/Stellantis seed/key *technique*. Different platform (PSA, not
+  FCA); referenced for method only, no code copied.
+- [pyobd](https://github.com/barracuda-fsh/pyobd) — a desktop GUI built on the
+  same python-OBD library.
 - [OBD Solutions STN11xx reference manual](https://www.scantool.net/scantool/downloads/234/stn1100-frpm-preliminary.pdf)
   — AT/ST command set and protocol presets.
 
-## License
+## License and provenance
 
-MIT — see [LICENSE](LICENSE). This project contains no third-party OEM or
-GPL‑licensed code.
-
+MIT, see [LICENSE](LICENSE). The seed→key algorithms in
+`src/pacifica_obd/fca_keys.py` are a mechanical translation from the operator's
+licensed copy of a third-party FCA diagnostic application, as described in
+[`docs/fca-keys.md`](docs/fca-keys.md). Not affiliated with Stellantis.

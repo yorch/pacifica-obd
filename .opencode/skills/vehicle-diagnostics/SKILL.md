@@ -71,8 +71,10 @@ machine-specific path in guidance: resolve the location at runtime. The tool
 writes to its own data directory (an XDG-style default, overridable with
 `PACIFICA_OBD_HOME` / `PACIFICA_OBD_DB`); for anything to keep, use a separate
 **private** project or directory the user chooses — ask them where it is if it
-isn't obvious. Make sure the repo's `.gitignore` blocks dump filenames
-(`vehicle.*`, `dumps/`).
+isn't obvious. The repo's `.gitignore` already blocks `vehicle.json`,
+`vehicle.xml`, `vehicle.html`, `vehicle-dump.*`, `dumps/` and
+`docs/vehicle-*.md`; if you add a new dump filename pattern, extend it rather
+than assume it is covered by a wildcard that does not exist.
 
 ## When it goes wrong
 

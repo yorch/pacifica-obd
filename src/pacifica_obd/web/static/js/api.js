@@ -48,32 +48,41 @@ function headers(extra = {}) {
 }
 
 async function request(method, path, { body, signal, raw = false } = {}) {
-  const init = { method, headers: headers(body ? { "Content-Type": "application/json" } : {}), signal };
+  const init = { method, headers: headers(body ? { "Content-Type": "application/json" } : {}),
+    signal };
   if (body !== undefined) init.body = JSON.stringify(body);
-  const response = await fetch(path, init);
+  let response;
+  try {
+    response = await fetch(path, init);
+  } catch (error) {
+    if (error.name === "AbortError") throw error;
+    throw new ApiError({ code: "unreachable", kind: "network",
+                         message: "The pacifica-obd server is not responding." }, null);
+  }
   if (raw) {
     // Even a blob/CSV download must fail loudly rather than saving an error body.
     if (!response.ok) {
       const text = await response.text().catch(() => "");
-      await throwFromBody(text, response);
+      throw errorFromBody(text, response);
     }
     return response;
   }
   const text = await response.text();
   let payload = null;
   try { payload = text ? JSON.parse(text) : null; } catch { payload = null; }
-  if (!response.ok) await throwFromBody(text, response, payload);
+  if (!response.ok) throw errorFromBody(text, response, payload);
   return payload;
 }
 
-async function throwFromBody(text, response, payload = null) {
+// Also used by stream.js, so a failed stream carries the same typed error.
+export function errorFromBody(text, response, payload = null) {
   let decoded = payload;
   if (decoded === null) {
     try { decoded = text ? JSON.parse(text) : null; } catch { decoded = null; }
   }
-  if (decoded && decoded.error) throw new ApiError(decoded.error, response.status);
-  throw new ApiError({ code: "http_error", kind: "internal",
-                       message: text || response.statusText }, response.status);
+  if (decoded && decoded.error) return new ApiError(decoded.error, response.status);
+  return new ApiError({ code: "http_error", kind: "internal",
+                        message: text || response.statusText }, response.status);
 }
 
 export const get = (path, options) => request("GET", path, options);
@@ -107,11 +116,10 @@ export const api = {
   cancelJob: (id) => post(`/api/jobs/${id}/cancel`, {}),
 
   obdDtc: () => get("/api/obd/dtc"),
-  obdLive: () => get("/api/obd/live"),
   obdPids: () => get("/api/obd/pids"),
   obdReadiness: () => get("/api/obd/readiness"),
   obdFreeze: () => get("/api/obd/freeze"),
-  obdScan: () => post("/api/obd/scan", {}),
+  pretripVerdict: (body) => post("/api/pretrip/verdict", body),
 
   udsModules: (body) => post("/api/uds/modules", body),
   udsDtcAll: (body) => post("/api/uds/dtc-all", body),
@@ -177,7 +185,7 @@ export const api = {
   // config, and a saved key for a hosted provider).
   aiModels: (params, options) => get(`/api/ai/models${query(params)}`, options),
   aiConversations: () => get("/api/ai/conversations"),
-  aiConversation: (id) => get(`/api/ai/conversations/${encodeURIComponent(id)}`),
   aiDeleteConversations: () => del("/api/ai/conversations"),
-  aiWhatWillBeSent: (message, task) => get(`/api/ai/what-will-be-sent${query({ message, task })}`),
+  // Takes the body that sending takes, plus the task; nothing goes to a provider.
+  aiWhatWillBeSent: (body) => post("/api/ai/what-will-be-sent", body),
 };

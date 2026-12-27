@@ -264,6 +264,28 @@ def test_unlock_requires_the_custom_header_and_is_disabled_in_read_only():
         read_only.state.worker.stop()
 
 
+def test_a_cancelled_unlock_sends_no_key():  # SAFE-7
+    app = make_app()
+
+    async def body(client):
+        preview = (await client.post("/api/security/preview", json=RESOLVED,
+                                     headers=HEADERS)).json()
+        fake = adapter(app)
+        inner = fake.cmd
+
+        def cmd(command, wait=None):
+            if command.startswith("ATSH"):
+                app.state.worker.active.cancel.set()
+            return inner(command, wait)
+
+        fake.cmd = cmd
+        response = await client.post("/api/security/unlock", headers=HEADERS, json={
+            "confirm_token": preview["confirm_token"], "acknowledgement": "744"})
+        assert response.status_code != 200 and fake.keys_sent == [], response.text
+
+    run_async(app, body)
+
+
 if __name__ == "__main__":
     for name, func in sorted(globals().items()):
         if name.startswith("test_") and callable(func):

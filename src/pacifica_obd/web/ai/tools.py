@@ -15,7 +15,7 @@ backend/chat loop).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 __all__ = [
@@ -122,7 +122,7 @@ def _build() -> dict[str, ToolSpec]:
         ToolSpec("get_sample_series", "A downsampled, chart-ready sample series.",
                  _obj({"vin": {"type": "string"}, "module": MODULE, "did": {"type": "string"},
                        "from": {"type": "string"}, "to": {"type": "string"}},
-                      ["vin", "module", "did"]), source="local-db"),
+                      ["module", "did"]), source="local-db"),
         ToolSpec("compare_sessions", "A structural diff of two stored sessions.",
                  _obj({"a": {"type": "integer", "minimum": 1}, "b": {"type": "integer",
                                                                      "minimum": 1}},
@@ -244,9 +244,8 @@ def dispatch(name: str, args: dict, backend: ToolBackend) -> dict:
     try:
         data = backend.call(name, dict(args or {}))
     except Exception as exc:  # noqa: BLE001 - report, never crash the loop
-        from pacifica_obd.web.ai.keys import redact_text
-
-        return {"error": redact_text(str(exc))[:400], "untrusted": True,
+        # The engine scrubs this like every other tool result.
+        return {"error": str(exc)[:400], "untrusted": True,
                 "source": summary_source(spec)}
     return {
         "untrusted": True,
@@ -260,9 +259,9 @@ def dispatch(name: str, args: dict, backend: ToolBackend) -> dict:
 def summarize(name: str, data) -> str:
     """One line the tool timeline (and the model) can read cheaply."""
     if isinstance(data, dict):
-        for key in ("summary", "status", "total_dtcs", "total", "count"):
+        for key in ("summary", "status", "codes_total", "total_dtcs", "total", "count"):
             if key in data:
-                return f"{name}: {key}={data[key]}"
+                return f"{name}: {key}={'unknown' if data[key] is None else data[key]}"
         return f"{name}: {len(data)} field(s)"
     if isinstance(data, list):
         return f"{name}: {len(data)} item(s)"

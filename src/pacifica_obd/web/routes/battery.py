@@ -41,7 +41,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Request
 
-from pacifica_obd import pacifica_data
+from pacifica_obd import didsweep, pacifica_data, private_files
 from pacifica_obd.web import deps, errors, service
 from pacifica_obd.web.schemas import BatteryPreset, BatteryReadRequest, BatterySweepRequest
 
@@ -75,7 +75,8 @@ MAX_CELLS = 96
 _ALFA = "~/temp/alfa-obd/analysis/alfaobd.db.joined (Param_names/Units, no DID column)"
 _DATASET = "src/pacifica_obd/data/pacifica.json (name+unit only, no DID)"
 _ID_SRC = "docs/fca-modules.md §4.1; ~/temp/alfa-obd/findings/09-real-vehicle-session.md"
-_ID_UNCONFIRMED = (_ID_SRC + " (candidate ISO F1xx identification DID; NOT confirmed on this vehicle — "
+_ID_UNCONFIRMED = (_ID_SRC + " (candidate ISO F1xx identification DID; "
+                   "NOT confirmed on this vehicle — "
                    "findings/09 records standard F180–F19E mostly returning NRC 31)")
 
 DID_MAP = {
@@ -94,7 +95,8 @@ DID_MAP = {
         "verified": False,
         "scale_default": 0.1,
         "dataset_name": "Battery Voltage (cell sum)",
-        "source": f"{_ALFA}; device 265 BPCM ('Battery Voltage (cell sum)' + 'High Voltage Sensor (Pack)')",
+        "source": f"{_ALFA}; device 265 BPCM ('Battery Voltage (cell sum)' "
+                  "+ 'High Voltage Sensor (Pack)')",
     },
     "soc": {
         "name": "State of Charge",
@@ -120,6 +122,7 @@ DID_MAP = {
         "did": None,
         "verified": False,
         "scale_default": 0.1,
+        "signed_default": True,
         "dataset_name": "HV battery current",
         "source": f"{_ALFA}; device 265 BPCM ('HV Battery Current Sensor 1 Hall')",
     },
@@ -130,14 +133,16 @@ DID_MAP = {
 # standard ISO F186–F191 block is offered but *not* confirmed on this vehicle.
 IDENTIFICATION_DIDS = [
     {"did": "F100", "name": "CUSW architecture id", "verified": True, "source": _ID_SRC},
-    {"did": "F110", "name": "Atlantis architecture id (offsets unverified)", "verified": False, "source": _ID_SRC},
+    {"did": "F110", "name": "Atlantis architecture id (offsets unverified)", "verified": False,
+     "source": _ID_SRC},
     {"did": "F154", "name": "Supplier identifier", "verified": True, "source": _ID_SRC},
     {"did": "F155", "name": "Supplier identifier (alternate)", "verified": True, "source": _ID_SRC},
     {"did": "F18C", "name": "ECU serial number", "verified": True, "source": _ID_SRC},
     {"did": "F190", "name": "VIN", "verified": True, "source": _ID_SRC},
     {"did": "F122", "name": "Software part number", "verified": True, "source": _ID_SRC},
     {"did": "F132", "name": "ECU part number", "verified": True, "source": _ID_SRC},
-    {"did": "F186", "name": "Active diagnostic session", "verified": False, "source": _ID_UNCONFIRMED},
+    {"did": "F186", "name": "Active diagnostic session", "verified": False,
+     "source": _ID_UNCONFIRMED},
     {"did": "F187", "name": "Spare part number", "verified": False, "source": _ID_UNCONFIRMED},
     {"did": "F188", "name": "ECU software number", "verified": False, "source": _ID_UNCONFIRMED},
     {"did": "F189", "name": "ECU software version", "verified": False, "source": _ID_UNCONFIRMED},
@@ -150,9 +155,12 @@ IDENTIFICATION_DIDS = [
 GUIDED_ROUTINES = [
     {"name": "HV Battery Balance Test", "rid": None, "verified": False, "source": _ALFA},
     {"name": "HV Battery Isolation Test", "rid": None, "verified": False, "source": _ALFA},
-    {"name": "High Voltage Battery Negative Contactor Test", "rid": None, "verified": False, "source": _ALFA},
-    {"name": "High Voltage Battery Positive Contactor Test", "rid": None, "verified": False, "source": _ALFA},
-    {"name": "High Voltage Battery Precharge Contactor Test", "rid": None, "verified": False, "source": _ALFA},
+    {"name": "High Voltage Battery Negative Contactor Test", "rid": None, "verified": False,
+     "source": _ALFA},
+    {"name": "High Voltage Battery Positive Contactor Test", "rid": None, "verified": False,
+     "source": _ALFA},
+    {"name": "High Voltage Battery Precharge Contactor Test", "rid": None, "verified": False,
+     "source": _ALFA},
 ]
 
 # A synthetic fixture honoured only by the ``--demo`` adapter. It is *not* a
@@ -172,6 +180,7 @@ DEMO_PRESET = {
     "temp_scale": 1.0,
     "current_did": None,
     "current_scale": 0.1,
+    "current_signed": True,
     "module": BPCM,
     "soc_module": HCP,
     "verified": False,
@@ -193,6 +202,7 @@ DEFAULT_PRESET = {
     "temp_scale": 1.0,
     "current_did": None,
     "current_scale": 0.1,
+    "current_signed": True,
     "module": BPCM,
     "soc_module": HCP,
 }
@@ -266,10 +276,11 @@ def _validate_preset(raw) -> dict:
 
     for key, field in (("module", "BPCM module"), ("soc_module", "SoC module")):
         try:
-            preset[key] = service.as_request_id(raw.get(key, preset.get(key) or BPCM))
+            preset[key] = "%03X" % service.parse_can_id(raw.get(key, preset.get(key)))
         except (ValueError, TypeError) as exc:
             raise ValueError(f"{field}: {exc}") from None
 
+    preset["current_signed"] = bool(raw.get("current_signed", True))
     preset["verified"] = False
     preset["source"] = str(raw.get("source") or "owner preset (unverified)")
     return preset
@@ -328,8 +339,8 @@ def _verdict(imbalance_mv: float | None, *, complete: bool = True,
     if spread <= 120:
         return band("imbalanced", f"A {spread:.0f} mV spread — a real imbalance. Note the weakest "
                                   f"cell and re-check at rest.")
-    return band("severe", (f"A {spread:.0f} mV spread — severe. Re-check at rest and do not treat this "
-                           "as a diagnosis; a dealer pack test is the authority."))
+    return band("severe", (f"A {spread:.0f} mV spread — severe. Re-check at rest and do not "
+                           "treat this as a diagnosis; a dealer pack test is the authority."))
 
 
 def _decode_cells(record: dict, preset: dict) -> dict:
@@ -386,7 +397,11 @@ def _decode_cells(record: dict, preset: dict) -> dict:
 
 
 def _scalar(record: dict | None, did: str | None, scale: float, *, signed: bool = False):
-    """Decode a single-word value; returns a status dict, never raises."""
+    """Decode one value of one or two bytes; returns a status dict, never raises.
+
+    ``signed`` is two's complement: a pack current is negative one way round, and
+    read as unsigned a small charge would look like thousands of amps.
+    """
     if not did:
         return {"value": None, "unit": None, "status": "unconfigured", "did": None}
     if record is None:
@@ -396,15 +411,11 @@ def _scalar(record: dict | None, did: str | None, scale: float, *, signed: bool 
             "raw": record.get("raw")}
     if status != "ok":
         return base
-    if signed:
-        values = _signed_bytes(record.get("hex") or "")
-    else:
-        words = _words_be(record.get("hex") or "")
-        values = words[:1]
-    if not values:
+    data = bytes.fromhex(record.get("hex") or "")[:2]
+    if not data:
         base["status"] = "unexpected"
         return base
-    base["value"] = round(values[0] * scale, 3)
+    base["value"] = round(int.from_bytes(data, "big", signed=signed) * scale, 3)
     return base
 
 
@@ -459,14 +470,11 @@ def load_saved_preset() -> dict | None:
 
 def save_preset(preset: dict) -> bool:
     """Write the preset atomically; a failure is reported, never raised."""
-    path = _preset_path()
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(preset, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, path)
+        private_files.make_dir(_preset_path().parent)
+        private_files.write_text(_preset_path(), json.dumps(preset, indent=2, sort_keys=True))
         return True
-    except Exception:  # noqa: BLE001 - a read-only home must not break the read screen
+    except OSError:  # a read-only home must not break the read screen
         return False
 
 
@@ -505,9 +513,12 @@ def _schema(request: Request) -> dict:
         "demo_preset": demo_preset,
         "dataset_reference": _reference_fields(),
         "notes": [
-            "No pack DID was recovered from the analysis database: the BPCM/HCP rows carry names and units only, no DID/hex column.",
-            "The identification block (F1xx) is the only confirmed-readable DID set; it is not pack data.",
-            "Unverified DIDs may read nothing on a real vehicle — confirm one column against the Raw console (22 <DID>) before trusting the chart.",
+            "No pack DID was recovered from the analysis database: the BPCM/HCP rows carry "
+            "names and units only, no DID/hex column.",
+            "The identification block (F1xx) is the only confirmed-readable DID set; "
+            "it is not pack data.",
+            "Unverified DIDs may read nothing on a real vehicle — confirm one column against "
+            "the Raw console (22 <DID>) before trusting the chart.",
         ],
     }
 
@@ -544,8 +555,6 @@ async def battery_sweep(request: Request, body: BatterySweepRequest):
     :func:`pacifica_obd.didsweep.plan` *before* the job is submitted, so a bad
     range is a 400 rather than a long scan that discovers nothing.
     """
-    from pacifica_obd import didsweep
-
     worker = deps.get_worker(request)
     module = deps.parse_can_id(body.module)
     start = deps.parse_did(body.start)
@@ -557,16 +566,12 @@ async def battery_sweep(request: Request, body: BatterySweepRequest):
         raise errors.validation(str(exc)) from None
 
     def job(ctx):
-        adapter = ctx.uds()
-        session_id = ctx.open_session("battery-sweep", body.model_dump())
-        try:
+        with ctx.session("battery-sweep", body.model_dump()):
             return service.sweep_dids(
-                adapter, bus=body.bus, module=module, start=start, end=end,
+                ctx.uds(), bus=body.bus, module=module, start=start, end=end,
                 step=body.step, max_reads=body.max_reads, timeout_ms=timeout_ms,
                 cancel=ctx.cancel, progress=lambda event: ctx.progress(**event),
             )
-        finally:
-            ctx.close_session(session_id, "ok")
 
     return await deps.run_job(worker, "battery-sweep", job, timeout_s=600.0)
 
@@ -586,52 +591,42 @@ async def battery_read(request: Request, body: BatteryReadRequest):
         fallback = dict(DEMO_PRESET) if settings.demo else dict(DEFAULT_PRESET)
         preset = load_saved_preset() or fallback
 
+    used = {key: preset.get(key) for key in ("cells_did", "count", "scale", "pack_voltage_did",
+                                             "soc_did", "temp_did", "current_did")}
+
     def job(ctx):
-        adapter = ctx.uds()
-        session_id = ctx.open_session("battery-read", {"preset": {
-            k: preset.get(k) for k in ("cells_did", "count", "scale", "pack_voltage_did",
-                                       "soc_did", "temp_did")}})
-        try:
-            result = _read_snapshot(adapter, body, preset, timeout_ms,
-                                    store=ctx.store if body.store else None,
-                                    session_id=session_id)
-            return result
-        finally:
-            ctx.close_session(session_id, "ok")
+        with ctx.session("battery-read", {"preset": used}) as record:
+            return _read_snapshot(ctx.uds(), body, preset, timeout_ms, cancel=ctx.cancel,
+                                  store=ctx.store if body.store else None,
+                                  session_id=record.id)
 
     return await deps.run_job(worker, "battery-read", job, timeout_s=180.0)
 
 
 def _read_snapshot(adapter, body: BatteryReadRequest, preset: dict, timeout_ms: int, *,
-                   store=None, session_id=None) -> dict:
+                   cancel=None, store=None, session_id=None) -> dict:
     """Read the pack DIDs through the service layer, then decode.
 
-    Each module read is isolated: an unaddressed module (the common case for an
-    unverified DID map, or a vehicle asleep) marks its fields ``no_response``
-    instead of failing the snapshot.
+    A module that stays silent (the common case for an unverified DID map, or a
+    vehicle asleep) marks its own fields ``no_response``. A failing *adapter* is a
+    different thing and raises: the pack was never asked.
     """
     bus = body.bus
     bpcm = preset.get("module") or BPCM
     soc_module = preset.get("soc_module") or DEFAULT_SOC_MODULE
     warnings: list[str] = []
 
-    def read_module(module: str, dids: list[str]) -> tuple[dict, dict]:
+    def read_module(module: str, dids: list[str]) -> tuple[dict, str]:
         wanted = [did for did in dids if did]
-        by_did: dict[str, dict] = {}
-        meta = {"module": module, "status": "ok", "error": None}
         if not wanted:
-            return by_did, meta
-        try:
-            payload = service.read_dids(adapter, bus=bus, module=module,
-                                        dids=[service.parse_did(did) for did in wanted],
-                                        timeout_ms=timeout_ms)
-        except Exception as exc:  # noqa: BLE001 - a failed module must not fail the snapshot
-            meta["status"] = "no_response"
-            meta["error"] = str(exc)
-            return by_did, meta
-        for record in payload.get("dids", []):
-            by_did[str(record.get("did", "")).upper()] = record
-        return by_did, meta
+            return {}, "unconfigured"
+        payload = service.read_dids(adapter, bus=bus, module=module,
+                                    dids=[service.parse_did(did) for did in wanted],
+                                    timeout_ms=timeout_ms, cancel=cancel)
+        statuses = [record["status"] for record in payload["dids"]]
+        silent = all(status == "no_response" for status in statuses)
+        return ({record["did"]: record for record in payload["dids"]},
+                "no_response" if silent else "ok")
 
     bpcm_dids = [preset.get("cells_did"), preset.get("pack_voltage_did"),
                  preset.get("temp_did"), preset.get("current_did")]
@@ -641,7 +636,7 @@ def _read_snapshot(adapter, body: BatteryReadRequest, preset: dict, timeout_ms: 
         # SoC is read from the pack module itself; fold it into that read.
         bpcm_dids.append(soc_dids[0])
 
-    bpcm_records, bpcm_meta = read_module(bpcm, bpcm_dids)
+    bpcm_records, bpcm_status = read_module(bpcm, bpcm_dids)
     soc_records: dict = {}
     if run_soc_on_soc_module:
         soc_records, _ = read_module(soc_module, soc_dids)
@@ -658,7 +653,8 @@ def _read_snapshot(adapter, body: BatteryReadRequest, preset: dict, timeout_ms: 
     temps = _decode_temps(bpcm_records.get(str(preset.get("temp_did") or "").upper()),
                           preset.get("temp_did"), float(preset.get("temp_scale", 1.0)))
     current = _scalar(bpcm_records.get(str(preset.get("current_did") or "").upper()),
-                      preset.get("current_did"), float(preset.get("current_scale", 0.1)))
+                      preset.get("current_did"), float(preset.get("current_scale", 0.1)),
+                      signed=bool(preset.get("current_signed", True)))
     current["unit"] = "A"
 
     # The cell sum is only a legitimate stand-in for pack voltage when the cell
@@ -692,34 +688,24 @@ def _read_snapshot(adapter, body: BatteryReadRequest, preset: dict, timeout_ms: 
 
     recorded = None
     if store is not None:
-        try:
-            rows = 0
-            for index, value in zip(cells["index"], cells["values_mv"]):
-                store.add_sample(session_id, None, bus, bpcm, str(preset.get("cells_did")),
-                                 f"cell_{index}", value, str(value), "mV", "ok")
-                rows += 1
-            if imbalance is not None:
-                store.add_sample(session_id, None, bus, bpcm, str(preset.get("cells_did")),
-                                 "imbalance", imbalance, str(imbalance), "mV", "ok")
-                rows += 1
-            for name, field in (("pack_voltage", pack), ("soc", soc)):
-                if field.get("value") is not None:
-                    store.add_sample(session_id, None, bus,
-                                     soc_module if name == "soc" else bpcm,
-                                     str(field.get("did")), name, field["value"],
-                                     str(field["value"]), field.get("unit"), "ok")
-                    rows += 1
-            for name, value in (("temp_min", temps.get("min_c")), ("temp_max", temps.get("max_c"))):
-                if value is not None:
-                    store.add_sample(session_id, None, bus, bpcm,
-                                     str(preset.get("temp_did")), name, value, str(value), "|C", "ok")
-                    rows += 1
-            recorded = {"session_id": session_id, "rows": rows}
-        except Exception:  # noqa: BLE001 - recording must never fail the read
-            recorded = None
+        cells_did = str(preset.get("cells_did"))
+        temp_did = str(preset.get("temp_did"))
+        found = [(bpcm, cells_did, f"cell_{index}", value, "mV")
+                 for index, value in zip(cells["index"], cells["values_mv"])]
+        found += [(bpcm, cells_did, "imbalance", imbalance, "mV"),
+                  (bpcm, str(pack.get("did")), "pack_voltage", pack["value"], "V"),
+                  (soc_module, str(soc.get("did")), "soc", soc["value"], "%"),
+                  (bpcm, str(current.get("did")), "current", current["value"], "A"),
+                  (bpcm, temp_did, "temp_min", temps["min_c"], "|C"),
+                  (bpcm, temp_did, "temp_max", temps["max_c"], "|C")]
+        rows = [{"bus": bus, "module": module, "did": did, "name": name, "value_num": value,
+                 "value_text": str(value), "unit": unit}
+                for module, did, name, value, unit in found if value is not None]
+        store.add_samples(session_id, None, rows)
+        recorded = {"session_id": session_id, "rows": len(rows)}
 
     return {
-        "module": {"bpcm": bpcm, "hcp": soc_module, "bus": bus, "bpcm_status": bpcm_meta["status"]},
+        "module": {"bpcm": bpcm, "hcp": soc_module, "bus": bus, "bpcm_status": bpcm_status},
         "cells": cells,
         "imbalance_mv": imbalance,
         "verdict": verdict,
@@ -730,5 +716,5 @@ def _read_snapshot(adapter, body: BatteryReadRequest, preset: dict, timeout_ms: 
         "preset": preset,
         "recorded": recorded,
         "warnings": warnings,
-        "cancelled": False,
+        "cancelled": cancel is not None and cancel.is_set(),
     }

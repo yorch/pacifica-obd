@@ -1,44 +1,29 @@
-// Live data (#/live) — gauges, bars, digital readouts and the time-series chart,
-// fed by the SSE watch/monitor streams, with a recording bar, bookmarks, CSV
-// export, gauge templates and chart replay from stored samples.
+// Live data (#/live): gauges, bars, numbers and a chart fed by the server's stream,
+// with recording, bookmarks, CSV export, layouts and replay of stored sessions.
+//
+// `samples` is the single source of truth. Pausing, switching the display or picking
+// another value only changes what is drawn from it, never what was received.
 
 import { h, clear, mount, on, download } from "../dom.js";
-import { api, ApiError } from "../api.js";
+import { api } from "../api.js";
 import { openStream } from "../stream.js";
 import {
-  card, emptyState, toast, gaugeRadial, gaugeBar,
-  digitalReadout, select, checkbox, field, icon,
+  card, emptyState, toast, banner, gaugeRadial, gaugeBar, digitalReadout, select, checkbox,
+  field, icon, confirmDialog,
 } from "../components.js";
-import { seriesColorValue, timeOf } from "../format.js";
+import { seriesColorValue, sessionLabel, timeOf, unitText, whenOf } from "../format.js";
+import { adapterIdle } from "../jobs.js";
 import { TimeSeriesChart, smallMultiples } from "../charts.js";
+import { COMMON_PIDS, KNOWN_DIDS, didLabel, pidLabel, rangeFor } from "../vehicle.js";
+import { targetPicker } from "../target.js";
 
 const DEFAULT_PIDS = ["RPM", "SPEED", "COOLANT_TEMP", "ENGINE_LOAD", "CONTROL_MODULE_VOLTAGE"];
-
-// Readable DID numbers we can pre-populate: the identification block. The bundled
-// dataset's per-ECU entries name data items but carry no DID number, so anything
-// beyond this list has to be typed in (free entry).
-const KNOWN_DIDS = ["F100", "F186", "F187", "F188", "F189", "F18A", "F18C", "F190", "F191"];
-
-// Instrument ranges (min/max and the warning/redline zones) per known PID.
-const RANGES = {
-  RPM: { min: 0, max: 7000, warn: 5500, redline: 6200, unit: "rpm" },
-  SPEED: { min: 0, max: 240, warn: 130, unit: "km/h" },
-  COOLANT_TEMP: { min: -40, max: 130, warn: 100, redline: 108, unit: "°C" },
-  ENGINE_LOAD: { min: 0, max: 100, warn: 85, unit: "%" },
-  THROTTLE_POS: { min: 0, max: 100, unit: "%" },
-  INTAKE_TEMP: { min: -20, max: 90, warn: 70, unit: "°C" },
-  MAF: { min: 0, max: 60, unit: "g/s" },
-  FUEL_LEVEL: { min: 0, max: 100, warn: null, unit: "%" },
-  CONTROL_MODULE_VOLTAGE: { min: 8, max: 16, redline: 15.2, unit: "V" },
-  ELM_VOLTAGE: { min: 8, max: 16, unit: "V" },
-};
-
+const DEFAULT_DIDS = ["F190", "F187"];
+const DISPLAYS = ["gauges", "bars", "digital", "chart"];
 const TEMPLATE_KEY = "pacifica-obd.gauge-templates";
-
-function rangeFor(key, unit) {
-  const base = RANGES[key] || RANGES[String(key).split(":").pop()] || {};
-  return { min: 0, max: 100, ...base, unit: unit || base.unit || "" };
-}
+const MAX_SAMPLES = 50000;
+const MAX_REPLAY_SERIES = 12;
+const STREAM_JOBS = new Set(["watch", "monitor"]);
 
 function loadTemplates() {
   try { return JSON.parse(localStorage.getItem(TEMPLATE_KEY) || "{}"); } catch { return {}; }
@@ -48,590 +33,712 @@ function saveTemplates(all) {
   localStorage.setItem(TEMPLATE_KEY, JSON.stringify(all));
 }
 
+function csvCell(value) {
+  const text = value === null || value === undefined ? "" : String(value);
+  return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+// Why the server ended a stream that nobody stopped here.
+const STOPPED = {
+  stopped: "Live data was stopped.",
+  no_viewers: "Live data stopped by itself because no screen was showing it.",
+  recording_limit: "The recording reached its longest length, four hours, and was saved. "
+    + "Press Start to begin another.",
+};
+
 export function render(root, ctx) {
-  const charts = [];
+  let stopReason = null;
+  let phase = "idle";          // idle | starting | live | ended | replay
   let stream = null;
   let streamId = null;
-  let elapsedTimer = null;
-  let sampleCount = 0;
+  let recording = false;
   let startedAt = null;
   let frozen = false;
-  const buffer = new Map();   // key -> [{t, value, text, unit}]
-  const lastSeen = new Map(); // key -> ms
-  const lastValues = new Map();
+  let samples = [];            // [{at, values: {key: entry}}]
+  let latest = new Map();      // key -> {entry, at}
+  let bookmarks = [];
+  let charts = [];
+  let instruments = new Map(); // key -> {node, kind}
+  let filter = "";
 
-  const source = { mode: "pid", ecu: null, bus: "can-c", interval: 1000, store: false, display: "gauges" };
+  const source = { mode: "pid", interval: 1000, display: "gauges" };
   let selection = [...DEFAULT_PIDS];
-  let available = [];         // [{key,label,unit}] pickable
-  let meta = new Map();       // key -> {label, unit}
+  let available = [];          // [{key, label}]
+  let carPids = null;          // the car's own list, once it has been asked
+  const meta = new Map();      // key -> {label, unit, name}
 
-  /* ------------------------------------------------------------- toolbar */
+  /* ------------------------------------------------------------ controls */
 
-  const sourceSelect = select({ id: "source", label: "Source", value: "pid",
-    options: [{ value: "pid", label: "OBD-II PIDs (generic)" }, { value: "did", label: "UDS DIDs (module)" }] });
-  const displaySelect = select({ id: "display", label: "Display", value: "gauges",
-    options: [
-      { value: "gauges", label: "Gauges" }, { value: "bars", label: "Bars" },
-      { value: "digital", label: "Digital" }, { value: "chart", label: "Chart" },
-    ] });
-  const busSelect = select({ id: "bus", label: "Bus", value: "can-c", mono: true,
-    options: [{ value: "can-c", label: "can-c" }, { value: "can-ihs", label: "can-ihs" }] });
-  const intervalField = field({ id: "interval", label: "Poll interval (ms)", value: "1000", mono: true, type: "number", min: 50 });
-  const storeBox = checkbox({ id: "store", label: "Store to DB", checked: false });
-  const ecuSelect = select({ id: "ecu", label: "ECU", value: "", mono: true, options: [{ value: "", label: "loading…" }] });
-  const moduleField = field({ id: "module-id", label: "Module request ID (optional)", placeholder: "7E0", mono: true });
-
-  const filterField = field({ id: "filter", label: "Filter values", placeholder: "type to filter…" });
-  const chipsHolder = h("div.chips.chips--picker");
-  const didFreeEntry = h("div.row", null,
-    field({ id: "free-did", label: "Add DID (hex)", placeholder: "F190", mono: true }),
+  const sourceSelect = select({ label: "Read from", value: "pid", options: [
+    { value: "pid", label: "Engine values (standard OBD-II)" },
+    { value: "did", label: "One module (identifiers, UDS)" }] });
+  const displaySelect = select({ label: "Show as", value: "gauges", options: [
+    { value: "gauges", label: "Gauges" }, { value: "bars", label: "Bars" },
+    { value: "digital", label: "Numbers" }, { value: "chart", label: "Chart only" }] });
+  const intervalField = field({ label: "Read every (ms)", value: "1000", mono: true,
+    type: "number", min: 50 });
+  const storeBox = checkbox({ label: "Save to the database", checked: false });
+  const target = targetPicker(ctx, { module: "7E0", bus: "can-c" });
+  const targetRow = h("div.row", { hidden: true }, target.fields);
+  const filterField = field({ label: "Find a value", placeholder: "Type part of a name" });
+  const chipsHolder = h("div.chips.chips--picker", { role: "group",
+    "aria-label": "Values to read" });
+  const freeDid = field({ label: "Add an identifier (DID)", placeholder: "e.g. F190", mono: true });
+  const freeRow = h("div.row", { hidden: true }, freeDid,
     h("button.btn.btn--sm", { type: "button", text: "Add", onClick: addFreeDid }));
-  didFreeEntry.hidden = true;   // DID-only control: hidden until the DID source is chosen
+  const startButton = h("button.btn.btn--primary", { type: "button", id: "live-start",
+    text: "Start", onClick: start });
 
-  const recordBar = h("div.recording", null,
-    h("span.recording__dot", { "aria-hidden": "true" }),
-    h("span.recording__time", { id: "rec-time", text: "00:00.0" }),
-    h("span.sub", { id: "rec-rate", text: "idle" }),
-    h("span.sub", { id: "rec-count", text: "0 samples" }),
-    h("span.spacer"),
-    h("button.btn.btn--sm", { type: "button", text: "Bookmark", onClick: bookmark, disabled: true , id: "rec-bookmark" }),
-    h("button.btn.btn--sm", { type: "button", text: "Clear", onClick: clearBuffers }),
-    h("button.btn.btn--sm", { type: "button", text: "Freeze", onClick: toggleFreeze, id: "rec-freeze" }),
-    h("button.btn.btn--sm", { type: "button", text: "CSV", onClick: exportCsv, disabled: true, id: "rec-csv" }),
-    h("button.btn.btn--sm.btn--danger", { type: "button", text: "Stop", onClick: stop, disabled: true, id: "rec-stop" }));
-  recordBar.id = "record-bar";
+  const recTime = h("span.recording__time", { text: "00:00.0" });
+  const recState = h("strong", { id: "rec-state", text: "Not running" });
+  const recDetail = h("span.sub", { id: "rec-detail" });
+  const button = (text, onClick, extra = "") => h(`button.btn.btn--sm${extra}`,
+    { type: "button", text, onClick, disabled: true });
+  const bookmarkButton = button("Bookmark", bookmark);
+  const freezeButton = button("Pause display", toggleFreeze);
+  const clearButton = button("Clear", clearSamples);
+  const csvButton = button("Export CSV", exportCsv);
+  const stopButton = button("Stop", stop, ".btn--danger");
+  const recordBar = h("div.recording", { id: "record-bar" },
+    h("span.recording__dot", { "aria-hidden": "true" }), recTime, recState, recDetail,
+    h("span.spacer"), bookmarkButton, freezeButton, clearButton, csvButton, stopButton);
 
-  const startButton = h("button.btn.btn--primary", { type: "button", id: "live-start", text: "Start", onClick: start });
+  const templateSelect = select({ label: "Saved layout", value: "",
+    options: [{ value: "", label: "None" }] });
+  const templateName = field({ label: "Save the current layout as", placeholder: "e.g. Warm-up" });
+  const replaySelect = select({ label: "Stored session", value: "",
+    options: [{ value: "", label: "Loading…" }] });
 
-  const templateSelect = select({ id: "template", label: "Gauge template", value: "",
-    options: [{ value: "", label: "— none —" }] });
-  const templateName = field({ id: "template-name", label: "Save as", placeholder: "e.g. Warm-up" });
-  const templateRow = h("div.row", null, templateSelect,
-    h("button.btn.btn--sm", { type: "button", text: "Load", onClick: loadTemplate }),
-    templateName,
-    h("button.btn.btn--sm", { type: "button", text: "Save", onClick: saveTemplate }),
-    h("button.btn.btn--sm.btn--ghost", { type: "button", text: "Delete", onClick: deleteTemplate }));
+  const notice = h("div", { id: "live-notice" });
+  const instrumentHolder = h("div", { id: "instruments" });
+  const legend = h("div.legend");
+  const chartHolder = h("div.chart-holder", { id: "chart-holder" });
+  const chartWrap = h("div", { hidden: true }, legend, chartHolder);
+  const chartEmpty = h("div");
 
-  const replaySelect = select({ id: "replay", label: "Replay a stored session", value: "",
-    options: [{ value: "", label: "loading…" }] });
-  const replayRow = h("div.row", null, replaySelect,
-    h("button.btn.btn--sm", { type: "button", text: "Load into chart", onClick: loadReplay }));
+  const pickerOf = (node) => node.querySelector("select, input");
 
-  const instruments = h("div", { id: "instruments" });
-  const chartWrap = h("div", null, h("div.legend"), h("div.chart-holder", { id: "chart-holder" }));
-  // One placeholder, two stories: no signals picked, or signals picked and the
-  // first sample still on its way (a blank 320px plot reads as broken).
-  const chartPlaceholder = { title: "Nothing plotted yet",
-    hint: "Choose signals above; a selection of more than six becomes small multiples." };
-  const chartEmpty = emptyState({ icon: "activity", ...chartPlaceholder });
+  mount(root,
+    h("div.view__head", null, h("div", null, h("h1", { text: "Live data" }),
+      h("div.sub", { text: "Watch values from the car as they change. Choose them, press Start, "
+        + "and save the session if you want to look at it again later." }))),
+    card({ title: "What to read", body: h("div.stack", null,
+      h("div.row", null, sourceSelect, displaySelect, intervalField, storeBox, startButton),
+      targetRow, filterField, chipsHolder, freeRow) }),
+    card({ title: "Values", body: h("div", null, notice, recordBar, instrumentHolder) }),
+    card({ title: "Chart", body: h("div", null, chartEmpty, chartWrap) }),
+    card({ title: "Layouts and stored sessions", body: h("div.stack", null,
+      h("div.row", null, templateSelect,
+        h("button.btn.btn--sm", { type: "button", text: "Use", onClick: useTemplate }),
+        h("button.btn.btn--sm.btn--ghost", { type: "button", text: "Delete",
+          onClick: deleteTemplate }),
+        templateName, h("button.btn.btn--sm", { type: "button", text: "Save",
+          onClick: saveTemplate })),
+      h("div.row", null, replaySelect,
+        h("button.btn.btn--sm", { type: "button", id: "replay-load", text: "Show this session",
+          onClick: () => loadReplay(pickerOf(replaySelect).value) }))) }));
 
-  const controls = card({ eyebrow: "Configuration", title: "Signals", body: h("div.stack", null,
-    h("div.row", null, sourceSelect, displaySelect, busSelect, intervalField, storeBox, startButton),
-    h("div.row", { id: "ecu-row", hidden: true }, ecuSelect, moduleField),
-    filterField, chipsHolder, didFreeEntry) });
-
-  const templatesCard = card({ eyebrow: "Presets", title: "Templates & replay",
-    body: h("div", null, templateRow, h("div.row.row--spaced", replayRow)) });
-
-  const instrumentsCard = card({ eyebrow: "Live", title: "Instruments",
-    body: h("div", null, recordBar, instruments) });
-  const chartCard = card({ eyebrow: "Time series", title: "Chart",
-    body: h("div", null, chartEmpty, chartWrap) });
-
-  const head = h("div.view__head", null,
-    h("div", null, h("h1", { text: "Live data" }),
-      h("div.sub", { text: "Pick signals, choose an instrument, and record. Achieved rate is shown honestly next to the timer." })));
-
-  mount(root, head, controls, instrumentsCard, chartCard, templatesCard);
-
-  /* ------------------------------------------------------------- pickers */
+  /* -------------------------------------------------------------- picker */
 
   async function loadPicker() {
-    try {
-      if (source.mode === "pid") {
-        const payload = await api.obdPids();
-        available = payload.pids.map((row) => ({ key: row.name, label: row.name, unit: "" }));
-      } else {
-        if (!source.ecu) {
-          const { ecus } = await api.ecus();
-          const withDids = ecus.filter((ecu) => ecu.dids > 0);
-          source.ecu = withDids[0]?.ecu || null;
-          const node = ecuSelect.querySelector("select");
-          clear(node);
-          for (const ecu of withDids) {
-            node.appendChild(h("option", { value: ecu.ecu,
-              text: `${ecu.ecu}${ecu.name ? " — " + ecu.name : ""} (${ecu.dids} items)` }));
-          }
-          node.value = source.ecu || "";
-        }
-        // The dataset carries names, not DID numbers: offer the readable
-        // identification block and let the user add ids by hand.
-        available = KNOWN_DIDS.map((did) => ({ key: did, label: did, unit: "" }));
+    if (source.mode === "did") {
+      available = KNOWN_DIDS.map(([key, label]) => ({ key, label }));
+    } else if (carPids) {
+      available = carPids;
+    } else {
+      available = COMMON_PIDS.map((key) => ({ key, label: pidLabel(key) }));
+      // Only an open adapter that nothing else is using is asked for the exact list.
+      if (phase === "idle" && ctx.status?.health?.adapter?.attached) {
+        try {
+          const { pids } = await api.obdPids();
+          carPids = pids.map((row) => ({ key: row.name, label: pidLabel(row.name,
+            row.description) }));
+          if (source.mode === "pid") available = carPids;
+        } catch { /* the common list still works */ }
       }
-    } catch (error) {
-      toast(error.message, "err", 0);
-      available = [];
     }
-    meta = new Map(available.map((row) => [row.key, row]));
-    renderChips();
+    if (ctx.alive()) renderChips();
+  }
+
+  function labelOf(key) {
+    return meta.get(key)?.label || available.find((row) => row.key === key)?.label
+      || (source.mode === "did" ? didLabel(key) : pidLabel(key));
   }
 
   function renderChips() {
-    const filter = (chip_filter || "").toLowerCase();
-    clear(chipsHolder);
-    // Include any selected key that is not in the picker (e.g. a free-entry DID or
-    // a replay's signals) so the current selection is always visible.
-    const extra = selection
-      .filter((key) => !available.some((row) => row.key === key))
-      .map((key) => ({ key, label: (meta.get(key) || {}).label || key, unit: "" }));
-    const rows = [...available, ...extra].filter((row) => !filter
-      || row.key.toLowerCase().includes(filter) || row.label.toLowerCase().includes(filter));
-    if (!rows.length) {
-      chipsHolder.appendChild(h("span.sub", { text: available.length ? "no match" : "nothing available" }));
-    }
-    for (const row of rows.slice(0, 80)) {
-      const index = selection.indexOf(row.key);
-      const active = index >= 0;
-      const label = row.label === row.key ? row.key : `${row.label} (${row.key})`;
-      chipsHolder.appendChild(h("button.chip", {
-        type: "button", "aria-pressed": active ? "true" : "false",
-        title: label,
-        onClick: () => toggleSelection(row.key),
-      },
-        h("span.chip__swatch", { style: { background: active ? seriesColorValue(index) : "var(--idle-line)" } }),
-        h("span.chip__label", { text: label }),
-        active ? icon("check", { size: 12 }) : null));
-    }
+    // A selected value that is not in the list (a typed identifier, a replay) stays visible.
+    const extra = selection.filter((key) => !available.some((row) => row.key === key))
+      .map((key) => ({ key, label: labelOf(key) }));
+    const rows = [...extra, ...available].filter((row) => !filter
+      || `${row.key} ${row.label}`.toLowerCase().includes(filter));
+    const locked = phase === "live" || phase === "starting";
+    mount(chipsHolder, rows.length ? null : h("span.sub", { text: "No value matches" }),
+      rows.map((row) => {
+        const index = selection.indexOf(row.key);
+        const active = index >= 0;
+        return h("button.chip", { type: "button", "aria-pressed": active ? "true" : "false",
+          title: row.key, disabled: locked && !active && !latest.has(row.key),
+          onClick: () => toggleSelection(row.key) },
+          h("span.chip__swatch", { style: { background: active ? seriesColorValue(index)
+            : "var(--idle-line)" } }),
+          h("span.chip__label", { text: row.label }),
+          active ? icon("check", { size: 12 }) : null);
+      }));
   }
 
-  let chip_filter = "";
   function toggleSelection(key) {
-    const index = selection.indexOf(key);
-    if (index >= 0) selection.splice(index, 1);
-    else selection.push(key);
+    const focused = document.activeElement?.title;
+    selection = selection.includes(key) ? selection.filter((item) => item !== key)
+      : [...selection, key];
     renderChips();
+    if (focused) [...chipsHolder.children].find((node) => node.title === focused)?.focus();
     renderInstruments();
+    renderChart();
   }
 
   function addFreeDid() {
-    const input = document.getElementById("free-did");
-    const value = (input.value || "").trim().toUpperCase().replace(/^0X/, "");
-    if (!/^[0-9A-F]{4}$/.test(value)) { toast("a DID is 4 hex characters, e.g. F190", "err"); return; }
+    const input = pickerOf(freeDid);
+    const value = input.value.trim().toUpperCase().replace(/^0X/, "");
+    if (!/^[0-9A-F]{4}$/.test(value)) { toast("An identifier has 4 characters, such as F190",
+      "err"); return; }
     if (!selection.includes(value)) selection.push(value);
-    if (!meta.has(value)) meta.set(value, { key: value, label: value, unit: "" });
     input.value = "";
     renderChips();
     renderInstruments();
   }
 
-  /* -------------------------------------------------------- instruments */
+  /* --------------------------------------------------------- instruments */
 
-  function seriesDefs() {
+  function numbersOf(key) {
+    return samples.slice(-48).map((sample) => sample.values[key]?.value)
+      .filter((value) => typeof value === "number");
+  }
+
+  function definitions() {
     return selection.map((key, index) => {
-      const info = meta.get(key) || { label: key, unit: "" };
-      const range = rangeFor(key, info.unit);
-      return { key, label: info.label || key, unit: range.unit, colour: seriesColorValue(index), range };
+      const info = meta.get(key) || {};
+      const values = latest.has(key) ? numbersOf(key) : [];
+      const range = rangeFor(info.name || key, info.unit, values);
+      return { key, label: labelOf(key), unit: range.unit, range, colour: seriesColorValue(index) };
     });
+  }
+
+  function propsOf(def) {
+    const seen = latest.get(def.key);
+    const { min, max, warn, redline } = def.range;
+    return {
+      label: def.label, unit: def.unit, value: seen?.entry.value ?? null,
+      text: seen?.entry.text ?? null, status: seen?.entry.status || "ok",
+      stale: isStale(def.key), min, max, warnAt: warn ?? null, redlineFrom: redline ?? null,
+      history: source.display === "digital" ? numbersOf(def.key) : null,
+    };
+  }
+
+  // Only a value that arrived recently in a running stream is current. Everything else,
+  // including every replayed value, is drawn as old.
+  function isStale(key) {
+    if (phase !== "live") return true;
+    const seen = latest.get(key);
+    return !seen || Date.now() - seen.at > Math.max(3000, source.interval * 2.5);
+  }
+
+  // Words cannot be drawn on a dial, so a text value is always shown as text.
+  function kindOf(def) {
+    const entry = latest.get(def.key)?.entry;
+    if (entry && entry.value === null && entry.text) return "digital";
+    return source.display;
+  }
+
+  function build(def, count) {
+    const kind = kindOf(def);
+    const props = propsOf(def);
+    const node = kind === "gauges" ? gaugeRadial({ ...props, size: count <= 4 ? "lg" : "md" })
+      : kind === "bars" ? gaugeBar(props) : digitalReadout(props);
+    node.dataset.signal = def.key;
+    return { node, kind, range: `${def.range.min}:${def.range.max}` };
   }
 
   function renderInstruments() {
-    if (frozen) return;
-    const defs = seriesDefs();
-    clear(instruments);
+    instruments = new Map();
+    const defs = definitions();
     if (!defs.length) {
-      instruments.appendChild(emptyState({ icon: "◉", title: "No values selected",
-        hint: "Pick PIDs or a module's DIDs to begin." }));
-      renderChart([]);
+      mount(instrumentHolder, emptyState({ icon: "gauge", title: "No values chosen",
+        hint: "Choose one or more values above." }));
       return;
     }
-    const mode = source.display;
-    if (mode === "gauges") {
-      instruments.appendChild(h("div.grid.grid--gauges", null, defs.map((def) => gaugeRadial({
-        label: def.label, ...instrumentValue(def.key), min: def.range.min, max: def.range.max,
-        warnAt: def.range.warn, redlineFrom: def.range.redline, size: defs.length <= 4 ? "lg" : "md",
-        stale: isStale(def.key), status: lastValues.get(def.key)?.status,
-      }))));
-    } else if (mode === "bars") {
-      instruments.appendChild(h("div.grid.grid--bars", null, defs.map((def) => gaugeBar({
-        label: def.label, ...instrumentValue(def.key), min: def.range.min, max: def.range.max,
-        warnAt: def.range.warn, redlineFrom: def.range.redline, stale: isStale(def.key),
-      }))));
-    } else if (mode === "digital") {
-      instruments.appendChild(h("div.grid.grid--kpi", null, defs.map((def) => digitalReadout({
-        label: def.label, ...instrumentValue(def.key), stale: isStale(def.key),
-        status: lastValues.get(def.key)?.status,
-        history: (buffer.get(def.key) || []).slice(-48).map((entry) => entry.value),
-      }))));
-    } else {
-      instruments.appendChild(h("p.sub", { text: "Chart mode — see the chart below." }));
-    }
-    if (mode === "chart" || mode === "gauges" || mode === "bars" || mode === "digital") {
-      renderChart(defs);
+    if (source.display === "chart") { clear(instrumentHolder); return; }
+    for (const def of defs) instruments.set(def.key, build(def, defs.length));
+    const grid = { gauges: "gauges", bars: "bars", digital: "kpi" }[source.display];
+    mount(instrumentHolder, h(`div.grid.grid--${grid}`, null,
+      [...instruments.values()].map((item) => item.node)));
+  }
+
+  // In place, so the arc eases to the new value and the digits do not flash.
+  function updateInstruments() {
+    if (frozen || !instruments.size) return;
+    const defs = definitions();
+    for (const def of defs) {
+      const item = instruments.get(def.key);
+      if (!item) continue;
+      if (item.kind === kindOf(def) && item.range === `${def.range.min}:${def.range.max}`) {
+        item.node.update(propsOf(def));
+      } else {
+        const next = build(def, defs.length);
+        item.node.replaceWith(next.node);
+        instruments.set(def.key, next);
+      }
     }
   }
 
-  function instrumentValue(key) {
-    const entry = lastValues.get(key);
-    if (!entry) return { value: null, unit: (meta.get(key) || {}).unit || "" };
-    return { value: entry.value, unit: entry.unit || (meta.get(key) || {}).unit || "", status: entry.status };
-  }
+  /* --------------------------------------------------------------- chart */
 
-  function isStale(key) {
-    const seen = lastSeen.get(key);
-    if (!seen) return true;
-    return Date.now() - seen > Math.max(3000, source.interval * 2.5);
-  }
-
-  function renderChart(defs) {
-    for (const chart of charts.splice(0)) chart.destroy();
-    clear(chartWrap.querySelector(".legend"));
-    clear(document.getElementById("chart-holder"));
-    if (!defs.length) { setChartPlaceholder(chartPlaceholder); return; }
-    // A plot with no samples yet is blank, so the placeholder stays until the
-    // first sample actually lands.
-    if (!sampleCount) { setChartPlaceholder({ title: "Waiting for the first sample",
-      hint: "The stream is running; the plot appears as soon as data arrives." }); return; }
-    chartEmpty.hidden = true;
-    chartWrap.hidden = false;
-    if (defs.length > 6) {
-      const holder = document.getElementById("chart-holder");
-      charts.push(...smallMultiples(holder, defs));
-      return;
-    }
-    const chart = new TimeSeriesChart(document.getElementById("chart-holder"), { height: 320 });
-    chart.setSeries(defs);
-    charts.push(chart);
-  }
-
-  function setChartPlaceholder({ title, hint }) {
-    clear(chartEmpty);
-    chartEmpty.appendChild(h("div.empty__icon", { "aria-hidden": "true" }, icon("activity", { size: 20 })));
-    chartEmpty.appendChild(h("div.empty__title", { text: title }));
-    chartEmpty.appendChild(h("p.sub", { text: hint }));
-    chartEmpty.hidden = false;
+  function chartMessage(title, hint) {
+    mount(chartEmpty, emptyState({ icon: "activity", title, hint }));
     chartWrap.hidden = true;
   }
 
-  /* ------------------------------------------------------------ recording */
-
-  function start() {
-    if (stream) return;
-    const interval = Math.max(50, Number(document.getElementById("interval").value) || 1000);
-    source.interval = interval;
-    source.bus = busSelect.querySelector("select").value;
-    source.store = document.getElementById("store").checked;
-    source.display = displaySelect.querySelector("select").value;
-    const values = source.mode === "pid" ? selection : selection;
-    if (!values.length) { toast("select at least one value", "warn"); return; }
-    const body = source.mode === "pid"
-      ? { source: "pid", values, interval_ms: interval, store: source.store, bus: source.bus }
-      : { source: "did", values, module: didModuleId(), bus: source.bus, interval_ms: interval, store: source.store };
-    const request = source.mode === "pid" ? api.watchStart(body) : api.monitorStart(body);
-    request.then((payload) => {
-      streamId = payload.stream_id;
-      startedAt = Date.now();
-      sampleCount = 0;
-      setRecording(true);
-      stream = openStream(`/api/live/watch/stream/${streamId}`, {
-        onEvent: onStreamEvent,
-        onError: (error, attempt) => toast(attempt ? `stream dropped (retry ${attempt})` : `stream ended: ${error.message}`, "warn"),
-        onClose: () => setRecording(false),
-      });
-    }).catch((error) => {
-      toast(error instanceof ApiError ? `${error.code}: ${error.message}` : String(error), "err", 0);
-    });
+  function renderChart() {
+    for (const chart of charts.splice(0)) chart.destroy();
+    clear(legend);
+    clear(chartHolder);
+    if (!selection.length) {
+      return chartMessage("Nothing to plot", "Choose one or more values above.");
+    }
+    if (!samples.length) {
+      return phase === "live" || phase === "starting"
+        ? chartMessage("Waiting for the first reading",
+        "The chart appears as soon as the car answers.")
+        : chartMessage("Not started", "Press Start to plot the chosen values.");
+    }
+    const defs = definitions().filter((def) => numbersOf(def.key).length
+      || samples.some((sample) => typeof sample.values[def.key]?.value === "number"));
+    if (!defs.length) {
+      return chartMessage("Nothing to plot yet", "None of the chosen values has sent a number.");
+    }
+    clear(chartEmpty);
+    chartWrap.hidden = false;
+    if (defs.length > 6) {
+      charts = smallMultiples(chartHolder, defs);
+    } else {
+      const chart = new TimeSeriesChart(chartHolder, { height: 320 });
+      chart.setSeries(defs);
+      charts = [chart];
+    }
+    for (const chart of charts) {
+      chart.seed(samples);
+      for (const at of bookmarks) chart.bookmark(at / 1000);
+    }
   }
 
-  function didModuleId() {
-    const value = (document.getElementById("module-id")?.value || "").trim().toUpperCase();
-    return /^[0-9A-F]{1,3}$/.test(value) ? value : null;
+  /* ----------------------------------------------------------- streaming */
+
+  function setPhase(next) {
+    phase = next;
+    const live = phase === "live";
+    const busy = live || phase === "starting";
+    recordBar.classList.toggle("recording--on", live && recording);
+    startButton.disabled = busy;
+    startButton.textContent = phase === "starting" ? "Starting…" : live ? "Running" : "Start";
+    recState.textContent = {
+      idle: "Not running", starting: "Starting…", ended: "Stopped",
+        replay: "Stored session, not live",
+      live: recording ? "Recording to the database" : "Live, not saved",
+    }[phase];
+    if (!live) recDetail.textContent = "";
+    stopButton.disabled = !live;
+    bookmarkButton.disabled = !live;
+    freezeButton.disabled = !live;
+    for (const node of [sourceSelect, intervalField, storeBox, ...target.fields]) {
+      pickerOf(node).disabled = busy;
+    }
+    updateBufferButtons();
+    renderChips();
+  }
+
+  function updateBufferButtons() {
+    clearButton.disabled = !samples.length;
+    csvButton.disabled = !samples.length;
+  }
+
+  function forget() {
+    samples = [];
+    latest = new Map();
+    bookmarks = [];
+  }
+
+  async function start() {
+    if (phase === "live" || phase === "starting") return;
+    if (phase === "replay") leaveReplay();
+    if (!selection.length) { toast("Choose at least one value first", "warn"); return; }
+    const interval = Math.max(50, Number(pickerOf(intervalField).value) || 1000);
+    const store = pickerOf(storeBox).checked;
+    let body = { values: [...selection], source: "pid", interval_ms: interval, store };
+    if (source.mode === "did") {
+      try {
+        const { module, bus } = target.require();
+        body = { dids: [...selection], module, bus, interval_ms: interval, store };
+      } catch (error) { toast(error.message, "err"); return; }
+    }
+    source.interval = interval;
+    recording = store;
+    clear(notice);
+    setPhase("starting");
+    if (!samples.length) renderChart();
+    try {
+      await adapterIdle(ctx);
+      if (!ctx.alive()) return;
+      const payload = await (source.mode === "did" ? api.monitorStart(body) : api.watchStart(body));
+      if (!ctx.alive()) {
+        // The user left while it was starting: nobody would see it or stop it.
+        api.streamStop(payload.stream_id).catch(() => {});
+        return;
+      }
+      attach(payload.stream_id);
+    } catch (error) {
+      if (!ctx.alive()) return;
+      setPhase(samples.length ? "ended" : "idle");
+      mount(notice, banner(`Could not start: ${error.message}`, "err"));
+      if (!samples.length) renderChart();
+    }
+  }
+
+  function attach(id) {
+    streamId = id;
+    startedAt = Date.now();
+    stopReason = null;
+    // A gap in the readings is a gap in the line, not a straight line across it.
+    if (samples.length) samples.push({ at: startedAt, values: {} });
+    setPhase("live");
+    stream = openStream(`/api/live/watch/stream/${encodeURIComponent(id)}`, {
+      onEvent: onStreamEvent,
+      onError: (error, attempt) => {
+        if (attempt) recDetail.textContent = `connection lost, trying again (${attempt})`;
+      },
+      onClose: (reason, error) => ended(reason, error),
+    });
+    ctx.refreshStatus();
   }
 
   function onStreamEvent(event, data) {
-    if (frozen) return;
-    if (event === "sample") {
-      const first = sampleCount === 0;
-      sampleCount += 1;
-      const now = Date.now();
-      for (const [key, entry] of Object.entries(data.values || {})) {
-        lastValues.set(key, entry);
-        lastSeen.set(key, now);
-        if (!meta.has(key)) meta.set(key, { key, label: entry.label || key, unit: entry.unit || "" });
-        if (!buffer.has(key)) buffer.set(key, []);
-        buffer.get(key).push({ t: now, value: entry.value, unit: entry.unit, status: entry.status });
+    if (event === "status" && data.state === "stopped") {
+      // The stream closes right after this; `ended` says why.
+      stopReason = data.reason;
+      return;
+    }
+    if (event === "error") return ended("error", data?.error || data);
+    if (event === "status") {
+      if (data.recording !== undefined && data.recording !== recording) {
+        recording = Boolean(data.recording);
+        setPhase("live");
       }
-      const text = document.getElementById("rec-count");
-      if (text) text.textContent = `${sampleCount} samples`;
-      if (first) { chartEmpty.hidden = true; chartWrap.hidden = false; }
-      for (const chart of charts) chart.update(data);
-      updateInstrumentValues();
-    } else if (event === "status" && data.achieved_hz) {
-      const rate = document.getElementById("rec-rate");
-      if (rate) rate.textContent = `requested ${data.requested_ms} ms / achieved ${data.achieved_hz} Hz`;
+      if (data.achieved_hz) {
+        recDetail.textContent = `${data.samples ?? samples.length} readings · asked for every `
+          + `${data.requested_ms} ms, getting one every ${Math.round(1000 / data.achieved_hz)} ms`;
+      }
+      return;
     }
+    if (event !== "sample") return;
+    const values = {};
+    const parsed = Date.parse(data.t);
+    const at = Number.isFinite(parsed) ? parsed : Date.now();
+    for (const [raw, entry] of Object.entries(data.values || {})) {
+      // A module's values are keyed "7E0:F190"; the screen shows one module at a time.
+      const key = data.source === "did" ? raw.split(":").pop() : raw;
+      values[key] = { value: typeof entry.value === "number" ? entry.value : null,
+                      text: entry.text ?? null, status: entry.status || "ok",
+                      unit: unitText(entry.unit) };
+      meta.set(key, { name: key, unit: values[key].unit,
+        label: data.source === "did" ? didLabel(key) : pidLabel(key) });
+      // Staleness is judged by this computer's clock, not the server's.
+      latest.set(key, { entry: values[key], at: Date.now() });
+    }
+    const first = !charts.length;
+    samples.push({ at, values });
+    if (samples.length > MAX_SAMPLES) samples.splice(0, samples.length - MAX_SAMPLES);
+    updateBufferButtons();
+    if (data.source && data.source !== source.mode) adopt(data.source, Object.keys(values));
+    if (frozen) return;
+    if (first) renderChart();
+    else for (const chart of charts) chart.update({ at, values });
+    updateInstruments();
   }
 
-  function updateInstrumentValues() {
-    // Cheap in-place update for gauges: the arc eases to the new value and the
-    // digit stays put, so a 10 Hz stream reads as a needle, not a flash.
-    const defs = seriesDefs();
-    if (source.display === "gauges" || source.display === "bars") {
-      const nodes = [...instruments.querySelectorAll(source.display === "gauges" ? ".gauge" : ".bar")];
-      defs.forEach((def, index) => {
-        const node = nodes[index];
-        if (!node) return;
-        const next = {
-          label: def.label, ...instrumentValue(def.key), min: def.range.min,
-          max: def.range.max, warnAt: def.range.warn, redlineFrom: def.range.redline,
-          size: defs.length <= 4 ? "lg" : "md", stale: isStale(def.key),
-          status: lastValues.get(def.key)?.status,
-        };
-        if (node.update) node.update(next);
-        else if (source.display === "gauges") replaceWith(node, gaugeRadial(next));
-      });
-    } else if (source.display === "digital") {
-      renderInstruments();
-    }
+  // Re-joined a stream this screen did not start: show what it is sending.
+  function adopt(mode, keys) {
+    source.mode = mode;
+    pickerOf(sourceSelect).value = mode;
+    selection = keys;
+    showSourceControls();
+    loadPicker();
+    renderInstruments();
   }
 
-  function replaceWith(node, next) {
-    node.replaceWith(next);
+  // The one way out of "live", whoever ended it: the user, the server or the network.
+  async function ended(reason, error) {
+    if (phase !== "live") return;
+    const id = streamId;
+    stream?.close();
+    stream = null;
+    streamId = null;
+    const last = samples.length ? samples[samples.length - 1].at : null;
+    clear(notice);
+    setPhase("ended");
+    if (frozen) toggleFreeze();
+    recDetail.textContent = last ? `last reading at ${timeOf(last)}` : "no readings arrived";
+    updateInstruments();
+    renderChart();
+    ctx.refreshStatus();
+    let problem = error?.message || null;
+    if (!problem && !last && reason !== "user") {
+      // It may have failed before this page was listening; the server keeps the reason.
+      try {
+        const row = (await api.streams()).streams.find((item) => item.id === id);
+        problem = typeof row?.error === "string" ? row.error : row?.error?.message || null;
+      } catch { /* there is nothing more to say */ }
+    }
+    if (!ctx.alive() || phase !== "ended") return;
+    if (problem) mount(notice, banner(`Live data stopped: ${problem}`, "err"));
+    else if (STOPPED[stopReason]) mount(notice, banner(STOPPED[stopReason], "info"));
   }
 
   function stop() {
-    if (streamId) api.streamStop(streamId).catch(() => {});
-    setRecording(false);
-    if (stream) stream.close();
+    if (streamId) api.streamStop(streamId).catch((error) => toast(error.message, "err", 0));
+    ended("user", null);
   }
 
-  function setRecording(on) {
-    if (!on) {
-      stream = null;
-      streamId = null;
-      if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
-      document.getElementById("record-bar").classList.remove("recording--on");
-      document.getElementById("live-start").disabled = false;
-      document.getElementById("live-start").textContent = "Start";
-      for (const id of ["rec-stop", "rec-bookmark", "rec-csv"]) {
-        const node = document.getElementById(id);
-        if (node) node.disabled = true;
-      }
-      const rate = document.getElementById("rec-rate");
-      if (rate) rate.textContent = "idle";
-      return;
-    }
-    document.getElementById("record-bar").classList.add("recording--on");
-    document.getElementById("live-start").disabled = true;
-    document.getElementById("live-start").textContent = "Recording…";
-    const rate = document.getElementById("rec-rate");
-    if (rate) rate.textContent = "starting…";
-    for (const id of ["rec-stop", "rec-bookmark", "rec-csv"]) {
-      const node = document.getElementById(id);
-      if (node) node.disabled = false;
-    }
-    elapsedTimer = setInterval(() => {
-      const ms = Date.now() - (startedAt || Date.now());
-      const seconds = Math.floor(ms / 1000);
-      const text = `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}.${Math.floor((ms % 1000) / 100)}`;
-      const node = document.getElementById("rec-time");
-      if (node) node.textContent = text;
-    }, 200);
+  // Recordings go on while the user looks at other screens, so re-join one if it exists.
+  async function rejoin() {
+    try {
+      const { streams } = await api.streams();
+      const row = streams.find((item) => STREAM_JOBS.has(item.name) && item.state === "running");
+      if (!row || !ctx.alive() || phase !== "idle") return;
+      recording = Boolean(row.recording);
+      selection = [];
+      source.mode = null;           // unknown until the first reading names it
+      attach(row.id);
+      renderInstruments();
+      renderChart();
+      mount(notice, banner("This was already running. Press Stop to end it.", "info"));
+    } catch { /* the screen works without it */ }
   }
+
+  const clock = setInterval(() => {
+    if (phase !== "live") return;
+    const ms = Date.now() - startedAt;
+    const seconds = Math.floor(ms / 1000);
+    const two = (number) => String(number).padStart(2, "0");
+    recTime.textContent = `${two(Math.floor(seconds / 60))}:${two(seconds % 60)}.${Math.floor((ms % 1000) / 100)}`;
+  }, 200);
+  const staleness = setInterval(() => { if (phase === "live") updateInstruments(); }, 1000);
 
   function bookmark() {
-    const t = Date.now() / 1000;
-    for (const chart of charts) chart.bookmark(t);
-    toast(`Bookmarked ${timeOf(new Date().toISOString())}`);
+    const at = Date.now();
+    bookmarks.push(at);
+    for (const chart of charts) chart.bookmark(at / 1000);
+    toast(`Bookmarked ${timeOf(at)}`);
   }
 
-  function toggleFreeze(event) {
+  function toggleFreeze() {
     frozen = !frozen;
-    event.currentTarget.textContent = frozen ? "Resume" : "Freeze";
-    toast(frozen ? "Display frozen (recording continues)" : "Display resumed");
+    freezeButton.textContent = frozen ? "Resume display" : "Pause display";
+    if (frozen) toast("Display paused. Readings are still being collected.", "info");
+    else { updateInstruments(); renderChart(); }
   }
 
-  function clearBuffers() {
-    buffer.clear();
-    lastValues.clear();
-    lastSeen.clear();
-    sampleCount = 0;
-    for (const chart of charts) chart.clearBookmarks();
+  function clearSamples() {
+    if (phase === "replay") { leaveReplay(); return; }
+    forget();
+    updateBufferButtons();
     renderInstruments();
+    renderChart();
   }
 
   function exportCsv() {
-    const keys = [...buffer.keys()];
-    if (!keys.length) { toast("nothing recorded", "warn"); return; }
-    const rows = ["timestamp," + keys.join(",")];
-    const times = new Set();
-    for (const entries of buffer.values()) for (const entry of entries) times.add(entry.t);
-    for (const t of [...times].sort((a, b) => a - b)) {
-      const cells = keys.map((key) => {
-        const entry = (buffer.get(key) || []).find((item) => item.t === t);
-        return entry && entry.value !== null && entry.value !== undefined ? entry.value : "";
-      });
-      rows.push(`${new Date(t).toISOString()},${cells.join(",")}`);
+    const keys = [...new Set(samples.flatMap((sample) => Object.keys(sample.values)))];
+    const lines = [["time",
+      ...keys.map((key) => `${labelOf(key)}${meta.get(key)?.unit ? ` (${meta.get(key).unit})` : ""}`)]
+      .map(csvCell).join(",")];
+    for (const { at, values } of samples) {
+      if (!Object.keys(values).length) continue;   // the marker between two runs
+      const cells = keys.map((key) => values[key]?.value ?? values[key]?.text ?? "");
+      lines.push([new Date(at).toISOString(), ...cells].map(csvCell).join(","));
     }
-    download(`pacifica-live-${Date.now()}.csv`, rows.join("\n"), "text/csv");
-    toast("CSV exported");
+    download(`pacifica-live-${new Date().toISOString().slice(0, 19).replace(/:/g, "")}.csv`,
+      lines.join("\n"), "text/csv");
+    toast(samples.length >= MAX_SAMPLES
+      ? `Exported the last ${MAX_SAMPLES} readings; older ones were dropped` : "CSV exported");
   }
 
-  /* ------------------------------------------------------------ templates */
+  /* ------------------------------------------------------------- layouts */
 
-  function refreshTemplateOptions() {
-    const all = loadTemplates();
-    const names = Object.keys(all[source.mode] || {});
-    const node = templateSelect.querySelector("select");
-    clear(node);
-    node.appendChild(h("option", { value: "", text: "— none —" }));
-    for (const name of names) node.appendChild(h("option", { value: name, text: name }));
+  function layoutName() { return pickerOf(templateSelect).value; }
+
+  function refreshTemplates(selected = "") {
+    const names = Object.keys(loadTemplates()[source.mode] || {});
+    mount(pickerOf(templateSelect), h("option", { value: "", text: names.length ? "Choose…"
+      : "None saved" }),
+      names.map((name) => h("option", { value: name, text: name })));
+    pickerOf(templateSelect).value = selected;
   }
 
   function saveTemplate() {
-    const name = (document.getElementById("template-name").value || "").trim();
-    if (!name) { toast("give the template a name", "warn"); return; }
+    const name = pickerOf(templateName).value.trim();
+    if (!name) { toast("Give the layout a name", "warn"); return; }
     const all = loadTemplates();
-    all[source.mode] = all[source.mode] || {};
-    all[source.mode][name] = { selection: [...selection], display: source.display, interval: source.interval };
+    all[source.mode] = { ...all[source.mode], [name]: { selection: [...selection],
+      display: source.display, interval: Number(pickerOf(intervalField).value)
+        || source.interval } };
     saveTemplates(all);
-    refreshTemplateOptions();
-    toast(`saved template "${name}"`);
+    refreshTemplates(name);
+    toast(`Saved the layout "${name}"`);
   }
 
-  function loadTemplate() {
-    const name = templateSelect.querySelector("select").value;
-    if (!name) return;
-    const all = loadTemplates();
-    const template = (all[source.mode] || {})[name];
+  function useTemplate() {
+    const template = (loadTemplates()[source.mode] || {})[layoutName()];
     if (!template) return;
     selection = [...template.selection];
-    source.display = template.display || "gauges";
-    if (template.interval) { source.interval = template.interval; document.getElementById("interval").value = template.interval; }
-    displaySelect.querySelector("select").value = source.display;
+    source.display = DISPLAYS.includes(template.display) ? template.display : "gauges";
+    pickerOf(displaySelect).value = source.display;
+    if (template.interval) pickerOf(intervalField).value = template.interval;
     renderChips();
     renderInstruments();
-    toast(`loaded template "${name}"`);
+    renderChart();
   }
 
   function deleteTemplate() {
-    const name = templateSelect.querySelector("select").value;
+    const name = layoutName();
     if (!name) return;
-    const all = loadTemplates();
-    if (all[source.mode]) delete all[source.mode][name];
-    saveTemplates(all);
-    refreshTemplateOptions();
-    toast(`deleted "${name}"`, "warn");
+    confirmDialog({ title: "Delete this layout?",
+      text: `"${name}" will be removed from this browser.`,
+      onConfirm: () => {
+        const all = loadTemplates();
+        delete all[source.mode]?.[name];
+        saveTemplates(all);
+        refreshTemplates();
+      } });
   }
 
-  /* --------------------------------------------------------------- replay */
+  /* -------------------------------------------------------------- replay */
 
-  async function loadReplay(explicitId) {
-    const value = explicitId || replaySelect.querySelector("select").value;
-    if (!value) return;
-    try {
-      const payload = await api.dbSeries({ session_id: value, max_points: 2000 });
-      if (!payload.available || !payload.series.length) { toast("no samples for that session", "warn"); return; }
-      const series = payload.series.slice(0, 6);
-      const xs = [];
-      for (const serie of series) for (const [t] of serie.points) xs.push(t);
-      const uniqueTimes = [...new Set(xs)].sort((a, b) => a - b);
-      const byId = new Map();
-      for (const serie of series) {
-        const lookup = new Map(serie.points.map(([t, value_]) => [t, value_]));
-        byId.set(serie.id, uniqueTimes.map((t) => (lookup.has(t) ? lookup.get(t) : null)));
-      }
-      // Populate the instruments with the replay's final values so a replay shows
-      // gauges/bars/digital too, not just a chart, and seed the sample buffer so
-      // the digital readouts get their sparklines.
-      for (const serie of series) {
-        const last = serie.points[serie.points.length - 1];
-        meta.set(serie.id, { key: serie.id, label: serie.name || serie.id, unit: serie.unit || "" });
-        if (last) lastValues.set(serie.id, { key: serie.id, label: serie.name || serie.id,
-          value: last[1], unit: serie.unit || "", status: "ok" });
-        lastSeen.set(serie.id, Date.now());
-        buffer.set(serie.id, serie.points.slice(-48).map(([t, value_]) => ({
-          t, value: value_, unit: serie.unit || "", status: "ok",
-        })));
-      }
-      selection = series.map((serie) => serie.id);
-      const chartSeries = series.map((serie, index) => ({
-        key: serie.id, label: serie.name || serie.id, unit: serie.unit, colour: seriesColorValue(index),
-      }));
-      renderChips();
-      renderInstruments();
-      if (charts.length === 1) {
-        charts[0].setSeries(chartSeries);
-        charts[0].setRows({ xs: uniqueTimes, series: series.map((serie) => ({ values: byId.get(serie.id) })) });
-      } else {
-        series.forEach((serie, index) => {
-          const chart = charts[index];
-          if (!chart) return;
-          chart.setSeries([chartSeries[index]]);
-          chart.setRows({ xs: uniqueTimes, series: [{ values: byId.get(serie.id) }] });
-        });
-      }
-      toast(`replayed ${series.length} series from session ${value}`);
-    } catch (error) {
-      toast(error.message, "err", 0);
+  async function loadReplay(sessionId) {
+    if (!sessionId) { toast("Choose a session first", "warn"); return; }
+    if (phase === "live" || phase === "starting") {
+      toast("Stop the live data first", "warn");
+      return;
     }
+    let payload;
+    try {
+      payload = await api.dbSeries({ session_id: sessionId, max_points: 2000 });
+    } catch (error) { toast(error.message, "err", 0); return; }
+    if (!ctx.alive() || phase === "live" || phase === "starting") return;
+    const stored = (payload.series || []).filter((serie) => serie.points.length);
+    if (!stored.length) { toast("That session has no stored numbers to show", "warn"); return; }
+    const shown = stored.slice(0, MAX_REPLAY_SERIES);
+    forget();
+    const byTime = new Map();
+    for (const serie of shown) {
+      // Several values can share one identifier (each battery cell), so the name counts too.
+      const key = `${serie.id}:${serie.name || ""}`;
+      const unit = unitText(serie.unit);
+      const label = serie.module === "PCM" ? pidLabel(serie.name)
+        : didLabel(serie.name || serie.did);
+      meta.set(key, { name: serie.name, unit, label });
+      for (const [at, value] of serie.points) {
+        if (!byTime.has(at)) byTime.set(at, { at, values: {} });
+        const entry = { value, text: null, unit, status: "ok" };
+        byTime.get(at).values[key] = entry;
+        latest.set(key, { entry, at });
+      }
+    }
+    samples = [...byTime.values()].sort((a, b) => a.at - b.at);
+    selection = [...latest.keys()];
+    setPhase("replay");
+    const more = stored.length > shown.length
+      ? ` Showing the first ${shown.length} of ${stored.length} values.` : "";
+    mount(notice,
+      banner(`REPLAY: session #${sessionId}, recorded ${whenOf(samples[0].at)}. These are `
+      + `stored values, not what the car is doing now. The gauges show the last one of each.${more}`,
+      "warn", h("button.btn.btn--sm", { type: "button", text: "Close replay",
+        onClick: leaveReplay })));
+    renderInstruments();
+    renderChart();
+  }
+
+  function leaveReplay() {
+    forget();
+    selection = source.mode === "did" ? [...DEFAULT_DIDS] : [...DEFAULT_PIDS];
+    clear(notice);
+    setPhase("idle");
+    renderInstruments();
+    renderChart();
   }
 
   async function loadSessions() {
     try {
-      const payload = await api.dbTable("sessions", { limit: 25, order: "id", dir: "desc" });
-      const node = replaySelect.querySelector("select");
-      clear(node);
-      node.appendChild(h("option", { value: "", text: payload.rows.length ? "— choose —" : "no sessions stored" }));
-      for (const row of payload.rows) {
-        node.appendChild(h("option", { value: row.id, text: `#${row.id} · ${row.command} · ${timeOf(row.started_at)}` }));
-      }
-    } catch { /* offline */ }
-  }
-
-  /* ------------------------------------------------------------- wiring */
-
-  function setSourceMode(mode) {
-    source.mode = mode;
-    source.ecu = null;
-    document.getElementById("ecu-row").hidden = mode !== "did";
-    didFreeEntry.hidden = mode !== "did";
-    selection = mode === "pid" ? [...DEFAULT_PIDS] : ["F190", "F187"];
-    lastValues.clear(); lastSeen.clear(); buffer.clear();
-    if (mode === "did") {
-      const ecuNode = ecuSelect.querySelector("select");
-      clear(ecuNode);
-      ecuNode.appendChild(h("option", { value: "", text: "loading…" }));
+      const { rows } = await api.dbTable("sessions", { limit: 200, order: "id", dir: "desc" });
+      const recorded = rows.filter((row) => (row.sample_count === undefined
+        ? STREAM_JOBS.has(row.command) || row.command === "battery-read" : row.sample_count > 0));
+      mount(pickerOf(replaySelect),
+        h("option", { value: "", text: recorded.length ? "Choose…" : "No recordings stored yet" }),
+        recorded.map((row) => h("option", { value: row.id, text: sessionLabel(row) })));
+    } catch {
+      mount(pickerOf(replaySelect), h("option", { value: "", text: "Could not load the list" }));
     }
-    loadPicker().then(() => { refreshTemplateOptions(); renderInstruments(); });
   }
 
-  on(sourceSelect.querySelector("select"), "change", (event) => setSourceMode(event.target.value));
-  on(displaySelect.querySelector("select"), "change", (event) => { source.display = event.target.value; renderInstruments(); });
-  on(ecuSelect.querySelector("select"), "change", async (event) => { source.ecu = event.target.value; await loadPicker(); renderChips(); });
-  on(document.getElementById("filter"), "input", (event) => { chip_filter = event.target.value; renderChips(); });
+  /* -------------------------------------------------------------- wiring */
 
-  // Deep links: #/live?display=chart, #/live?replay=3, #/live?start=1
-  const displayParam = ctx.params.get("display");
-  if (displayParam && ["gauges", "bars", "digital", "chart"].includes(displayParam)) {
-    source.display = displayParam;
-    displaySelect.querySelector("select").value = displayParam;
+  function showSourceControls() {
+    targetRow.hidden = source.mode !== "did";
+    freeRow.hidden = source.mode !== "did";
+    refreshTemplates();
   }
-  const replayParam = ctx.params.get("replay");
-  loadPicker().then(async () => {
-    refreshTemplateOptions();
+
+  on(pickerOf(sourceSelect), "change", (event) => {
+    source.mode = event.target.value;
+    selection = source.mode === "pid" ? [...DEFAULT_PIDS] : [...DEFAULT_DIDS];
+    forget();
+    clear(notice);
+    setPhase("idle");
+    showSourceControls();
+    loadPicker();
     renderInstruments();
-    if (replayParam) await loadReplay(replayParam);
-    if (ctx.params.get("start") === "1") start();
+    renderChart();
+  });
+  on(pickerOf(displaySelect), "change", (event) => {
+    source.display = event.target.value;
+    renderInstruments();
+  });
+  on(pickerOf(filterField), "input", (event) => {
+    filter = event.target.value.trim().toLowerCase();
+    renderChips();
+  });
+
+  // A link may choose the display or open a stored session. It never starts a stream.
+  const display = ctx.params.get("display");
+  if (DISPLAYS.includes(display)) { source.display = display; pickerOf(displaySelect).value = display; }
+  showSourceControls();
+  setPhase("idle");
+  renderInstruments();
+  renderChart();
+  const replay = ctx.params.get("replay");
+  // Asking the car for its value list needs the adapter, so look for a stream first.
+  (replay && /^\d+$/.test(replay) ? loadReplay(replay) : rejoin()).then(() => {
+    if (ctx.alive() && source.mode) loadPicker();
   });
   loadSessions();
 
   return {
     dispose() {
-      if (stream) stream.close();
-      if (streamId) api.streamStop(streamId).catch(() => {});
-      if (elapsedTimer) clearInterval(elapsedTimer);
+      clearInterval(clock);
+      clearInterval(staleness);
+      stream?.close();
+      // Leaving ends a stream nobody else watches. A recording goes on until it is
+      // stopped here or from the top bar, which shows it on every screen.
+      if (streamId && !recording) {
+        api.streamStop(streamId).catch(() => {}).then(ctx.refreshStatus);
+      } else if (streamId) toast("Still recording. Use Stop at the top to end it.", "info", 6000);
       for (const chart of charts) chart.destroy();
-      charts.length = 0;
     },
     resize() { for (const chart of charts) chart.resize(); },
   };

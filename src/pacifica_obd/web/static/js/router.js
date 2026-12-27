@@ -13,6 +13,12 @@ export function navigate(path, params) {
   location.hash = `#${path}${search}`;
 }
 
+// Record a choice made inside a screen in the address bar without re-rendering the
+// screen. Back still works: leaving the entry changes the hash and re-routes.
+export function noteParams(path, params) {
+  history.pushState(null, "", href(path, params));
+}
+
 export function onRoute(handler) {
   const run = () => handler(parseHash());
   window.addEventListener("hashchange", run);

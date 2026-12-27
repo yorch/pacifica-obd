@@ -225,23 +225,24 @@ def test_import_has_no_side_effects():
 def test_cli_builtin_resolves_with_a_device_id():
     args = cli.build_parser().parse_args(
         ["security", "--module", "742", "--device-id", "11872", "--level", "1"])
-    provider, info, _ecu = cli._builtin_key_provider(args)
+    provider, info = cli._builtin_key_provider(args)
     assert info["status"] == "resolved"
     assert provider(SEED) == 0xBA32A3C0
 
 
-def test_cli_builtin_auto_uses_a_single_device_id():
-    # LBSS_PN has exactly one device id in the dataset, so no flag is needed.
-    args = cli.build_parser().parse_args(["security", "--module", "791", "--level", "1"])
-    provider, info, _ecu = cli._builtin_key_provider(args)
-    assert info["status"] == "resolved"
-    assert info["ids"] == {"device": 8467}
-    assert provider is not None
+def test_cli_builtin_never_fills_in_a_device_id():
+    # LBSS_PN has one device id in the dataset, but only the user can say it is theirs.
+    argv = ["security", "--module", "791", "--level", "1"]
+    provider, info = cli._builtin_key_provider(cli.build_parser().parse_args(argv))
+    assert provider is None and info["status"] == "ambiguous"
+    provider, info = cli._builtin_key_provider(
+        cli.build_parser().parse_args([*argv, "--device-id", "8467"]))
+    assert provider is not None and info["ids"] == {"device": 8467}
 
 
 def test_cli_builtin_refuses_ambiguous_without_a_key():
     args = cli.build_parser().parse_args(["security", "--module", "742", "--level", "1"])
-    provider, info, _ecu = cli._builtin_key_provider(args)
+    provider, info = cli._builtin_key_provider(args)
     assert provider is None
     assert info["status"] == "ambiguous"
 
@@ -294,26 +295,22 @@ def test_cli_json_unlock_refusal_is_structured_stdout():
     assert payload["selector"]["status"] == "ambiguous"
 
 
-def test_tui_uses_the_builtin_selector_the_same_way():
-    """The TUI must resolve/refuse exactly as the CLI does (front-end parity)."""
-    from pacifica_obd import tui
+def test_the_shared_selector_is_the_one_every_front_end_uses():
+    from pacifica_obd import pacifica_data, tui
 
-    assert tui._ecu_for_module("742") == "IPC_PN"
-    assert tui._ecu_for_module("7E2") == "HCP_PN"
-    assert tui._ecu_for_module("7E7") == "BPCM_PN"
-    assert tui._ecu_for_module("123") is None
+    for module, ecu in (("742", "IPC_PN"), ("7E2", "HCP_PN"), ("7E7", "BPCM_PN"), ("123", None)):
+        assert pacifica_data.ecu_for_request(module) == ecu, module
+    assert tui.resolve_builtin is fca_keys.resolve_builtin
 
-    provider, info = tui._builtin_provider("742", 1, device_id=11872)
+    provider, info = fca_keys.resolve_builtin("742", 1, device_id=11872)
     assert info["status"] == "resolved"
-    assert provider is not None
-    # same key the CLI/library computes for the same seed
     assert provider(SEED) == fca_keys.compute_key("IPC_PN", 1, SEED, device_id=11872)
 
     # ambiguous / unmapped must come back as a refusal, never a provider
     for module, status in (("747", "ambiguous"), ("7E0", "unmapped")):
-        provider, info = tui._builtin_provider(module, 1)
+        provider, info = fca_keys.resolve_builtin(module, 1)
         assert provider is None and info["status"] == status, (module, info["status"])
-    assert tui._builtin_provider("747", 1)[1]["candidates"]
+    assert fca_keys.resolve_builtin("747", 1)[1]["candidates"]
 
 
 if __name__ == "__main__":

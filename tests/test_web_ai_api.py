@@ -6,26 +6,22 @@ through a running server (no network, no key).
 """
 from __future__ import annotations
 
-import asyncio
 import os
 import sys
-import tempfile
 import threading
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:
     import httpx  # noqa: F401
-    from httpx import ASGITransport, AsyncClient
 except ImportError:  # pragma: no cover
     print("the [web] extra is required: uv run --extra web python tests/test_web_ai_api.py")
     raise SystemExit(2)
 
+import ai_support as support  # noqa: E402
 from pacifica_obd.store import Store  # noqa: E402
-from pacifica_obd.web.app import create_app  # noqa: E402
 from pacifica_obd.web.ai.config import AIConfig  # noqa: E402
-from pacifica_obd.web.settings import Settings  # noqa: E402
 
 BASE = "http://127.0.0.1:8765"
 HEADERS = {"X-Pacifica-Request": "1"}
@@ -33,11 +29,7 @@ FAKE_ENV = {"PACIFICA_OBD_AI_PROVIDER": "fake", "PACIFICA_OBD_AI_MODEL": "fake-1
 
 
 def _set_env(extra=None):
-    os.environ["PACIFICA_OBD_HOME"] = tempfile.mkdtemp()
-    for key, value in FAKE_ENV.items():
-        os.environ[key] = value
-    for key, value in (extra or {}).items():
-        os.environ[key] = value
+    support.clean_env(**{**FAKE_ENV, **(extra or {})})
 
 
 def _clear_ai_env():
@@ -48,19 +40,10 @@ def _clear_ai_env():
 
 def make_app(**overrides):
     _set_env()
-    return create_app(Settings(demo=True, **overrides))
+    return support.make_app(**overrides)
 
 
-def run_async(app, fn):
-    async def wrapper():
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url=BASE) as client:
-            try:
-                return await fn(client)
-            finally:
-                app.state.worker.stop()
-
-    return asyncio.run(wrapper())
+run_async = support.run
 
 
 async def _sse(client, path, payload):
@@ -172,7 +155,7 @@ def test_remote_provider_without_consent_refuses_vehicle_tasks():
     AIConfig(provider="openai_compat", model="gpt-example",
              base_url="https://api.example.invalid/v1",
              send_bus_data_to_remote=False, redact_vin=True).save()
-    app = create_app(Settings(demo=True))
+    app = support.make_app()
 
     async def body(client):
         response = await client.post("/api/ai/tasks/diagnose", json={}, headers=HEADERS)
@@ -185,6 +168,7 @@ def test_remote_provider_without_consent_refuses_vehicle_tasks():
         assert response.status_code == 403
         assert response.json()["error"]["code"] == "remote_context_not_allowed"
         # Plain chat with no vehicle data can still run (once a key is configured).
+        support.serve(lambda request: support.openai_text("Hello."))
         key = await client.post("/api/ai/keys",
                                 json={"provider": "openai_compat", "key": "sk-x-1234567890"},
                                 headers=HEADERS)
@@ -193,7 +177,8 @@ def test_remote_provider_without_consent_refuses_vehicle_tasks():
                                  headers=HEADERS) as response:
             assert response.status_code == 200
             raw = (await response.aread()).decode()
-        assert '"context": "withheld"' in raw
+        assert '"context": "withheld"' in raw and "Hello." in raw
+        assert len(support.sent) == 1 and "EVIDENCE" not in support.wire()
         # Force-local-only mode refuses any remote provider outright.
         AIConfig(provider="openai_compat", model="gpt-example",
                  base_url="https://api.example.invalid/v1", force_local_only=True).save()
@@ -244,7 +229,7 @@ def test_real_http_end_to_end_with_the_fake_provider():
     import uvicorn
 
     _set_env()
-    app = create_app(Settings(demo=True))
+    app = support.make_app()
     config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error",
                             access_log=False)
     server = uvicorn.Server(config)

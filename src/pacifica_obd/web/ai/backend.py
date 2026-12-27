@@ -16,184 +16,85 @@ tool ever holds the adapter directly.
 from __future__ import annotations
 
 import asyncio
+import re
+from contextlib import contextmanager
 from typing import Any
 
-from pacifica_obd import pacifica_data
-from pacifica_obd.profiles import detect_powertrain, year_from_vin
+from pacifica_obd import capture, obd_generic, pacifica_data
+from pacifica_obd.profiles import detect_powertrain, looks_like_vin, year_from_vin
 from pacifica_obd.store import Store
-from pacifica_obd.web import errors, service
+from pacifica_obd.uds import count_dtcs
+from pacifica_obd.web import service
+from pacifica_obd.web.ai import evidence
 from pacifica_obd.web.ai import tools as tool_registry
-from pacifica_obd.web.ai.redact import pseudonym
+from pacifica_obd.web.ai.redact import known_vins, pseudonym, redact_vin, register_vins
 
-__all__ = ["CacheToolBackend", "LiveToolBackend", "WebToolBackend"]
+__all__ = ["CacheToolBackend", "LiveToolBackend", "WebToolBackend", "open_store",
+           "register_stored_vins"]
 
-_MAX_LIMIT = 500
+#: Bytes as they were on the wire. The decoded values say the same without a VIN
+#: hidden in frames, so they are left out while the VIN is being redacted.
+_WIRE_FIELDS = frozenset({"raw", "lines", "frames"})
+_HIDDEN_VIN = re.compile(r"<VIN:redacted VIN-[0-9a-f]{10}>")
+#: A chart needs thousands of points; a model does not.
+_SERIES_POINTS = 120
 
 
-def _open_store() -> Store | None:
+@contextmanager
+def open_store():
+    """The database, read-only; an unavailable one answers every query with nothing."""
+    store = Store(readonly=True)
     try:
-        store = Store(readonly=True)
-    except Exception:  # noqa: BLE001
-        return None
-    return store if store.available else None
+        yield store
+    finally:
+        store.close()
+
+
+def register_stored_vins(store) -> None:
+    """Tell the redactor which VINs are this user's own. Cheap enough per request."""
+    register_vins(row["vin"] for row in store.query(
+        "SELECT vin FROM vehicles UNION SELECT vin FROM sessions"
+        " UNION SELECT vin_read FROM modules"
+        " UNION SELECT value_ascii FROM readings WHERE did = 'F190'"))
 
 
 class _BaseBackend:
-    config = None
-
     def __init__(self, config=None):
         self.config = config
 
-    # -- helpers -----------------------------------------------------------
-    def _redact_vin(self, vin):
-        if not vin:
-            return vin
-        if self.config is not None and getattr(self.config, "redact_vin", True):
-            return f"<VIN:redacted {pseudonym(vin)}>"
-        return vin
+    @property
+    def redacting(self) -> bool:
+        return self.config is None or bool(getattr(self.config, "redact_vin", True))
 
-    def _table(self, table: str, args: dict) -> Any:
-        from pacifica_obd.web.routes import db as db_routes
+    def _show_vin(self, vin):
+        return redact_vin(vin, vin, enabled=self.redacting) if vin else None
 
-        if table not in db_routes.TABLES:
-            raise ValueError(f"unknown table {table!r}")
-        params = {str(k): v for k, v in (args.get("filters") or {}).items()}
-        if args.get("limit") is not None:
-            params["limit"] = args["limit"]
-        if args.get("offset") is not None:
-            params["offset"] = args["offset"]
-        return db_routes._query_table(table, params)
-
-    def _store_rows(self, sql, params=()) -> list[dict]:
-        store = _open_store()
-        if store is None:
-            return []
-        try:
-            return store._query(sql, params)
-        finally:
-            store.close()
-
-    def _default_session_id(self) -> int | None:
-        """The most recent stored session (the scope a bare tool call inherits).
-
-        Deliberately the newest *session*, not the newest session that happens to
-        have rows in one table: scoping to "the newest session" is what keeps a
-        clean scan from silently falling back to an older, faultier one.
-        """
-        rows = self._store_rows("SELECT MAX(id) AS sid FROM sessions")
-        try:
-            sid = rows[0].get("sid") if rows else None
-            return int(sid) if sid is not None else None
-        except (TypeError, ValueError):
-            return None
-
-    def session_coverage(self, session_id: int | None) -> dict:
-        """How much of a *diagnostic* check a session actually recorded.
-
-        A session id is not a scan: a `ports` command or a VIN/identification
-        read leaves rows but never checked DTCs. ``diagnostic`` is true only when
-        the session recorded a DTC/scan command (or DTC rows), so a pre-trip
-        verdict cannot claim READY from unrelated data.
-        """
-        if session_id is None:
-            return {"session_id": None, "dtcs": 0, "modules": 0, "readings": 0,
-                    "command": "", "status": "", "diagnostic": False}
-        counts = {}
-        for table in ("dtcs", "modules", "readings"):
-            rows = self._store_rows(
-                f"SELECT COUNT(*) AS n FROM {table} WHERE session_id = ?", (int(session_id),))
-            counts[table] = int((rows[0].get("n") if rows else 0) or 0)
-        session_rows = self._store_rows(
-            "SELECT command, status FROM sessions WHERE id = ?", (int(session_id),))
-        session_row = session_rows[0] if session_rows else {}
-        command = str(session_row.get("command") or "").lower()
-        status = str(session_row.get("status") or "").lower()
-        succeeded = status not in ("error", "failed", "cancelled")
-        event_rows = self._store_rows(
-            "SELECT name FROM events WHERE session_id = ? LIMIT 200", (int(session_id),))
-        dtc_events = sum(1 for row in event_rows
-                         if "dtc" in str(row.get("name") or "").lower())
-        # Only a *successful* DTC/scan read counts as coverage: a session that
-        # failed, or that merely ran some other command, must not yield READY.
-        dtc_check = succeeded and (counts["dtcs"] > 0 or "dtc" in command
-                                   or "scan" in command or dtc_events > 0)
-        return {"session_id": int(session_id), "dtcs": counts["dtcs"],
-                "modules": counts["modules"], "readings": counts["readings"],
-                "command": command, "status": status, "diagnostic": dtc_check}
-
-    def _sessions(self, args: dict) -> list[dict]:
-        limit = max(1, min(int(args.get("limit") or 20), 200))
-        if args.get("vin"):
-            return self._store_rows(
-                "SELECT * FROM sessions WHERE vin = ? ORDER BY id DESC LIMIT ?",
-                (args["vin"], limit))
-        return self._store_rows("SELECT * FROM sessions ORDER BY id DESC LIMIT ?", (limit,))
-
-    def _samples(self, args: dict) -> list[dict]:
-        limit = max(1, min(int(args.get("limit") or 200), 5000))
-        clauses, values = [], []
-        for column in ("vin", "module", "did"):
-            if args.get(column):
-                clauses.append(f"{column} = ?")
-                values.append(args[column])
-        if args.get("from"):
-            clauses.append("ts >= ?")
-            values.append(args["from"])
-        if args.get("to"):
-            clauses.append("ts <= ?")
-            values.append(args["to"])
-        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        return self._store_rows(
-            f"SELECT ts, vin, module, did, name, value_num, value_text, unit, status"
-            f" FROM samples{where} ORDER BY ts DESC LIMIT ?", tuple(values) + (limit,))
-
-    def _series(self, args: dict) -> dict:
-        from pacifica_obd.web.routes import db as db_routes
-
-        return db_routes._series(args)
-
-    def _vehicle_context(self) -> dict:
-        sid = self.session_id or self._default_session_id()
-        vin = None
-        if sid is not None:
-            rows = self._store_rows("SELECT vin FROM sessions WHERE id = ?", (int(sid),))
-            vin = (rows[0].get("vin") if rows else None)
-        if vin:
-            rows = self._store_rows("SELECT * FROM vehicles WHERE vin = ? LIMIT 1", (vin,))
-            modules = [row.get("request_id") for row in self._store_rows(
-                "SELECT DISTINCT request_id FROM modules WHERE session_id = ? LIMIT 200",
-                (int(sid),))]
-        else:
-            rows = self._store_rows("SELECT * FROM vehicles ORDER BY last_seen DESC LIMIT 5")
-            modules = [row.get("request_id") for row in
-                       self._store_rows("SELECT DISTINCT request_id FROM modules LIMIT 200")]
-        vehicles = [{
-            "vin": self._redact_vin(row.get("vin")),
-            "make": row.get("make"), "model": row.get("model"), "year": row.get("year"),
-            "powertrain": row.get("powertrain"), "last_seen": row.get("last_seen"),
-        } for row in rows]
-        return {
-            "source": "stored sessions",
-            "scope_session": sid,
-            "vehicles": vehicles,
-            "primary_vin": vehicles[0]["vin"] if vehicles else None,
-            "note": ("identity and module evidence come from one session (or the "
-                     "most recent vehicle); they are not a claim about any other vehicle"),
-            "powertrain_detected": detect_powertrain([m for m in modules if m]),
-            "detection_basis": "HCP (7E2) / BPCM (7E7) answering means PHEV",
-            "year_from_vin": year_from_vin(vin) if vin else None,
-        }
-
-    def _self_test(self, name: str) -> dict:
-        return {"available": False, "reason": f"{name} needs a vehicle bus read",
-                "hint": "enable 'allow the assistant to read from the bus' and use source=live"}
+    def _hide_vin(self, value):
+        """A VIN field is hidden whatever is in it; the redactor only knows VIN shapes."""
+        if not isinstance(value, str) or _HIDDEN_VIN.fullmatch(value):
+            return self._presentable(value)
+        return self._show_vin(value) if value.strip() else value
 
     # -- dispatch (router by tool name) -----------------------------------
     def call(self, name: str, args: dict) -> Any:
         handler = getattr(self, f"_tool_{name}", None)
         if handler is None:
             raise ValueError(f"no handler for tool {name}")
-        return handler(args or {})
+        return self._presentable(handler(args or {}))
+
+    def _presentable(self, value):
+        """Drop what a model has no use for: file paths and wire-level bytes."""
+        if isinstance(value, dict):
+            hidden = {"db_path"} | (_WIRE_FIELDS if self.redacting else set())
+            # An event's detail is a free-form log of what went over the wire.
+            if self.redacting and {"kind", "detail", "session_id"} <= set(value):
+                hidden = hidden | {"detail"}
+            return {key: self._hide_vin(item) if key in ("vin", "vin_read")
+                    else self._presentable(item)
+                    for key, item in value.items() if key not in hidden}
+        if isinstance(value, (list, tuple)):
+            return [self._presentable(item) for item in value]
+        return value
 
 
 class CacheToolBackend(_BaseBackend):
@@ -206,16 +107,54 @@ class CacheToolBackend(_BaseBackend):
         #: its scope (the tool schemas do not expose `session_id`).
         self.session_id = int(session_id) if session_id else None
 
-    def _scope(self, args: dict) -> int | None:
-        explicit = args.get("session_id", self.session_id)
-        if explicit is not None:
-            try:
-                return int(explicit)
-            except (TypeError, ValueError):
-                return None
-        return self._default_session_id()
+    # -- helpers -----------------------------------------------------------
+    def _scope(self, store) -> int | None:
+        if self.session_id is not None:
+            return self.session_id
+        session = evidence.default_session(store)
+        return session["id"] if session else None
 
-    # -- adapter status ----------------------------------------------------
+    def _rows(self, columns: str, table: str, *, limit: int, where: str = "", **filters):
+        """``(rows, session id)`` of the scoped session, newest first."""
+        with open_store() as store:
+            scope = self._scope(store)
+            clauses = ["session_id IS ?"] + ([where] if where else [])
+            values: list = [scope]
+            for column, value in filters.items():
+                if isinstance(value, list) and value:
+                    clauses.append(f"{column} IN ({', '.join('?' * len(value))})")
+                    values += [str(item).upper() for item in value]
+                elif value:
+                    clauses.append(f"{column} = ? COLLATE NOCASE")
+                    values.append(str(value))
+            return store.query(f"SELECT {columns} FROM {table} WHERE {' AND '.join(clauses)}"
+                               " ORDER BY id DESC LIMIT ?", (*values, limit)), scope
+
+    def _real_vin(self, value):
+        """The stored VIN behind what the model calls it.
+
+        The model only ever saw ``<VIN:redacted VIN-…>``, so that is what it asks for.
+        """
+        match = re.search(r"VIN-[0-9a-f]{10}", str(value or ""))
+        if not match:
+            return value or None
+        with open_store() as store:
+            register_stored_vins(store)
+        found = next((vin for vin in known_vins() if pseudonym(vin) == match.group()), None)
+        if found is None:
+            raise ValueError("no stored vehicle has that identifier")
+        return found
+
+    def _not_stored(self, name: str) -> dict:
+        return {"available": False, "reason": f"{name} is not stored; it needs a vehicle bus read",
+                "hint": "enable 'allow the assistant to read from the bus' and use source=live"}
+
+    def _codes(self) -> tuple[dict | None, int | None]:
+        with open_store() as store:
+            scope = self._scope(store)
+            return (capture.dump_from_session(store, scope) if scope is not None else None), scope
+
+    # -- tools -------------------------------------------------------------
     def _tool_get_adapter_status(self, args):
         if self.worker is None:
             return {"attached": False}
@@ -232,110 +171,66 @@ class CacheToolBackend(_BaseBackend):
                 "protocol": info.get("protocol"), "voltage": info.get("voltage")}
 
     def _tool_read_vin(self, args):
-        rows = self._store_rows(
-            "SELECT vin FROM vehicles WHERE vin IS NOT NULL ORDER BY last_seen DESC LIMIT 1")
-        vin = rows[0].get("vin") if rows else None
-        return {"vin": self._redact_vin(vin) if vin else None,
-                "source": "stored", "redacted": bool(self.config and self.config.redact_vin)}
+        with open_store() as store:
+            vehicle = store.latest_vehicle() or {}
+        return {"vin": self._show_vin(vehicle.get("vin")), "source": "stored",
+                "redacted": self.redacting}
 
     def _tool_read_generic_dtcs(self, args):
-        sid = self._scope(args)
-        clauses, values = [], []
-        if sid is not None:
-            clauses.append("session_id = ?")
-            values.append(int(sid))
-        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        rows = self._store_rows(
-            "SELECT session_id, code, status, flags, module, bus, ts FROM dtcs"
-            f"{where} ORDER BY id DESC LIMIT 100", tuple(values))
-        return {"dtcs": rows, "source": "stored", "total": len(rows), "session_id": sid}
+        dump, scope = self._codes()
+        if dump is None:
+            return {"session_id": None, "total": None, "note": "nothing has been read yet"}
+        codes = dump["generic"]["dtcs"]
+        return {"source": "stored", "session_id": scope, "read_at": dump["generated_at"], **codes}
 
     def _tool_read_readiness(self, args):
-        return self._self_test("readiness")
+        return self._not_stored("readiness")
 
     def _tool_read_freeze_frame(self, args):
-        return self._self_test("freeze frame")
+        return self._not_stored("the freeze frame")
 
     def _tool_read_live_pids(self, args):
-        return self._self_test("live PID read")
+        return self._not_stored("a live value")
 
     def _tool_discover_modules(self, args):
-        sid = self._scope(args)
-        clauses, values = [], []
-        if sid is not None:
-            clauses.append("session_id = ?")
-            values.append(int(sid))
-        if args.get("bus"):
-            clauses.append("bus = ?")
-            values.append(str(args["bus"]))
-        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        rows = self._store_rows(
-            "SELECT DISTINCT session_id, request_id, response_id, bus, kind FROM modules"
-            f"{where} LIMIT 200", tuple(values))
-        return {"modules": rows, "source": "stored", "count": len(rows), "session_id": sid,
-                "note": "stored discovery; a live scan needs source=live"}
+        rows, scope = self._rows("DISTINCT request_id, response_id, bus, kind", "modules",
+                                 limit=200, bus=_one_bus(args))
+        return {"source": "stored", "count": len(rows), "session_id": scope,
+                "note": "stored discovery; a live scan needs source=live", "modules": rows}
 
     def _tool_read_module_dtcs(self, args):
-        sid = self._scope(args)
-        clauses, values = [], []
-        if sid is not None:
-            clauses.append("session_id = ?")
-            values.append(int(sid))
-        if args.get("module"):
-            clauses.append("module = ?")
-            values.append(str(args["module"]))
-        if args.get("bus"):
-            clauses.append("bus = ?")
-            values.append(str(args["bus"]))
-        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        rows = self._store_rows(
-            "SELECT session_id, module, bus, code, status, flags, ts FROM dtcs"
-            f"{where} ORDER BY id DESC LIMIT 200", tuple(values))
-        return {"dtcs": rows, "source": "stored", "session_id": sid}
+        dump, scope = self._codes()
+        if dump is None:
+            return {"session_id": None, "codes_total": None, "note": "nothing has been read yet"}
+        module, bus = str(args.get("module") or "").upper(), _one_bus(args)
+        if module or bus:
+            dump = {**dump, "generic": {}, "modules": [
+                row for row in dump["modules"]
+                if (not module or row["request_id"].upper() == module)
+                and (not bus or row["bus"] == bus)]}
+            read = [row for row in dump["modules"] if row["dtc_status"] == "ok"]
+            dump["totals"] = {"dtcs": sum(count_dtcs(row["dtcs"]) for row in read)
+                              if read else None}
+        report = evidence.code_report(dump)
+        if module and not dump["modules"]:
+            report["note"] = f"module {module} was not read in this session"
+        return {"source": "stored", "session_id": scope, "read_at": dump["generated_at"], **report}
 
     def _tool_read_did(self, args):
-        sid = self._scope(args)
-        clauses, values = ["category = 'did'"], []
-        if sid is not None:
-            clauses.append("session_id = ?")
-            values.append(int(sid))
-        if args.get("module"):
-            clauses.append("module = ?")
-            values.append(str(args["module"]))
-        if args.get("bus"):
-            clauses.append("bus = ?")
-            values.append(str(args["bus"]))
-        dids = [str(did) for did in (args.get("dids") or []) if did]
-        if dids:
-            placeholders = ", ".join("?" for _ in dids)
-            clauses.append(f"did IN ({placeholders})")
-            values.extend(dids)
-        where = " WHERE " + " AND ".join(clauses)
-        rows = self._store_rows(
-            "SELECT session_id, module, bus, did, name, value_hex, value_ascii, status, ts"
-            f" FROM readings{where} ORDER BY id DESC LIMIT 100", tuple(values))
-        return {"readings": rows, "source": "stored", "session_id": sid}
+        rows, scope = self._rows(
+            "module, bus, did, name, value_hex, value_ascii, status, ts", "readings",
+            limit=100, where="category = 'did'", module=args.get("module"),
+            bus=_one_bus(args), did=list(args.get("dids") or []))
+        return {"source": "stored", "session_id": scope, "readings": rows}
 
     def _tool_get_module_identification(self, args):
-        sid = self._scope(args)
-        clauses, values = ["category = 'module-info'"], []
-        if sid is not None:
-            clauses.append("session_id = ?")
-            values.append(int(sid))
-        if args.get("module"):
-            clauses.append("module = ?")
-            values.append(str(args["module"]))
-        if args.get("bus"):
-            clauses.append("bus = ?")
-            values.append(str(args["bus"]))
-        where = " WHERE " + " AND ".join(clauses)
-        rows = self._store_rows(
-            "SELECT session_id, module, bus, did, name, value_ascii, value_hex, status"
-            f" FROM readings{where} ORDER BY id DESC LIMIT 100", tuple(values))
-        return {"identification": rows, "source": "stored", "session_id": sid}
+        rows, scope = self._rows(
+            "module, bus, did, name, value_ascii, value_hex, status", "readings", limit=400,
+            where="category = 'module-info'", module=args.get("module"), bus=_one_bus(args))
+        return {"source": "stored", "session_id": scope, "identification": rows}
 
     def _tool_get_module_map(self, args):
-        data = {"bundled": {}}
+        data: dict = {"bundled": {}}
         for row in pacifica_data.modules():
             data["bundled"].setdefault(row.get("bus") or "?", []).append({
                 "ecu": row.get("ecu"), "name": row.get("name"),
@@ -344,7 +239,31 @@ class CacheToolBackend(_BaseBackend):
         return data
 
     def _tool_get_vehicle_context(self, args):
-        return self._vehicle_context()
+        with open_store() as store:
+            scope = self._scope(store)
+            session = (store.session(scope) if scope is not None else None) or {}
+            vin = session.get("vin")
+            rows = [store.vehicle(vin)] if vin and store.vehicle(vin) else []
+            modules = [row["request_id"] for row in store.session_rows(scope, "modules")] \
+                if scope is not None else []
+            if not vin:
+                rows = store.vehicles()[:5]
+        vehicles = [{
+            "vin": self._show_vin(row.get("vin")),
+            "make": row.get("make"), "model": row.get("model"), "year": row.get("year"),
+            "powertrain": row.get("powertrain"), "last_seen": row.get("last_seen"),
+        } for row in rows]
+        return {
+            "source": "stored sessions",
+            "scope_session": scope,
+            "vehicles": vehicles,
+            "primary_vin": self._show_vin(vin) or (vehicles[0]["vin"] if vehicles else None),
+            "note": ("identity and module evidence come from one session"
+                     if vin else "this session has no VIN: it may be any of these vehicles"),
+            "powertrain_detected": detect_powertrain([m for m in modules if m]),
+            "detection_basis": "HCP (7E2) / BPCM (7E7) answering means PHEV",
+            "year_from_vin": year_from_vin(vin) if looks_like_vin(vin) else None,
+        }
 
     def _tool_list_dataset_modules(self, args):
         return pacifica_data.modules()[:200]
@@ -354,43 +273,65 @@ class CacheToolBackend(_BaseBackend):
 
     def _tool_explain_dtc_code(self, args):
         code = str(args.get("code") or "").upper()
-        text = pacifica_data.dtc_text(code[1:]) if len(code) >= 2 else None
-        return {"code": code, "description": text}
+        return {"code": code, "description": pacifica_data.dtc_text(code)}
 
     def _tool_list_sessions(self, args):
-        return {"sessions": self._sessions(args)}
+        limit = max(1, min(int(args.get("limit") or 20), 200))
+        vin = self._real_vin(args.get("vin"))
+        with open_store() as store:
+            rows = store.sessions(200 if vin else limit)
+        return {"sessions": [row for row in rows if not vin or row["vin"] == vin][:limit]}
 
     def _tool_get_session(self, args):
         from pacifica_obd.web.routes import db as db_routes
 
-        session_id = int(args["session_id"])
-        return db_routes._session_detail(session_id)
+        return db_routes._session_detail(int(args["session_id"]))
 
     def _tool_search_db(self, args):
-        return self._table(str(args["table"]), args)
+        from pacifica_obd.web.routes import db as db_routes
+
+        params = {str(key): value for key, value in (args.get("filters") or {}).items()}
+        for column in ("vin", "vin_read"):
+            if params.get(column):
+                params[column] = self._real_vin(params[column])
+        params.update({key: args[key] for key in ("limit", "offset")
+                       if args.get(key) is not None})
+        return db_routes._query_table(str(args["table"]), params)
 
     def _tool_get_samples(self, args):
-        return {"samples": self._samples(args)}
+        limit = max(1, min(int(args.get("limit") or 200), 5000))
+        clauses, values = ["1 = 1"], []
+        filters = {"vin": self._real_vin(args.get("vin")), "module": args.get("module"),
+                   "did": args.get("did")}
+        for clause, value in [*((f"{name} = ?", item) for name, item in filters.items()),
+                              ("ts >= ?", args.get("from")), ("ts <= ?", args.get("to"))]:
+            if value:
+                clauses.append(clause)
+                values.append(value)
+        with open_store() as store:
+            return {"samples": store.query(
+                "SELECT ts, module, did, name, value_num, value_text, unit, status"
+                f" FROM samples WHERE {' AND '.join(clauses)} ORDER BY ts DESC LIMIT ?",
+                (*values, limit))}
 
     def _tool_get_sample_series(self, args):
-        return self._series(args)
+        from pacifica_obd.web.routes import db as db_routes
+
+        params = {**args, "vin": self._real_vin(args.get("vin")), "max_points": _SERIES_POINTS}
+        return db_routes._series(params)
 
     def _tool_compare_sessions(self, args):
-        from pacifica_obd.web import reports as reports_mod
-
-        store = _open_store()
-        if store is None:
-            return {"available": False, "reason": "no local database found"}
-        try:
-            first = reports_mod.dump_from_session(store, int(args["a"]))
-            second = reports_mod.dump_from_session(store, int(args["b"]))
-        finally:
-            store.close()
-        return reports_mod.compare_sessions(first, second)
+        with open_store() as store:
+            return evidence.compare(store, args["a"], args["b"])
 
     def _tool_build_report(self, args):
         return {"written": False, "report": None,
                 "reason": "report building is disabled for the assistant in this build"}
+
+
+def _one_bus(args: dict) -> str | None:
+    bus = args.get("bus")
+    return bus if bus and bus != "both" else None
 
 
 class LiveToolBackend(_BaseBackend):
@@ -399,78 +340,48 @@ class LiveToolBackend(_BaseBackend):
     def __init__(self, ctx, config=None):
         super().__init__(config)
         self.ctx = ctx
-        self.cache = CacheToolBackend(config, worker=ctx.worker)
 
-    @property
-    def adapter(self):
-        return self.ctx.uds()
+    def _bus(self, args: dict) -> dict:
+        """The arguments every module-level read takes."""
+        return {"bus": args.get("bus") or "can-c", "timeout_ms": 100, "cancel": self.ctx.cancel}
 
-    @property
-    def conn(self):
-        return self.ctx.obd()
-
-    def _tool_get_adapter_status(self, args):
-        try:
-            info = service.obd_info(self.conn)
-        except Exception:  # noqa: BLE001
-            info = {}
-        return {"attached": True, "protocol": info.get("protocol"),
-                "voltage": info.get("voltage"), "adapter": info.get("adapter"),
-                "bus": self.ctx.worker.bus}
+    def _range(self, args: dict) -> dict:
+        return {"start": service.parse_can_id(args.get("start") or "%03X" % capture.SCAN_START),
+                "end": service.parse_can_id(args.get("end") or "%03X" % capture.SCAN_END)}
 
     def _tool_read_vin(self, args):
-        vin = None
-        try:
-            vin = service.obd_vin(self.conn)
-        except Exception:  # noqa: BLE001
-            vin = None
-        if not vin:
-            try:
-                vin = service.uds_vin(self.adapter, timeout_ms=100, cancel=self.ctx.cancel)
-            except Exception:  # noqa: BLE001
-                vin = None
-        return {"vin": self._redact_vin(vin) if vin else None}
+        vin = obd_generic.read_vin(self.ctx.obd()) or capture.read_uds_vin(
+            self.ctx.uds(), cancel=self.ctx.cancel)
+        register_vins([vin])
+        return {"vin": self._show_vin(vin)}
 
     def _tool_read_generic_dtcs(self, args):
-        return service.obd_dtcs(self.conn)
+        return obd_generic.read_codes(self.ctx.obd())
 
     def _tool_read_readiness(self, args):
-        return service.obd_readiness(self.conn)
+        return obd_generic.read_readiness(self.ctx.obd())
 
     def _tool_read_freeze_frame(self, args):
-        return service.obd_freeze(self.conn)
+        return obd_generic.read_freeze(self.ctx.obd())
 
     def _tool_read_live_pids(self, args):
-        names = [str(name) for name in args.get("pids") or []]
-        return {"pids": service.obd_live(self.conn, names)}
+        return {"pids": service.obd_live(self.ctx.obd(), args["pids"])}
 
     def _tool_discover_modules(self, args):
-        start = int(str(args.get("start") or "700"), 16)
-        end = int(str(args.get("end") or "7FF"), 16)
-        return service.discover_modules(
-            self.adapter, bus=args.get("bus") or "can-c", start=start, end=end,
-            identify=bool(args.get("identify")), timeout_ms=100, cancel=self.ctx.cancel)
+        return service.discover_modules(self.ctx.uds(), identify=bool(args.get("identify")),
+                                        **self._range(args), **self._bus(args))
 
     def _tool_read_module_dtcs(self, args):
-        start = int(str(args.get("start") or "700"), 16)
-        end = int(str(args.get("end") or "7FF"), 16)
-        return service.read_module_dtcs(
-            self.adapter, bus=args.get("bus") or "can-c", start=start, end=end,
-            module=args.get("module"), timeout_ms=100, cancel=self.ctx.cancel)
+        return service.read_module_dtcs(self.ctx.uds(), module=args.get("module"),
+                                        **self._range(args), **self._bus(args))
 
     def _tool_read_did(self, args):
-        dids = [service.parse_did(did) for did in args.get("dids") or []]
-        return service.read_dids(self.adapter, bus=args.get("bus") or "can-c",
-                                 module=args["module"], dids=dids, timeout_ms=100,
-                                 cancel=self.ctx.cancel)
+        return service.read_dids(self.ctx.uds(), module=args["module"],
+                                 dids=[service.parse_did(did) for did in args["dids"]],
+                                 **self._bus(args))
 
     def _tool_get_module_identification(self, args):
-        return service.module_info(self.adapter, bus=args.get("bus") or "can-c",
-                                   module=args.get("module"), timeout_ms=100,
-                                   cancel=self.ctx.cancel)
-
-    def _tool_build_report(self, args):
-        return self.cache._tool_build_report(args)
+        return service.module_info(self.ctx.uds(), module=args.get("module"), **self._bus(args))
 
 
 class WebToolBackend:
@@ -505,7 +416,5 @@ class WebToolBackend:
 
             return await self._runner(f"ai-{name}", live_call)
         except Exception as exc:  # noqa: BLE001 - a failed tool must not kill the turn
-            from pacifica_obd.web.ai.keys import redact_text
-
-            return {"error": redact_text(str(exc))[:300], "source": "registry",
-                    "untrusted": True}
+            # The engine scrubs this like every other tool result.
+            return {"error": str(exc)[:300], "source": "registry", "untrusted": True}

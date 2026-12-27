@@ -6,45 +6,24 @@ import asyncio
 
 from fastapi import APIRouter, Request
 
+from pacifica_obd.adapter import AdapterError
+from pacifica_obd.capture import tool_version
 from pacifica_obd.web import deps, errors, service
-from pacifica_obd.web.app import tool_version
 from pacifica_obd.web.bus import list_serial_ports
 from pacifica_obd.web.schemas import BusRequest, ConnectRequest
 
 router = APIRouter()
-
-VALID_BUSES = ("can-c", "can-ihs", "both")
-
-
-def adapter_state(worker) -> dict:
-    """Cached adapter info — never touches the adapter (safe from async)."""
-    backend = worker.backend
-    getter = getattr(backend, "cached_info", None)
-    if getter is None:
-        return {"attached": bool(getattr(backend, "attached", False))}
-    return getter()
-
-
-def _configure_backend(backend, body: ConnectRequest) -> None:
-    for field in ("port", "baud", "timeout_s", "check_voltage"):
-        value = getattr(body, field, None)
-        if value is None:
-            continue
-        attr = {"port": "requested_port", "baud": "baudrate",
-                "timeout_s": "timeout", "check_voltage": "check_voltage"}[field]
-        if hasattr(backend, attr):
-            setattr(backend, attr, value)
-
 
 @router.get("/health", summary="Liveness + adapter/read-only state")
 async def health(request: Request):
     worker = deps.get_worker(request)
     settings = deps.get_settings(request)
     status = worker.status()
-    info = adapter_state(worker)
+    info = worker.backend.cached_info()
     return {
         "ok": True,
         "version": tool_version(),
+        "demo": bool(settings.demo),
         "read_only": bool(settings.read_only),
         "write_enabled": bool(settings.write_enabled),
         "auth_required": settings.auth_required,
@@ -52,6 +31,7 @@ async def health(request: Request):
             "attached": status["attached"],
             "port": info.get("port"),
             "status": info.get("status"),
+            "link": info.get("link"),
             "protocol": info.get("protocol"),
             "adapter": info.get("adapter"),
             "voltage": info.get("voltage"),
@@ -74,17 +54,20 @@ async def ports(request: Request):
 
 @router.post("/connect", summary="Open the adapter")
 async def connect(request: Request, body: ConnectRequest | None = None):
-    body = body or ConnectRequest()
     worker = deps.get_worker(request)
+    names = {"port": "requested_port", "baud": "baudrate", "timeout_s": "timeout",
+             "check_voltage": "check_voltage"}
+    sent = body.model_dump(exclude_unset=True) if body else {}
+    # ``port: null`` is a real choice (find the adapter); for the rest it means nothing.
+    changes = {names[key]: value for key, value in sent.items()
+               if value is not None or key == "port"}
 
     def job(ctx):
-        # Configure *inside* the job: a rejected (409) connect must not have
-        # already changed the backend's port/baud for the next request.
-        _configure_backend(ctx.worker.backend, body)
-        conn = ctx.obd()
-        info = service.obd_info(conn)
-        info["attached"] = True
-        return info
+        # Inside the job: a refused (409) connect must not change the port that the
+        # current connection uses.
+        if changes:
+            ctx.worker.backend.configure(**changes)
+        return ctx.worker.backend.info()
 
     return await deps.run_job(worker, "connect", job, exclusive=True, timeout_s=30.0)
 
@@ -104,10 +87,7 @@ async def disconnect(request: Request):
 async def info(request: Request):
     worker = deps.get_worker(request)
 
-    def job(ctx):
-        return service.obd_info(ctx.obd())
-
-    return await deps.run_job(worker, "info", job, timeout_s=30.0)
+    return await deps.run_job(worker, "info", lambda ctx: ctx.worker.backend.info(), timeout_s=30.0)
 
 
 @router.post("/vin", summary="Read the VIN (mode 09 02, then UDS F190)")
@@ -115,14 +95,11 @@ async def vin(request: Request):
     worker = deps.get_worker(request)
 
     def job(ctx):
-        value = None
         try:
             value = service.obd_vin(ctx.obd())
-        except Exception:  # noqa: BLE001 - mode 09 02 is often unserved
+        except AdapterError:  # no generic answer; the modules may still reply
             value = None
-        if not value:
-            value = service.uds_vin(ctx.uds(), timeout_ms=100, cancel=ctx.cancel)
-        return {"vin": value}
+        return {"vin": value or service.uds_vin(ctx.uds(), cancel=ctx.cancel)}
 
     return await deps.run_job(worker, "vin", job, timeout_s=120.0)
 
@@ -133,22 +110,22 @@ async def status(request: Request):
     settings = deps.get_settings(request)
     return {
         "bus": worker.bus,
+        "demo": bool(settings.demo),
         "read_only": bool(settings.read_only),
         "write_enabled": bool(settings.write_enabled),
         "attached": bool(getattr(worker.backend, "attached", False)),
-        "adapter": adapter_state(worker),
+        "adapter": worker.backend.cached_info(),
         "job": worker.status(),
         "streams": [
-            {"id": item.id, "name": item.name, "subscribers": item.channel.subscribers}
-            for item in worker.jobs() if item.holds_bus and item.state == "running"
+            {"id": item.id, "name": item.name, "subscribers": item.channel.subscribers,
+             "recording": item.recording}
+            for item in worker.jobs() if item.holds_bus and item.finished is None
         ],
     }
 
 
 @router.post("/bus", summary="Select the default bus")
 async def set_bus(request: Request, body: BusRequest):
-    if body.bus not in VALID_BUSES:
-        raise errors.validation(f"unknown bus: {body.bus!r}")
     deps.get_worker(request).bus = body.bus
     return {"bus": body.bus}
 

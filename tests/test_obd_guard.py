@@ -45,7 +45,7 @@ class FakeConn:
         ]
         self.queried: list[str] = []
 
-    def query(self, command):
+    def query(self, command, force=False):
         self.queried.append(command_text(command))
         return FakeResponse(getattr(command, "value", None))
 
@@ -92,7 +92,10 @@ def test_scan_and_dump_counts_exclude_non_reads():
                               check_voltage=False)
     with mock.patch.object(cli, "connect", return_value=conn), \
             mock.patch.object(cli, "jdump") as dumped:
-        cli.cmd_scan(args)
+        try:
+            cli.cmd_scan(args)
+        except SystemExit as exc:  # this stand-in car answers no code read
+            assert exc.code == 3
     payload = dumped.call_args.args[0]
     # The two mode-01 sensor PIDs plus the mode-01 support bitmap (0100) — but
     # NOT CLEAR_DTC (04), GET_DTC (03), PIDS_9A (09), MIDS_A (06) or the AT ones.

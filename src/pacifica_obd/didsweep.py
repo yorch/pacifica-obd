@@ -42,6 +42,13 @@ overlap lands in ``ambiguous`` rather than a confident guess.
     ``150..500`` (150-500 V). Suppressed when the payload is a confident cell
     block (previous rule).
 
+    Only a two-byte reply can be a confident pack voltage; a longer one whose first
+    word happens to fit is ``ambiguous``.
+
+``single_cell``
+    A two-byte value in ``2500..4500``: one cell in mV. It always overlaps
+    ``pack_voltage`` at 0.1 V, so both are reported and neither is trusted.
+
 ``soc``
     A single u8/u16 whose raw count ``<= 200`` so that ``scale 1`` (raw <= 100)
     or ``scale 0.5`` (raw <= 200) lands in ``0..100 %``. ``scale`` is 1 when the
@@ -122,6 +129,10 @@ CELL_MIN_WORDS = 4
 CELL_MAX_WORDS = 96
 #: At or above this word count a run is confidently a cell column.
 CELL_CONFIDENT_WORDS = 8
+
+#: A two-byte value in this narrower window may be ONE cell in mV just as well as a
+#: pack voltage in 0.1 V (3700 is 3.700 V or 370.0 V), so it is never confident.
+SINGLE_CELL_MV = (2500, 4500)
 
 #: Leading-u16 raw counts that read as a pack voltage.
 PACK_V_SCALE01_RAW = (1500, 5000)   # x 0.1 -> 150.0..500.0 V
@@ -375,6 +386,16 @@ def _cell_shape(raw: bytes) -> Shape | None:
                  f"spread {spread} mV (< {CELL_SPREAD_MV})")
 
 
+def _single_cell_shape(raw: bytes) -> Shape | None:
+    if len(raw) != 2:
+        return None
+    word = int.from_bytes(raw, "big")
+    if not SINGLE_CELL_MV[0] <= word <= SINGLE_CELL_MV[1]:
+        return None
+    return Shape("single_cell", 1.0, "mV", 1,
+                 f"u16 {word} = one cell at {word / 1000:.3f} V")
+
+
 def _pack_shape(raw: bytes) -> Shape | None:
     if len(raw) < 2 or len(raw) % 2:
         return None
@@ -441,7 +462,8 @@ def _ident_shape(raw: bytes) -> Shape | None:
 
 
 #: Preference order when several shapes fit; the first is reported as ``kind``.
-_SHAPE_ORDER = ("cell_voltages", "pack_voltage", "soc", "identification", "temperature")
+_SHAPE_ORDER = ("cell_voltages", "pack_voltage", "single_cell", "soc", "identification",
+                "temperature")
 
 
 def classify(payload_hex, *, did=None, context: str | None = None,
@@ -470,7 +492,7 @@ def classify(payload_hex, *, did=None, context: str | None = None,
     # returns 16+ bytes, so the leading-word pack match is a coincidence there.
     if pack and not (cell and cell.count >= CELL_CONFIDENT_WORDS):
         shapes.append(pack)
-    for factory in (_soc_shape, _ident_shape, _temp_shape):
+    for factory in (_single_cell_shape, _soc_shape, _ident_shape, _temp_shape):
         shape = factory(raw)
         if shape and shape.kind not in {existing.kind for existing in shapes}:
             shapes.append(shape)
@@ -496,6 +518,10 @@ def classify(payload_hex, *, did=None, context: str | None = None,
     else:
         confidence = _confidence_for(best, context)
         reason = best.reason
+        if best.kind == "pack_voltage" and len(raw) > 2 and context != "pack_voltage":
+            # Only the first word was looked at; the rest says it is something else.
+            confidence = "ambiguous"
+            reason += f"; but the reply has {len(raw)} bytes, not the 2 of a single value"
     return Verdict(best.kind, confidence, best.scale, best.units, best.count,
                    reason, others, tuple(shapes))
 
@@ -554,6 +580,8 @@ def candidates(entries) -> dict:
         if not did_text:
             continue
         for shape in verdict.shapes:
+            if shape.kind not in _PRESET_FIELDS and shape.kind != "identification":
+                continue  # a warning about the other shapes, not a role of its own
             confidence = verdict.confidence if len(verdict.shapes) == 1 else "ambiguous"
             candidate = Candidate(role=shape.kind, did=did_text, kind=shape.kind,
                                   confidence=confidence, scale=shape.scale,

@@ -48,13 +48,13 @@
     --series-7: #666666; --series-8: #777777;
   }
   html, body { background: var(--panel); color: var(--text); font-size: 11pt; }
-  .rail, .topbar, .toasts, .card__actions, .toolbar, .pager, .view__head .btn,
+  .rail, .rail-backdrop, .topbar, .toasts, .card__actions, .toolbar, .pager, .view__head .btn,
   .view__head .row, .recording, .legend, .skip-link, .cellcopy, .tabs,
   .drawer-backdrop, .modal-backdrop, .progress, .loading .spinner { display: none !important; }
   .shell { display: block; }
   /* print is a stack of blocks: the screen's flex gap would double the card
      margin below (24px gap + 12pt margin). */
-  .view, .view--prose { display: block; padding: 0; max-width: none; }
+  .view, .view__page, .view--prose { display: block; padding: 0; max-width: none; }
   .banners { padding: 0 0 10pt; }
   .card {
     break-inside: avoid; border: 1px solid var(--border); box-shadow: none;

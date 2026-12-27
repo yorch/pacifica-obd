@@ -26,6 +26,7 @@ from pacifica_obd.web.app import READ_ONLY, create_app  # noqa: E402
 from pacifica_obd.web.settings import Settings  # noqa: E402
 
 BASE = "http://127.0.0.1:8765"
+HEADERS = {"X-Pacifica-Request": "1"}  # what the bundled front end sends
 
 # Every documented read endpoint from the design's §4.3 catalogue, minus the
 # ones this read-only build deliberately does not ship.
@@ -78,7 +79,7 @@ def make_app(**overrides):
 
 async def _with_client(app, fn):
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url=BASE) as client:
+    async with AsyncClient(transport=transport, base_url=BASE, headers=HEADERS) as client:
         try:
             return await fn(client)
         finally:
@@ -108,8 +109,9 @@ def test_read_only_write_commands_are_refused_everywhere():
                                      json={"source": "pid", "values": ["CLEAR_DTC"]})
         assert response.status_code == 400, response.text
         assert response.json()["error"]["kind"] == "validation"
-        assert (await client.post("/api/live/watch/start",
-                                  json={"source": "pid", "values": ["NOPE_NOT_A_PID"]})).status_code == 400
+        assert (await client.post(
+            "/api/live/watch/start",
+            json={"source": "pid", "values": ["NOPE_NOT_A_PID"]})).status_code == 400
         # Nothing is holding the bus after those refusals.
         assert (await client.get("/api/status")).json()["job"]["busy"] is False
 
@@ -182,13 +184,15 @@ def test_every_read_endpoint_answers():
     async def body(client):
         for method, path, payload in READ_ENDPOINTS:
             response = await client.request(method, path, json=payload)
-            assert response.status_code < 400, (method, path, response.status_code, response.text[:200])
+            assert response.status_code < 400, (
+                method, path, response.status_code, response.text[:200])
             if response.headers.get("content-type", "").startswith("application/json"):
                 response.json()  # must be valid JSON
         health = (await client.get("/api/health")).json()
         assert health["ok"] is True and health["read_only"] is True
         assert health["adapter"]["attached"] is True
-        dids = (await client.post("/api/uds/read-did", json={"module": "7E0", "dids": ["F190"]})).json()
+        dids = (await client.post("/api/uds/read-did",
+                                  json={"module": "7E0", "dids": ["F190"]})).json()
         assert dids["dids"][0]["ascii"].startswith("2C4RC1BG")
         dtcs = (await client.post("/api/uds/dtc-all",
                                   json={"bus": "can-c", "start": "7E0", "end": "7E0"})).json()
@@ -270,15 +274,14 @@ def test_writes_enabled_registers_the_guarded_routes():
 def test_report_documents_are_capability_addressed_not_token_gated():
     """A generated report document is readable by its unguessable id; everything
     that can act still needs the token."""
-    app = make_app(token="s3cret-token")
+    make_app(token="s3cret-token")
 
     async def body(client):
         headers = {"Authorization": "Bearer s3cret-token"}
         created = await client.post("/api/reports/from-session",
                                     json={"session_id": 1, "formats": ["json", "html", "xml"]},
                                     headers=headers)
-        if created.status_code == 404:
-            return  # this demo DB has no session 1; the gate behaviour is covered below
+        assert created.status_code == 200, created.text
         report_id = created.json()["id"]
 
         # No Authorization header, but the document opens (its CSP allows framing).
@@ -289,7 +292,9 @@ def test_report_documents_are_capability_addressed_not_token_gated():
         for path in (f"/api/reports/{report_id}/download/html", f"/api/reports/{report_id}/zip"):
             assert (await client.get(path)).status_code == 200
         # A guessed/unknown document id is still a 404, and the listing stays gated.
-        assert (await client.get("/api/reports/000000000000/html")).status_code == 404
+        assert (await client.get(f"/api/reports/{'0' * 32}/html")).status_code == 404
+        # Only a whole 128-bit id opens the gate.
+        assert (await client.get(f"/api/reports/{report_id[:12]}/html")).status_code == 401
         assert (await client.get("/api/reports")).status_code == 401
 
     app2 = make_app(token="s3cret-token")
@@ -411,7 +416,8 @@ def test_foreign_host_and_origin_are_rejected_and_no_cors_is_emitted():
                                      headers={"Origin": BASE})
         assert response.status_code == 200
 
-        for method, path, payload in (("GET", "/api/health", None), ("POST", "/api/bus", {"bus": "can-c"})):
+        for method, path, payload in (("GET", "/api/health", None),
+                                      ("POST", "/api/bus", {"bus": "can-c"})):
             response = await client.request(method, path, json=payload)
             headers = {key.lower() for key in response.headers}
             assert "access-control-allow-origin" not in headers, headers
@@ -433,6 +439,139 @@ def test_secret_never_appears_in_an_error_body():
         assert "top-secret-value" not in response.text
 
     run_async(app, body)
+
+
+def test_every_change_needs_the_request_header():
+    """A page elsewhere can submit a form here, but it cannot set this header."""
+    app = make_app()
+
+    async def body(client):
+        del client.headers["X-Pacifica-Request"]
+        spec = app.openapi()["paths"]
+        routes = [(method, path) for path, methods in spec.items() for method in methods
+                  if method in ("post", "put", "delete", "patch")]
+        assert len(routes) > 30, routes
+        for method, path in routes:
+            response = await client.request(method, path.replace("{", "").replace("}", ""),
+                                            json={})
+            assert response.status_code == 403, (method, path, response.status_code)
+            assert response.json()["error"]["code"] == "missing_request_header", path
+        assert app.state.worker.backend._adapter.commands == []
+
+    run_async(app, body)
+
+
+def test_a_get_from_another_site_cannot_reach_the_car():
+    app = make_app()
+
+    async def body(client):
+        for site in ("cross-site", "same-site"):
+            response = await client.get("/api/obd/dtc", headers={"Sec-Fetch-Site": site})
+            assert response.status_code == 403, response.text
+            assert response.json()["error"]["code"] == "cross_site"
+        assert app.state.worker.backend._conn.queried == []
+        for site in ("same-origin", "none"):
+            assert (await client.get("/api/health",
+                                     headers={"Sec-Fetch-Site": site})).status_code == 200
+        # Following a link to the app itself still works.
+        assert (await client.get("/", headers={"Sec-Fetch-Site": "cross-site"})).status_code == 200
+
+    run_async(app, body)
+
+
+def test_refusals_carry_the_security_headers_and_odd_tokens_are_just_wrong():
+    app = make_app(token="s3cret-token")
+
+    async def body(client):
+        for value in (b"Bearer nope", "Bearer t\u00f6ken".encode("latin-1"), b"Bearer "):
+            response = await client.get("/api/health", headers={b"Authorization": value})
+            assert response.status_code == 401, (value, response.status_code)
+            assert response.headers["x-content-type-options"] == "nosniff"
+            assert "content-security-policy" in response.headers
+        assert (await client.get("/api/docs", headers={
+            "Authorization": "Bearer s3cret-token"})).status_code == 404
+
+    run_async(app, body)
+
+
+def test_remote_access_accepts_its_own_address_and_no_other():
+    app = make_app(token="s3cret-token", allow_remote=True, host="0.0.0.0")
+
+    async def body(client):
+        async def change(origin, host="192.0.2.7:8765"):
+            return await client.post("/api/bus", json={"bus": "both"}, headers={
+                "Authorization": "Bearer s3cret-token", "Host": host, "Origin": origin})
+
+        assert (await change("http://192.0.2.7:8765")).status_code == 200
+        for origin in ("http://evil.example", "http://192.0.2.7:9999", "null"):
+            response = await change(origin)
+            assert response.status_code == 403, origin
+            assert response.json()["error"]["code"] == "bad_origin"
+
+    run_async(app, body)
+    # Without --allow-remote the Host header proves nothing.
+    assert Settings().origin_allowed("http://192.0.2.7:8765", "192.0.2.7:8765") is False
+
+
+def test_a_client_cannot_name_a_database_file_to_open():
+    app = make_app()
+
+    async def body(client):
+        path = os.path.join(os.environ["PACIFICA_OBD_HOME"], "pacifica.db")
+        response = await client.get("/api/uds/module-map", params={"ecu_db": path})
+        assert path not in response.text, response.text[-300:]
+
+    run_async(app, body)
+
+
+def test_an_unusable_key_file_is_a_client_visible_problem_and_not_a_500():
+    app = make_app()
+    path = os.path.join(os.environ["PACIFICA_OBD_HOME"], "ai.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("{}")
+    os.chmod(path, 0o644)
+
+    async def body(client):
+        for route in ("/api/ai/config", "/api/ai/providers"):
+            response = await client.get(route)
+            assert 400 <= response.status_code < 500, (route, response.text)
+            assert "chmod 600" in response.json()["error"]["message"]
+
+    run_async(app, body)
+
+
+def test_default_bus_setting_accepts_both():
+    app = make_app()
+
+    async def body(client):
+        saved = await client.put("/api/settings", json={"bus": "both"})
+        assert saved.status_code == 200 and saved.json()["bus"] == "both", saved.text
+        assert (await client.put("/api/settings", json={"bus": "nope"})).status_code == 400
+
+    run_async(app, body)
+
+
+def test_the_demo_never_uses_the_data_of_the_user():
+    """``--demo`` gets a folder of its own, whatever the environment points at."""
+    from pacifica_obd.store import data_dir, db_path
+    from pacifica_obd.web.demo import isolate_data
+
+    mine = tempfile.mkdtemp()
+    os.environ["PACIFICA_OBD_HOME"] = mine
+    os.environ["PACIFICA_OBD_DB"] = os.path.join(mine, "history.db")
+    try:
+        home = isolate_data()
+        assert home != mine and str(data_dir()) == home
+        assert os.path.dirname(str(db_path())) == home
+        assert os.stat(home).st_mode & 0o077 == 0
+    finally:
+        os.environ.pop("PACIFICA_OBD_DB", None)
+    # Someone who builds the app directly, without choosing a folder, is safe too.
+    os.environ.pop("PACIFICA_OBD_HOME")
+    app = create_app(Settings(demo=True))
+    app.state.worker.stop()
+    assert "pacifica-obd-demo-" in os.environ["PACIFICA_OBD_HOME"]
+    assert os.listdir(mine) == []
 
 
 if __name__ == "__main__":

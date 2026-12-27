@@ -1,6 +1,6 @@
 """Tier classifier for a raw command surface (design §3.14).
 
-The web Raw console (and, later, the CLI/TUI if they choose to adopt it) must
+The web Raw console, the TUI's raw prompt and the CLI's ``raw`` command must
 decide, **before anything is sent**, whether one command may go to the adapter:
 
 * :data:`READ` — a command that cannot meaningfully change vehicle state; sent
@@ -15,11 +15,9 @@ can share one rule. It is the only place the tiers are defined; the
 ``/api/raw/allowlist`` endpoint serialises these constants so the UI and the
 tests read the same source of truth.
 
-Scope: the web Raw console enforces this classification on every request. The
-CLI's ``raw`` command is a deliberate expert escape hatch and does **not** consult
-it (adopting it there, with an explicit ``--force`` for the deny tier, is future
-work); the invariant below is a property of this classifier and its web caller,
-not of the whole project.
+Every front end sends :attr:`Decision.command` (the classified form), never the text
+the user typed. The CLI's ``raw`` alone lets an explicit ``--force`` pass the deny
+tier, because it is the expert escape hatch.
 
 Parsing is *reject-first*: a raw endpoint that can smuggle a second command is
 the main bypass, so a command containing a carriage return, a newline, a
@@ -42,6 +40,9 @@ __all__ = [
     "REJECT_CHARACTERS",
     "classify",
     "normalise",
+    "check_text",
+    "parse_header",
+    "parse_protocol",
     "allowlist",
     "OBD_READ_MODES",
     "UDS_READ_SERVICES",
@@ -72,30 +73,48 @@ _REJECT_REASON = {
     "`": "a raw command cannot contain a backtick",
 }
 
-#: The only AT commands that may be followed by one hex argument.
-AT_ARG_TAKING = frozenset({"ATSH", "ATCRA", "ATTP"})
+#: Commands that may be written with one separate argument (``ATSH 7E0``, ``STP 33``).
+#: The adapter ignores the space, so both spellings classify the same.
+AT_ARG_TAKING = frozenset({"ATSH", "ATCRA", "ATTP", "ATSP", "ATST", "ATCEA", "ATCP",
+                           "ATPP", "ATSD", "ATTA", "ATSW", "ATWM", "ATFCSH", "ATFCSD",
+                           "ATFCSM", "ATCF", "ATCM", "STP", "STPTO", "STPBR", "STSBR"})
 
 #: STN ("ST…") commands, which the CLI's expert path uses. They select adapter
-#: behaviour rather than carrying a diagnostic service, so they are not a route to
-#: a deny-tier service — but a protocol/identity read still belongs in its own tier.
-ST_READ_EXACT = frozenset({"STI"})
-#: STP/STPRS change the active protocol; STPTO the timeout. Nothing here writes
-#: vehicle data, so `confirm` is the right tier rather than `deny`.
-ST_CONFIRM_PREFIXES = ("STP", "STPRS", "STPTO")
-#: Monitor-all: keeps streaming every frame with no way to stop it from here.
-ST_DENY_EXACT = {"STMA": "monitor-all streams every frame with no way to stop it"}
+#: behaviour rather than carrying a diagnostic service.
+ST_READ_EXACT = frozenset({"STI", "STDI", "STPR", "STPRS"})
+#: STP changes the active protocol, STPTO the timeout; both last until a reset.
+ST_CONFIRM_PREFIXES = ("STPTO", "STP")
+#: Matched as prefixes. Monitor modes stream with no way to stop them from here; the
+#: rest are saved in the adapter, change its serial speed, or put it to sleep.
+ST_DENY_EXACT = {
+    "STM": "monitor mode streams every frame with no way to stop it",
+    "STWBR": "saves the serial speed in the adapter permanently",
+    "STSBR": "changes the serial speed, so this app loses the adapter",
+    "STBR": "changes the serial speed, so this app loses the adapter",
+    "STRSTNVM": "resets the adapter's saved settings",
+    "STSAVCAL": "overwrites the adapter's saved voltage calibration",
+    "STVCAL": "changes the adapter's voltage calibration",
+    "STSDI": "rewrites the adapter's saved device identity",
+    "STSATI": "rewrites the adapter's saved identity",
+    "STSL": "changes when the adapter goes to sleep, and saves it",
+    "STSLEEP": "puts the adapter to sleep",
+    "STUFC": "changes the adapter's serial flow control, and saves it",
+    "STPX": "sends an arbitrary frame that this guard cannot check",
+}
 
 _ST_TOKEN = re.compile(r"ST[0-9A-Z]*")
 
-_COMMAND_TOKEN = re.compile(r"AT[0-9A-Z]*")
+_COMMAND_TOKEN = re.compile(r"AT[0-9A-Z@]*")
 _HEX_TOKEN = re.compile(r"[0-9A-Fa-f]+")
 _AT_ARG = re.compile(r"[0-9A-Fa-f]{1,8}")
-_CANONICAL = re.compile(r"[0-9A-Z]+")
+_CANONICAL = re.compile(r"[0-9A-Z@]+")
 
 # -- tier tables (the allowlist endpoint serialises exactly these) ---------- #
 OBD_READ_MODES = {
     "01": "current powertrain data (live PIDs)",
+    "02": "freeze-frame data",
     "03": "stored emissions DTCs",
+    "06": "on-board monitor test results",
     "07": "pending emissions DTCs",
     "09": "vehicle information (VIN, calibration)",
     "0A": "permanent emissions DTCs",
@@ -114,7 +133,7 @@ UDS_READ_SERVICES = {
 #: address the adapter; ``ATTP`` selects a protocol *temporarily* (never ``ATSP``).
 AT_READ_EXACT = frozenset({
     "ATI", "ATRV", "ATDP", "ATDPN", "ATAR", "ATS1", "ATS0", "ATH1", "ATH0",
-    "ATE0", "ATE1", "ATL1", "ATL0", "ATCAF1", "ATD",
+    "ATE0", "ATE1", "ATL1", "ATL0", "ATCAF1", "ATD", "ATPPS",
 })
 AT_READ_ARG = ("ATSH", "ATCRA", "ATTP")
 
@@ -134,14 +153,15 @@ UDS_DENY_SERVICES = {
     "28": ("communication control (0x28) can silence a module", None, None),
     "2E": ("write data by identifier (0x2E) is a write",
            "Use Guarded writes.", "writes"),
-    "2F": ("input/output control (0x2F) is not exposed in the browser", None, None),
+    "2F": ("input/output control (0x2F) is never sent from here", None, None),
     "31": ("routine control (0x31) can activate a routine",
            "Use Guarded writes.", "writes"),
-    "34": ("request download (0x34) is not exposed in the browser", None, None),
-    "35": ("request upload (0x35) is not exposed in the browser", None, None),
-    "36": ("transfer data (0x36) is not exposed in the browser", None, None),
-    "37": ("request transfer exit (0x37) is not exposed in the browser", None, None),
-    "3D": ("write memory by address (0x3D) is not exposed in the browser", None, None),
+    "34": ("request download (0x34) is never sent from here", None, None),
+    "35": ("request upload (0x35) is never sent from here", None, None),
+    "36": ("transfer data (0x36) is never sent from here", None, None),
+    "37": ("request transfer exit (0x37) is never sent from here", None, None),
+    "38": ("request file transfer (0x38) is never sent from here", None, None),
+    "3D": ("write memory by address (0x3D) is never sent from here", None, None),
     "85": ("control DTC setting (0x85) can hide faults", None, None),
 }
 
@@ -160,7 +180,11 @@ AT_DENY_EXACT = {
     "ATMA": "monitor-all streams every frame with no way to stop it from here",
     "ATWM": "a wake-up message write",
     "ATSW": "a wake/sleep interval write",
-    "ATPPS": "a pin-state write",
+    "ATMR": "monitor mode streams frames with no way to stop it from here",
+    "ATMT": "monitor mode streams frames with no way to stop it from here",
+    "ATMP": "monitor mode streams frames with no way to stop it from here",
+    "ATLP": "puts the adapter to sleep",
+    "ATBRD": "changes the serial speed, so this app loses the adapter",
     # With auto-formatting off the adapter sends the hex bytes literally, so the
     # first data byte becomes the ISO-TP PCI and "0104000000000000" would deliver
     # service 04 (clear DTCs) while classifying as a mode-01 read. The only reason
@@ -173,6 +197,11 @@ AT_DENY_EXACT = {
 
 AT_DENY_PREFIXES = {
     "ATSP": "writes the protocol to the adapter EEPROM (use ATTP to try one temporarily)",
+    # Programmable parameters survive a power cycle, so they can make a setting this
+    # guard refuses (auto-formatting off) permanent. ATPPS only prints them.
+    "ATPP": "changes a setting saved in the adapter permanently",
+    "ATSD": "saves a data byte in the adapter permanently",
+    "AT@3": "saves a device identifier in the adapter permanently",
     # CAN extended addressing moves the first data byte out of the payload and into
     # the address position, so "22F190" would no longer deliver service 0x22 — and
     # ATCAF1 does not undo it. Nothing in a diagnostics console needs it.
@@ -225,6 +254,35 @@ class Decision:
 # --------------------------------------------------------------------------- #
 # parsing
 # --------------------------------------------------------------------------- #
+def check_text(text, what: str = "command") -> str:
+    """Return ``text`` stripped, or raise if it could carry a second command.
+
+    Use it on **any** user text placed in an adapter command, not only the command
+    itself: a carriage return inside ``--header`` is just as good at smuggling.
+    """
+    text = str(text)
+    if not text.isascii() or not text.isprintable():
+        raise RawCommandError(f"the {what} contains characters that are not allowed")
+    return text.strip()
+
+
+def parse_header(text) -> str:
+    """A request header for ``ATSH``: ``7E0``, ``0x7E0`` or 8 hex digits (29-bit)."""
+    value = check_text(text, "header").upper().removeprefix("0X")
+    if re.fullmatch(r"[0-7][0-9A-F]{2}|[01][0-9A-F]{7}", value):
+        return value
+    raise RawCommandError(f"not a CAN header: {text!r} (use 3 hex digits, e.g. 7E0, "
+                          "or 8 for 29-bit)")
+
+
+def parse_protocol(text) -> str:
+    """An ELM protocol number for ``ATTP``: one hex digit, optionally ``A`` first."""
+    value = check_text(text, "protocol").upper()
+    if re.fullmatch(r"A?[0-9A-C]", value):
+        return value
+    raise RawCommandError(f"not a protocol number: {text!r} (0-9 or A-C)")
+
+
 def _parse(command) -> tuple[str, str, str | None]:
     """Return ``(kind, canonical_command, service)`` or raise RawCommandError.
 
@@ -246,6 +304,9 @@ def _parse(command) -> tuple[str, str, str | None]:
         )
 
     parts = stripped.split()
+    if len(parts) > 1 and parts[0].upper() in ("AT", "ST"):
+        # "AT RV" and "AT SH 7E0" are the documented spellings of one command.
+        parts = [parts[0] + parts[1], *parts[2:]]
     head = parts[0][:2].upper()
     if head in ("AT", "ST"):
         name = parts[0].upper()
@@ -320,7 +381,8 @@ def _classify_hex(compact: str, service: str) -> Decision:
         # is not something to enter without saying so.
         sub = compact[2:4] if len(compact) >= 4 else ""
         label = UDS_READ_SERVICES["10"]
-        if sub == "02":
+        # Bit 7 only asks the module not to answer; the session is the same.
+        if sub and int(sub, 16) & 0x7F == 0x02:
             return Decision(DENY, "diagnostic session 0x02 is the programming session; "
                                   "it is not entered from the raw console",
                             command=compact, kind="hex", service=service)
@@ -345,13 +407,13 @@ def _classify_hex(compact: str, service: str) -> Decision:
 
 def _classify_st(compact: str, name: str) -> Decision:
     """STN commands: identity is a read, protocol/timeout changes need confirming."""
+    if compact in ST_READ_EXACT:
+        return Decision(READ, f"{compact} reads the adapter's identity or protocol",
+                        command=compact, kind="st", service=name)
     for command, reason in ST_DENY_EXACT.items():
         if compact.startswith(command):
             return Decision(DENY, f"{command}… {reason}", command=compact,
                             kind="st", service=name)
-    if compact in ST_READ_EXACT:
-        return Decision(READ, f"{compact} reads the adapter's identity", command=compact,
-                        kind="st", service=name)
     for prefix in ST_CONFIRM_PREFIXES:
         if compact.startswith(prefix):
             return Decision(CONFIRM, f"{prefix}… changes adapter state (protocol or "
@@ -362,6 +424,9 @@ def _classify_st(compact: str, name: str) -> Decision:
 
 
 def _classify_at(compact: str, name: str) -> Decision:
+    if compact in AT_READ_EXACT:
+        return Decision(READ, f"{compact} is on the read allowlist",
+                        command=compact, kind="at", service=name)
     for prefix in AT_FLOW_CONTROL_PREFIXES:
         if compact.startswith(prefix):
             return Decision(
@@ -377,9 +442,6 @@ def _classify_at(compact: str, name: str) -> Decision:
         if compact.startswith(command):
             return Decision(DENY, f"{command}… {reason}", command=compact,
                             kind="at", service=name)
-    if compact in AT_READ_EXACT:
-        return Decision(READ, f"{compact} is on the read allowlist",
-                        command=compact, kind="at", service=name)
     for cmd in AT_READ_ARG:
         if compact == cmd:
             return Decision(READ, f"{cmd} addresses the adapter and is on the read allowlist",

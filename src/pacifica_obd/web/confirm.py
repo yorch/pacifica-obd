@@ -180,29 +180,38 @@ class ConfirmTokenStore:
         itself single-use, so one token cannot authorise two transmits.
         """
         with self._lock:
-            self._purge_locked()  # drops anything past its TTL
-            entry = self._entries.get(token or "")
-            if entry is None:
-                raise ConfirmError("expired", "confirm token expired before the send")
-            if entry.kind != kind:
-                raise ConfirmError(
-                    "mismatch",
-                    f"token belongs to a {entry.kind!r} preview, not {kind!r}",
-                )
-            if not entry.used:
-                raise ConfirmError("unconfirmed", "this operation was never confirmed")
-            if entry.authorized:
-                raise ConfirmError("consumed", "this token already authorised a send")
-            if str(generation or "") != str(entry.params.get("generation", "")):
-                raise ConfirmError(
-                    "generation_mismatch",
-                    "the adapter connection changed before the operation was sent",
-                )
-            if entry.expired(self._clock()):
-                raise ConfirmError("expired", "confirm token expired before the send")
-            authorized = ConfirmEntry(**{**entry.__dict__, "authorized": True})
-            self._entries[token] = authorized
+            entry = self._valid_locked(token, kind, generation)
+            self._entries[token] = ConfirmEntry(**{**entry.__dict__, "authorized": True})
             return entry
+
+    def verify(self, token: str, *, kind: str, generation: str = "") -> None:
+        """The same checks without using the token up: call it before touching the bus,
+        and :meth:`authorize` after the setup, right before the transmit."""
+        with self._lock:
+            self._valid_locked(token, kind, generation)
+
+    def _valid_locked(self, token: str, kind: str, generation: str) -> ConfirmEntry:
+        self._purge_locked()  # drops anything past its TTL
+        entry = self._entries.get(token or "")
+        if entry is None:
+            raise ConfirmError("expired", "confirm token expired before the send")
+        if entry.kind != kind:
+            raise ConfirmError(
+                "mismatch",
+                f"token belongs to a {entry.kind!r} preview, not {kind!r}",
+            )
+        if not entry.used:
+            raise ConfirmError("unconfirmed", "this operation was never confirmed")
+        if entry.authorized:
+            raise ConfirmError("consumed", "this token already authorised a send")
+        if str(generation or "") != str(entry.params.get("generation", "")):
+            raise ConfirmError(
+                "generation_mismatch",
+                "the adapter connection changed before the operation was sent",
+            )
+        if entry.expired(self._clock()):
+            raise ConfirmError("expired", "confirm token expired before the send")
+        return entry
 
     def _purge_locked(self) -> None:
         now = self._clock()

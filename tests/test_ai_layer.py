@@ -171,7 +171,8 @@ def test_context_pack_first_is_one_call_with_no_tools():
 
 def test_the_model_cannot_expand_its_authority():
     """A model asking for a write tool gets the unknown-tool error, not a write."""
-    provider = ScriptedProvider([[ToolCall(id="c1", name="write_did", args={}), Done(reason="tool_calls", tool_calls=())]])
+    provider = ScriptedProvider([[ToolCall(id="c1", name="write_did", args={}),
+                                  Done(reason="tool_calls", tool_calls=())]])
     backend = StubBackend()
     config = ai_config.AIConfig(provider="fake", model="fake-1")
     engine = ChatEngine(provider, config=config, backend=backend, tools_enabled=True)
@@ -347,23 +348,28 @@ def test_vin_redaction_is_on_by_default():
 
 
 def test_safety_flags_are_deterministic():
-    flags = ai_prompts.safety_flags([
-        {"code": "B1234", "module": "ORC"},
-        {"code": "C0040", "module": "ABS"},
-        {"code": "P0AA6", "module": "BPCM"},
-    ])
-    joined = " ".join(flags)
-    assert "restraint/airbag" in joined
-    assert "brake/steering" in joined
-    assert "High-voltage" in joined
-    assert "orange" in joined
+    def flags(code, module, state="active"):
+        return " ".join(ai_prompts.safety_flags(
+            [{"code": code, "module": module, "state": state}]))
+
+    assert "airbag/restraint" in flags("B1234", "744")
+    assert "brake system" in flags("C0040", "747") and "brake" in flags("C0040", None)
+    high_voltage = flags("P0AA6", "7E7")
+    assert "High-voltage" in high_voltage and "orange" in high_voltage
+    # Every hybrid ECU counts, not only the two on the powertrain addresses.
+    assert "high-voltage" in flags("P0D11", "76E")
+    # A body code is not an airbag code: only the airbag module's or its range is.
+    assert flags("B1473", "7BE") == ""
+    # A fault that is over does not raise a flag.
+    assert flags("P0AA6", "7E7", "history") == ""
     # No flags for an ordinary misfire code with no HV module.
-    assert ai_prompts.safety_flags([{"code": "P0300", "module": "7E0"}]) == []
+    assert flags("P0300", "7E0") == ""
 
 
 def test_citation_validation_flags_unknown_ids():
     text = "See [E1] and [E9]."
     assert ai_prompts.validate_citations(text, ["E1", "E2"]) == ["E9"]
+    assert ai_prompts.validate_citations("See [E1, E7].", ["E1", "E2"]) == ["E7"]
 
 
 # --------------------------------------------------------------------------- #

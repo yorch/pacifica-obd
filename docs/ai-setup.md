@@ -17,7 +17,7 @@ anywhere until you configure a provider.
 | Provider id | Label | Default base URL | Key required | Local | Example models |
 |---|---|---|---|---|---|
 | `openai` | OpenAI | `https://api.openai.com/v1` | yes | no | `gpt-4o-mini`, `gpt-4o`, `gpt-4.1`, `o4-mini` |
-| `anthropic` | Anthropic (Claude) | `https://api.anthropic.com` | yes | no | `claude-3-5-sonnet-latest`, `claude-3-5-haiku-latest` |
+| `anthropic` | Anthropic (Claude) | `https://api.anthropic.com` | yes | no | `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5` |
 | `gemini` | Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai` | yes | no | `gemini-2.0-flash`, `gemini-2.5-flash`, `gemini-2.5-pro` |
 | `ollama` | Ollama (local) | `http://127.0.0.1:11434/v1` | no | yes | `llama3.2`, `qwen2.5`, `mistral`, `phi4` |
 | `lmstudio` | LM Studio (local) | `http://127.0.0.1:1234/v1` | no | yes | `local-model` |
@@ -76,7 +76,7 @@ The payload also carries the ids needed to act on that state without guessing:
   "saved_key_providers": ["anthropic"], "suggested_provider": "anthropic",
   "keys": { "anthropic": { "configured": true, "hint": "…1234", "source": "file" } },
   "defaults": { "base_urls": { "anthropic": "https://api.anthropic.com", "…": "…" },
-                "models":    { "anthropic": "claude-3-5-sonnet-latest", "…": "…" } } }
+                "models":    { "anthropic": "claude-sonnet-5-5", "…": "…" } } }
 ```
 
 * `saved_key_providers` includes keys supplied by the environment, not just the
@@ -137,32 +137,25 @@ copies an environment override into the file: `PACIFICA_OBD_AI_PROVIDER`,
 | POST | `/api/ai/keys` | Set a key (write-only; returns a masked hint, plus `selected`/`reason`). |
 | DELETE | `/api/ai/keys/{provider}` | Remove a key (takes effect immediately). |
 | POST | `/api/ai/test` | Validate + probe the configuration without a chat. |
+| GET | `/api/ai/models` | Model list for the configured (or a candidate) provider. |
+| GET | `/api/ai/conversations` | Stored conversations (opt-in only; empty otherwise). |
+| GET | `/api/ai/conversations/{conversation_id}` | One stored conversation. |
+| DELETE | `/api/ai/conversations` | Delete every stored conversation. |
+| GET | `/api/ai/what-will-be-sent` | Exactly what the next request would send, from query parameters. Nothing is sent. |
+| POST | `/api/ai/what-will-be-sent` | The same from a JSON body shaped like the send request, including `checks` (a pre-trip check's results), plus `task` and `context`. Nothing is sent. |
 | POST | `/api/ai/chat` | Stream a turn (SSE). |
 | POST | `/api/ai/tasks/{name}` | `diagnose`/`explain`/`report`/`compare`/`pretrip` (SSE). |
 
-All state-changing or spending routes (`/api/ai/config`, `/api/ai/keys`,
-`/api/ai/test`, `/api/ai/chat`, `/api/ai/tasks/*`) require the CSRF header
-`X-Pacifica-Request: 1` and a same-origin `Origin`.
+Every `POST`, `PUT` and `DELETE` route above, the `what-will-be-sent` preview
+included, requires the header `X-Pacifica-Request: 1` and refuses a foreign
+`Origin`. Every `/api` request, `GET`s included, is refused if the browser marks
+it as coming from another site (`Sec-Fetch-Site`) and, without `--allow-remote`,
+if its `Host` is not loopback. With `--token`, these routes also need the bearer
+token.
 
-`POST /api/ai/test` body (all fields optional — they are transient overrides so
-the form can test before saving):
-
-```json
-{ "provider": "ollama", "model": "llama3.2",
-  "base_url": "http://127.0.0.1:11434/v1", "probe": true }
-```
-
-It answers `200` with a structured result; `probe: false` validates the settings
-only and opens no socket:
-
-```json
-{ "ok": true, "provider": "ollama", "local": true, "model": "llama3.2",
-  "base_url": "http://127.0.0.1:11434/v1", "requires_key": false,
-  "checks": [{"name": "configuration", "ok": true, "detail": "…"},
-             {"name": "key", "ok": true, "detail": "not required for this provider"},
-             {"name": "endpoint", "ok": true, "detail": "reachable; 3 model(s)"}],
-  "models": ["llama3.2", "qwen2.5", "mistral"], "error": null }
-```
+With `--no-log` (or `PACIFICA_OBD_NO_LOG=1`) the assistant still works, but
+neither its token usage nor its conversations are saved, even if saving
+conversations is turned on. Deleting stored conversations still works.
 
 ## Base-URL rules
 
@@ -186,6 +179,7 @@ Values in the environment win over the saved file, for CI and one-off runs.
 | `PACIFICA_OBD_AI_MODEL` | Model id. |
 | `PACIFICA_OBD_AI_BASE_URL` | Base URL override. |
 | `PACIFICA_OBD_AI_OFFLINE=1` | Force the `fake` provider (never contacts a network). |
+| `PACIFICA_OBD_AI_PSEUDONYM_SALT` | Salt for the VIN pseudonym used in redaction. Without it, a `0600` `ai-salt` file under the config directory is created and reused, so the pseudonym is stable but not a guessable hash of the VIN. |
 
 A key can come from the environment instead of the file. The generic name is
 `PACIFICA_OBD_AI_KEY_<PROVIDER>` (upper-cased id), and a vendor-standard name is
@@ -201,6 +195,16 @@ also honoured:
 | `vllm` | `PACIFICA_OBD_AI_KEY_VLLM` |
 | `openai_compat` | `PACIFICA_OBD_AI_KEY_OPENAI_COMPAT`, `PACIFICA_OBD_AI_KEY_OPENAI` |
 | `fake` | `PACIFICA_OBD_AI_KEY_FAKE` |
+
+## Which address a key is sent to
+
+A key is bound to one endpoint. A saved key goes only to the address it was
+saved for; after changing the base URL, enter the key again. A key from the
+environment goes only to the provider's own default address, or to
+`PACIFICA_OBD_AI_BASE_URL` from the same environment (with
+`PACIFICA_OBD_AI_PROVIDER` naming that provider, or unset and the key in
+`PACIFICA_OBD_AI_KEY_<PROVIDER>`). A base URL typed in the browser never
+redirects an environment key.
 
 ## Where the key lives
 

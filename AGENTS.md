@@ -28,29 +28,51 @@ uv run pacifica-obd modules --start 7E0 --end 7E1 --timeout-ms 40 --json
 
 ```
 src/pacifica_obd/
-  cli.py      thin argparse adapters + Rich rendering (+ re-exports for compat)
-  adapter.py  device layer: ElmAdapter, find_port, bus config, protocol snapshot/restore
-  uds.py      pure ISO-TP/UDS logic: frame reassembly, DTC decode, DID reads
-  models.py   typed domain models (Vehicle, Module, Dtc, Reading, CaptureResult)
-  profiles.py data-driven VehicleProfile (years/powertrain/module buses/VIN year)
-  elm.py      raw ELM327/STN transport (Elm327, Elm327Error)
-  store.py    SQLite + JSONL persistence (Store)
-  tui.py      interactive Textual UI (run())
+  cli.py          argparse subcommands + Rich rendering
+  tui.py          interactive Textual UI (run())
+  web/            FastAPI app, routes, static JS front end, web/ai/ assistant
+  capture.py      whole-vehicle UDS reads shared by every front end
+  obd_generic.py  generic OBD-II reads over a python-OBD connection
+  obd_link.py     the same reads over an adapter another front end already has open
+  verdict.py      the one pre-trip verdict (pure)
+  diag_session.py one diagnostic session kept alive for unlock-then-write
+  security.py     shared UDS 0x27 policy (one held seed per lease)
+  seedkey.py      pluggable seed->key provider interface + short-secret brute force
+  fca_keys.py     generated built-in FCA seed->key selector and algorithms
+  uds.py          pure ISO-TP/UDS logic: frame reassembly, DTC decode, DID/write/routine
+  adapter.py      device layer: find_port, bus config, module addressing, protocol snapshot/restore
+  elm.py          raw ELM327/STN transport (Elm327, Elm327Error)
+  raw_guard.py    read/confirm/deny classifier for raw AT/UDS commands
+  obd_guard.py    which python-OBD commands a read path may send
+  models.py       typed domain models (Vehicle, Module, Dtc, Reading, CaptureResult)
+  profiles.py     data-driven VehicleProfile (years/powertrain/module buses/VIN year)
+  pacifica_data.py  the bundled Pacifica dataset (modules, DIDs, DTC text)
+  database.py     optional read-only view of an external ECU SQLite database
+  store.py        SQLite + JSONL persistence (Store)
+  private_files.py  owner-only files and directories
+  report.py       json/xml/html dump rendering
+  didsweep.py     bounded DID sweep planner + payload classifier
+data/             the pacifica.json dataset
 docs/
   chrysler-sgw.md          SGW, 12+8 bypass, Appcar/JScan path
   enhanced-diagnostics.md  roadmap P0–P6 toward manufacturer-aware UDS
   vehicle-support.md       cross-year/hybrid support matrix + profile design
+  web-ui.md                web UI + AI layer design record
 ```
 
 ## Architecture / separation of concerns
 
-- **No I/O or printing in `uds.py`/`adapter.py`/`models.py`/`profiles.py`.** They are
-  reusable by the CLI, the TUI, and any future front end. `cli.py` only wires
-  argparse and renders; `tui.py` only renders and dispatches.
+- **No port I/O or printing outside `adapter.py`/`elm.py`.** `uds.py`,
+  `capture.py`, `obd_generic.py`, `verdict.py`, `models.py`, `profiles.py` and
+  the guards are reusable by the CLI, the TUI, the web app, and any future front
+  end: they take an already-open adapter or connection, never open one
+  themselves, and never print. `cli.py` only wires argparse and renders; `tui.py`
+  only renders and dispatches; `web/` only routes and renders.
 - The device layer raises `AdapterError` (not `sys.exit`). Front ends decide how
   to report and exit.
 - One owner talks to the adapter at a time (a single `ElmAdapter`/`Elm327`); do
-  not let two components issue `cmd()` concurrently.
+  not let two components issue `cmd()` concurrently. The web app enforces this
+  with a single worker thread; the TUI with a lock.
 
 ## Conventions
 
@@ -104,8 +126,13 @@ docs/
   `--no-log` or `PACIFICA_OBD_NO_LOG=1`.
 - `Store` must **degrade to a no-op** on any SQLite/OS error — never crash a
   command because logging failed.
-- Every invocation is recorded in `sessions` + `events`; domain reads land in
-  `modules`, `dtcs`, `readings`, and the VIN in `vehicles`.
+- Every invocation that can touch the adapter is recorded in `sessions` +
+  `events`; domain reads land in `modules`, `dtcs`, `readings`, and the VIN in
+  `vehicles`. The pure history commands (`history`, `show`, `vehicles`) open the
+  database read-only and record nothing — inspecting history must not write.
+- The data directory is `0700` and its files (`pacifica.db`, `events.jsonl`,
+  reports, the AI key/salt files) are `0600` (`private_files.py`); tighten an
+  existing looser file best-effort, never fail the command for it.
 
 ## Testing without a vehicle
 

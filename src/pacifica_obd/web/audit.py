@@ -23,6 +23,7 @@ KINDS = (
     "security-refused",
     "raw-preview",
     "raw-send",
+    "raw-refused",
 )
 
 

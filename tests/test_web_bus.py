@@ -53,7 +53,7 @@ def test_a_bus_holding_stream_refuses_other_jobs_with_bus_busy():
         for kwargs in ({}, {"exclusive": True}):
             try:
                 worker.submit(lambda ctx: "x", name="scan", **kwargs)
-                raise AssertionError("a second bus operation was allowed while a stream held the bus")
+                raise AssertionError("a second operation ran while a stream held the bus")
             except BusBusy as exc:
                 assert "watch" in str(exc)
         assert stream.future.result(timeout=5) == "stream"
@@ -364,6 +364,131 @@ def test_stop_is_idempotent_and_closes_the_backend():
     worker.stop()
     assert backend._adapter.closed is True
     assert worker.running is False
+
+
+def _serial_backend(monkey):
+    """A real SerialBackend whose two ways to open the port are scripted."""
+    from pacifica_obd.web import bus
+
+    opened: list[tuple[str, str | None]] = []
+
+    def open_connection(port, **_options):
+        opened.append(("obd", port))
+        conn = bus.FakeOBD()
+        conn.port_name = lambda: port or "/dev/found"
+        return conn
+
+    def open_adapter(port=None, **_options):
+        opened.append(("uds", port))
+        adapter = FakeAdapter()
+        adapter.port = port or "/dev/found"
+        return adapter
+
+    monkey(bus.obd_generic, "open_connection", open_connection)
+    monkey(bus, "ElmAdapter", open_adapter)
+    return bus.SerialBackend(port="/dev/A"), opened
+
+
+def _patched(fn):
+    def wrapper():
+        undo = []
+
+        def monkey(owner, name, value):
+            undo.append((owner, name, getattr(owner, name)))
+            setattr(owner, name, value)
+
+        try:
+            fn(monkey)
+        finally:
+            for owner, name, value in undo:
+                setattr(owner, name, value)
+    wrapper.__name__ = fn.__name__
+    return wrapper
+
+
+@_patched
+def test_a_new_port_is_used_at_once_and_none_means_find_it(monkey):
+    backend, opened = _serial_backend(monkey)
+    backend.obd()
+    generation = backend.generation
+    backend.configure(requested_port="/dev/B")
+    backend.obd()
+    assert opened == [("obd", "/dev/A"), ("obd", "/dev/B")], opened
+    assert backend.generation > generation
+    backend.configure(requested_port=None)
+    backend.uds()
+    assert opened[-1] == ("uds", None) and backend.port == "/dev/found"
+
+
+@_patched
+def test_an_unplugged_adapter_is_reopened_by_the_next_job(monkey):
+    from pacifica_obd.elm import Elm327Error
+
+    backend, opened = _serial_backend(monkey)
+    keeper = backend.uds()
+
+    def unplugged(command, wait=None):
+        raise Elm327Error("device not configured")
+
+    keeper._elm.cmd = unplugged
+    try:
+        keeper.cmd("ATI")
+        raise AssertionError("the failure was hidden")
+    except Elm327Error:
+        pass
+    backend.drop_if_lost()
+    assert backend.attached is False
+    assert backend.uds().cmd("ATI") and len(opened) == 2
+
+
+@_patched
+def test_status_shows_what_the_adapter_said_when_it_connected(monkey):
+    backend, _opened = _serial_backend(monkey)
+    assert backend.cached_info()["adapter"] is None
+    backend.info()
+    cached = backend.cached_info()
+    assert cached["attached"] is True and cached["link"] == "car", cached
+    assert "STN" in cached["adapter"] and cached["voltage"]["value"] == 12.4, cached
+    backend.close()
+    assert backend.cached_info()["adapter"] is None
+
+
+def test_a_job_can_be_submitted_the_moment_a_stream_ends():
+    """The future resolved before the bus was free, so the next click got bus_busy."""
+    worker = BusWorker(FakeBackend())
+    worker.start()
+    try:
+        for _ in range(200):
+            stream = worker.submit(lambda ctx: "s", name="watch", holds_bus=True, exclusive=True)
+            assert worker.status()["busy"] or stream.finished, "accepted, but shown as idle"
+            stream.future.result(timeout=5)
+            worker.submit(lambda ctx: "scan", name="scan", exclusive=True).future.result(timeout=5)
+    finally:
+        worker.stop()
+
+
+def test_a_failed_database_open_is_tried_again_but_not_every_time():
+    class Db:
+        def __init__(self, available):
+            self.available = available
+
+    calls = []
+
+    def factory():
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("locked")
+        return Db(len(calls) == 3)
+
+    worker = BusWorker(FakeBackend())
+    worker.store_factory = factory
+    assert worker.store() is None and worker.store() is None and len(calls) == 1
+    worker._store_retry_at = 0  # the wait is over
+    assert worker.store().available is False and worker.store() and len(calls) == 2
+    worker._store_retry_at = 0
+    assert worker.store().available and len(calls) == 3
+    worker._store_retry_at = 0
+    assert worker.store().available and len(calls) == 3, "a working database is kept"
 
 
 if __name__ == "__main__":

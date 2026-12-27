@@ -18,67 +18,40 @@ provider. These checks freeze the fix:
 """
 from __future__ import annotations
 
-import asyncio
 import os
 import sys
-import tempfile
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:
-    from httpx import ASGITransport, AsyncClient  # noqa: F401
+    import httpx  # noqa: F401
 except ImportError:  # pragma: no cover
     print("the [web] extra is required: uv run --extra web "
           "python tests/test_ai_provider_selection.py")
     raise SystemExit(2)
 
+import ai_support as support  # noqa: E402
 from pacifica_obd.web.ai import config as ai_config  # noqa: E402
 from pacifica_obd.web.ai.keys import KeyStore  # noqa: E402
-from pacifica_obd.web.app import create_app  # noqa: E402
 from pacifica_obd.web.routes.ai import (  # noqa: E402
     AI_SETUP_STATES,
     _provider_or_400,
     _safe_reason,
 )
-from pacifica_obd.web.settings import Settings  # noqa: E402
 
 BASE = "http://127.0.0.1:8765"
 HEADERS = {"X-Pacifica-Request": "1"}
 SECRET = "sk-ant-regression-secret-1234567890"
 
-#: Every env name the key store / config loader honours that could leak between
-#: scenarios on the developer's machine.
-_AI_ENV = (
-    "PACIFICA_OBD_AI_PROVIDER", "PACIFICA_OBD_AI_MODEL", "PACIFICA_OBD_AI_BASE_URL",
-    "PACIFICA_OBD_AI_OFFLINE", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
-    "GOOGLE_API_KEY", "PACIFICA_OBD_AI_KEY_ANTHROPIC", "PACIFICA_OBD_AI_KEY_OPENAI",
-    "PACIFICA_OBD_AI_KEY_GEMINI",
-)
-
-
 def fresh_home(extra=None) -> str:
-    os.environ["PACIFICA_OBD_HOME"] = tempfile.mkdtemp()
-    for key in _AI_ENV:
-        os.environ.pop(key, None)
-    for key, value in (extra or {}).items():
-        os.environ[key] = value
-    return os.environ["PACIFICA_OBD_HOME"]
+    return support.clean_env(**(extra or {}))
 
 
 def make_app():
-    return create_app(Settings(demo=True))
+    return support.make_app()
 
 
-def run_async(app, fn):
-    async def wrapper():
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url=BASE) as client:
-            try:
-                return await fn(client)
-            finally:
-                app.state.worker.stop()
-
-    return asyncio.run(wrapper())
+run_async = support.run
 
 
 def assert_state_consistent(config: dict) -> None:
