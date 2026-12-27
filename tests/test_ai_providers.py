@@ -391,7 +391,7 @@ def test_probe_ping_requires_a_terminal_event():
 
 def test_sse_line_cap_rejects_an_oversized_line():
     long_line = ("data: " + "x" * 200 + "\n\n").encode()
-    provider = build_provider(
+    build_provider(
         ai_config.AIConfig(provider="openai_compat", model="m",
                            base_url="https://api.example.invalid/v1"),
         key="sk-x-1234567890",

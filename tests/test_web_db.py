@@ -40,18 +40,20 @@ def seed() -> str:
     store.upsert_vehicle("2C4RC1BG0MR00000Y", make="Chrysler", model="Pacifica", year=2019)
     session = store.start_session("dtc-all", {"bus": "can-c"}, "/dev/cu.test")
     store.finish_session(session, "ok", VIN)
-    store.add_module(session, VIN, "can-c", {"request_id": "7E0", "response_id": "7E8", "kind": "positive"})
+    store.add_module(session, VIN, "can-c",
+                     {"request_id": "7E0", "response_id": "7E8", "kind": "positive"})
     store.add_dtcs(session, VIN, "can-c", "7E0",
-                   [{"code": "P0300", "failure_type": "00", "status": "08", "flags": ["confirmed"],
-                     "description": "Misfire"}, {"code": "U0100", "failure_type": "00", "status": "04",
-                                                 "flags": ["pending"], "description": "Lost comm"}],
+                   [{"code": "P0300", "failure_type": "00", "status": "08",
+                     "flags": ["confirmed"], "description": "Misfire"},
+                    {"code": "U0100", "failure_type": "00", "status": "04",
+                     "flags": ["pending"], "description": "Lost comm"}],
                    "5902FF")
     store.add_reading(session, VIN, "can-c", "7E0", "F190", "VIN", VIN.encode().hex(), VIN, "ok",
                       None, category="module-info")
     store.add_reading(session, VIN, "can-c", "7E0", "F187", "Part", "414243", "ABC", "ok", None,
                       category="module-info")
-    store.add_reading(session, VIN, "can-c", "7E7", "F40D", "pack", "0168", None, "no_response", None,
-                      category="did")
+    store.add_reading(session, VIN, "can-c", "7E7", "F40D", "pack", "0168", None,
+                      "no_response", None, category="did")
     # 1000 samples at 1 s with a spike, so the downsampler has something to chew on.
     start = datetime.now(timezone.utc) - timedelta(seconds=1000)
     samples = []
@@ -121,7 +123,7 @@ def test_schema_and_table_views():
         stamps = [row["ts"] for row in paged["rows"]]
         assert stamps == sorted(stamps)
 
-        empty = (await client.get(f"/api/db/dtcs?code=NOTHING")).json()
+        empty = (await client.get("/api/db/dtcs?code=NOTHING")).json()
         assert empty["total"] == 0 and empty["rows"] == []
         assert empty["columns"]  # columns survive an empty result
 

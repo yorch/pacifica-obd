@@ -109,8 +109,9 @@ def test_read_only_write_commands_are_refused_everywhere():
                                      json={"source": "pid", "values": ["CLEAR_DTC"]})
         assert response.status_code == 400, response.text
         assert response.json()["error"]["kind"] == "validation"
-        assert (await client.post("/api/live/watch/start",
-                                  json={"source": "pid", "values": ["NOPE_NOT_A_PID"]})).status_code == 400
+        assert (await client.post(
+            "/api/live/watch/start",
+            json={"source": "pid", "values": ["NOPE_NOT_A_PID"]})).status_code == 400
         # Nothing is holding the bus after those refusals.
         assert (await client.get("/api/status")).json()["job"]["busy"] is False
 
@@ -183,13 +184,15 @@ def test_every_read_endpoint_answers():
     async def body(client):
         for method, path, payload in READ_ENDPOINTS:
             response = await client.request(method, path, json=payload)
-            assert response.status_code < 400, (method, path, response.status_code, response.text[:200])
+            assert response.status_code < 400, (
+                method, path, response.status_code, response.text[:200])
             if response.headers.get("content-type", "").startswith("application/json"):
                 response.json()  # must be valid JSON
         health = (await client.get("/api/health")).json()
         assert health["ok"] is True and health["read_only"] is True
         assert health["adapter"]["attached"] is True
-        dids = (await client.post("/api/uds/read-did", json={"module": "7E0", "dids": ["F190"]})).json()
+        dids = (await client.post("/api/uds/read-did",
+                                  json={"module": "7E0", "dids": ["F190"]})).json()
         assert dids["dids"][0]["ascii"].startswith("2C4RC1BG")
         dtcs = (await client.post("/api/uds/dtc-all",
                                   json={"bus": "can-c", "start": "7E0", "end": "7E0"})).json()
@@ -271,7 +274,7 @@ def test_writes_enabled_registers_the_guarded_routes():
 def test_report_documents_are_capability_addressed_not_token_gated():
     """A generated report document is readable by its unguessable id; everything
     that can act still needs the token."""
-    app = make_app(token="s3cret-token")
+    make_app(token="s3cret-token")
 
     async def body(client):
         headers = {"Authorization": "Bearer s3cret-token"}
@@ -413,7 +416,8 @@ def test_foreign_host_and_origin_are_rejected_and_no_cors_is_emitted():
                                      headers={"Origin": BASE})
         assert response.status_code == 200
 
-        for method, path, payload in (("GET", "/api/health", None), ("POST", "/api/bus", {"bus": "can-c"})):
+        for method, path, payload in (("GET", "/api/health", None),
+                                      ("POST", "/api/bus", {"bus": "can-c"})):
             response = await client.request(method, path, json=payload)
             headers = {key.lower() for key in response.headers}
             assert "access-control-allow-origin" not in headers, headers

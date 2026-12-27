@@ -56,7 +56,9 @@ def build_backend(settings: Settings):
     )
 
 
-def build_worker(settings: Settings, store_factory: Callable[[], Store | None] | None = None) -> BusWorker:
+def build_worker(
+    settings: Settings, store_factory: Callable[[], Store | None] | None = None
+) -> BusWorker:
     worker = BusWorker(build_backend(settings), bus=settings.bus)
     worker.store_factory = store_factory or default_store_factory
     return worker

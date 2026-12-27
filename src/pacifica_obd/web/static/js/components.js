@@ -886,7 +886,7 @@ export function typedConfirm({ title, request, module, warning, hint, onConfirm,
       h("code.mono.dialog__wire", { text: request })),
     h("p.sub", { text: hint || `Type ${module} to confirm. This tool cannot undo the change.` }),
     h("div.field", null,
-      h("label", { for: inputId, text: `Acknowledgement (module id ${module})` }),
+      h("label", { for: inputId, text: `Type ${module} to confirm` }),
       input),
     state);
   const handle = modal({ title, content, danger: true, actions: button });

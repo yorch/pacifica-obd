@@ -300,7 +300,8 @@ class Store:
                 record.get("session_id"),
                 record["ts"],
                 record.get("kind"),
-                record.get("name") or record.get("command") or record.get("code") or record.get("did"),
+                record.get("name") or record.get("command") or record.get("code")
+                or record.get("did"),
                 detail,
             ),
         )
@@ -338,7 +339,9 @@ class Store:
                 return []
 
     # -- sessions ----------------------------------------------------------
-    def start_session(self, command: str, args: dict | None = None, port: str | None = None) -> int | None:
+    def start_session(
+        self, command: str, args: dict | None = None, port: str | None = None
+    ) -> int | None:
         session_id = self._execute(
             "INSERT INTO sessions (started_at, command, args, port) VALUES (?, ?, ?, ?)",
             (_now(), command, json.dumps(args or {}, default=str), _text(port)),
@@ -349,10 +352,13 @@ class Store:
         )
         return session_id
 
-    def finish_session(self, session_id: int | None, status: str = "ok", vin: str | None = None) -> None:
+    def finish_session(
+        self, session_id: int | None, status: str = "ok", vin: str | None = None
+    ) -> None:
         if session_id is not None:
             self._execute(
-                "UPDATE sessions SET ended_at = ?, status = ?, vin = COALESCE(?, vin) WHERE id = ?",
+                "UPDATE sessions SET ended_at = ?, status = ?, "
+                "vin = COALESCE(?, vin) WHERE id = ?",
                 (_now(), status, vin, session_id),
             )
         self._append_log({"kind": "result", "session_id": session_id, "status": status, "vin": vin})
@@ -383,7 +389,8 @@ class Store:
             return
         now = _now()
         self._execute(
-            """INSERT INTO vehicles (vin, make, model, year, profile_id, powertrain, nickname, first_seen, last_seen)
+            """INSERT INTO vehicles (vin, make, model, year, profile_id, powertrain, nickname, """
+            """first_seen, last_seen)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(vin) DO UPDATE SET last_seen = excluded.last_seen,
                    make = COALESCE(excluded.make, vehicles.make),
@@ -399,7 +406,8 @@ class Store:
 
     def add_module(self, session_id: int | None, vin: str | None, bus: str, module: dict) -> None:
         self._execute(
-            """INSERT INTO modules (session_id, ts, vin, bus, request_id, response_id, kind, vin_read, part_number)
+            """INSERT INTO modules (session_id, ts, vin, bus, request_id, response_id, kind, """
+            """vin_read, part_number)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (session_id, _now(), vin, bus, module.get("request_id"), module.get("response_id"),
              module.get("kind"), module.get("vin"), module.get("part_number")),
@@ -462,9 +470,11 @@ class Store:
                     did: str, name: str | None, value_hex: str | None, value_ascii: str | None,
                     status: str, raw: str | None = None, category: str | None = None) -> None:
         self._execute(
-            """INSERT INTO readings (session_id, ts, vin, bus, module, did, name, value_hex, value_ascii, status, raw, category)
+            """INSERT INTO readings (session_id, ts, vin, bus, module, did, name, value_hex, """
+            """value_ascii, status, raw, category)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (session_id, _now(), vin, bus, module, did, name, value_hex, value_ascii, status, raw, category),
+            (session_id, _now(), vin, bus, module, did, name, value_hex, value_ascii, status,
+             raw, category),
         )
         self._append_log({"kind": "reading", "session_id": session_id, "bus": bus, "module": module,
                           "did": did, "name": name, "hex": value_hex, "ascii": value_ascii,
@@ -643,7 +653,9 @@ class Store:
             "vin": vin,
             "dtcs": self._query("SELECT * FROM dtcs WHERE vin = ? ORDER BY ts DESC", (vin,)),
             "modules": self._query("SELECT * FROM modules WHERE vin = ? ORDER BY ts DESC", (vin,)),
-            "readings": self._query("SELECT * FROM readings WHERE vin = ? ORDER BY ts DESC", (vin,)),
+            "readings": self._query(
+                "SELECT * FROM readings WHERE vin = ? ORDER BY ts DESC", (vin,)
+            ),
             "samples": self._query("SELECT * FROM samples WHERE vin = ? ORDER BY ts DESC", (vin,)),
         }
 

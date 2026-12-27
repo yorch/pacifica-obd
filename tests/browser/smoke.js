@@ -104,6 +104,15 @@ async function linksOnlyPrefill(browser) {
   await page.context().close();
 }
 
+async function raw(page) {
+  await page.open("/raw");
+  await page.locator("#raw-command").fill("22F190");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  const reply = page.locator(".code-block").first();
+  await reply.waitFor();
+  check(/62 ?F1 ?90/i.test(await reply.innerText()), "the raw console sends and shows the reply");
+}
+
 async function dashboard(page) {
   await page.open("/");
   check(/demo/i.test(await page.locator("#banner-host, .banner--demo").first().innerText()),
@@ -247,7 +256,7 @@ async function focus(browser) {
   try {
     const page = await newPage(browser);
     await step("links", () => linksOnlyPrefill(browser));
-    for (const [name, run] of Object.entries({ dashboard, modules, live, reports, assistant, wrongVin })) {
+    for (const [name, run] of Object.entries({ dashboard, raw, modules, live, reports, assistant, wrongVin })) {
       await step(name, () => run(page));
     }
     check(!page.problems.length, `no console errors while using it ${page.problems.join("; ")}`);

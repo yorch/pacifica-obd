@@ -371,7 +371,7 @@ def test_a_cut_off_answer_says_so():
     for response, reason, truncated in cases:
         app = _start(lambda request, response=response: response)
 
-        async def body(client):
+        async def body(client, reason=reason, truncated=truncated):
             _meta, done, _answer, _events = await ask(client, message="hi")
             assert (done["finish_reason"], done["truncated"]) == (reason, truncated), done
 

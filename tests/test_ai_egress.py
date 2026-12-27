@@ -104,7 +104,7 @@ def test_assistant_text_and_tool_metadata_are_scrubbed_before_replay():
         return [event async for event in engine.stream(messages=[
             Message(role="user", content="go")])]
 
-    events = asyncio.run(drain())
+    asyncio.run(drain())
     assert len(seen) == 2, "the tool round should have produced a second request"
     replay = repr(seen[1])
     assert ODD_KEY not in replay, replay[:400]

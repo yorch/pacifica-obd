@@ -117,7 +117,8 @@ def find_secrets(algorithm: AlgorithmFamily, pairs: Iterable[tuple[int, int]],
     matches: list[int] = []
     for secret in range(span):
         if all(
-            type(algorithm(seed, secret)) is int and (algorithm(seed, secret) & mask) == (key & mask)
+            type(algorithm(seed, secret)) is int
+            and (algorithm(seed, secret) & mask) == (key & mask)
             for seed, key in observations
         ):
             matches.append(secret)

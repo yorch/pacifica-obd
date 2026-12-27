@@ -536,7 +536,7 @@ def test_a_person_reviews_the_key_and_one_seed_is_used():
             process = _spawn("write-did", "--module", "742", "--did", "F1A0", "--data", "01",
                              "--confirm", "--unlock", "--provider", _provider(), "--port", port,
                              stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            _wait_for(lambda: "2701" in module.received)
+            _wait_for(lambda module=module: "2701" in module.received)
             time.sleep(5.5 if sent else 0.5)  # longer than the 5 s session timeout
             assert not faults(module, "2702"), "the key went out before it was confirmed"
             os.write(master, answer)

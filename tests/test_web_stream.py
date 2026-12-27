@@ -64,8 +64,9 @@ def test_sse_watch_lifecycle():
     server, thread, base = start_server(app)
     try:
         with httpx.Client(timeout=15, headers={"X-Pacifica-Request": "1"}) as client:
-            started = client.post(f"{base}/api/live/watch/start",
-                                  json={"source": "pid", "values": ["RPM", "SPEED"], "interval_ms": 100})
+            started = client.post(
+                f"{base}/api/live/watch/start",
+                json={"source": "pid", "values": ["RPM", "SPEED"], "interval_ms": 100})
             assert started.status_code == 200, started.text
             stream_id = started.json()["stream_id"]
 

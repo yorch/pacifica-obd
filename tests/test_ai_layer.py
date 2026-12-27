@@ -171,7 +171,8 @@ def test_context_pack_first_is_one_call_with_no_tools():
 
 def test_the_model_cannot_expand_its_authority():
     """A model asking for a write tool gets the unknown-tool error, not a write."""
-    provider = ScriptedProvider([[ToolCall(id="c1", name="write_did", args={}), Done(reason="tool_calls", tool_calls=())]])
+    provider = ScriptedProvider([[ToolCall(id="c1", name="write_did", args={}),
+                                  Done(reason="tool_calls", tool_calls=())]])
     backend = StubBackend()
     config = ai_config.AIConfig(provider="fake", model="fake-1")
     engine = ChatEngine(provider, config=config, backend=backend, tools_enabled=True)

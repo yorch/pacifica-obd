@@ -96,7 +96,7 @@ def test_schema_reports_an_unverified_did_map_with_a_source():
         assert payload["notes"], "the schema must explain the missing DIDs"
         return payload
 
-    payload = run(with_client(app, body))
+    run(with_client(app, body))
     print("    schema: unverified map, verified identification block, preset shape")
 
 
@@ -332,7 +332,8 @@ def test_a_battery_read_never_sends_a_write_service():
     functional = [c for c in commands if not c.startswith(("AT", "ST"))]
     # No 0x2E write, no 0x31 routine, no 0x27 security access, no clear.
     for command in functional:
-        assert command[:2] not in ("2E", "31", "27", "14", "04"), f"a write service was sent: {command}"
+        assert command[:2] not in ("2E", "31", "27", "14", "04"), (
+            f"a write service was sent: {command}")
         assert command.startswith("22") or command.startswith("10"), command
     assert any(c.startswith("22") for c in functional), "no 0x22 read was sent"
     # No manual flow control on the read path either.

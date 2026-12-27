@@ -75,7 +75,8 @@ MAX_CELLS = 96
 _ALFA = "~/temp/alfa-obd/analysis/alfaobd.db.joined (Param_names/Units, no DID column)"
 _DATASET = "src/pacifica_obd/data/pacifica.json (name+unit only, no DID)"
 _ID_SRC = "docs/fca-modules.md §4.1; ~/temp/alfa-obd/findings/09-real-vehicle-session.md"
-_ID_UNCONFIRMED = (_ID_SRC + " (candidate ISO F1xx identification DID; NOT confirmed on this vehicle — "
+_ID_UNCONFIRMED = (_ID_SRC + " (candidate ISO F1xx identification DID; "
+                   "NOT confirmed on this vehicle — "
                    "findings/09 records standard F180–F19E mostly returning NRC 31)")
 
 DID_MAP = {
@@ -94,7 +95,8 @@ DID_MAP = {
         "verified": False,
         "scale_default": 0.1,
         "dataset_name": "Battery Voltage (cell sum)",
-        "source": f"{_ALFA}; device 265 BPCM ('Battery Voltage (cell sum)' + 'High Voltage Sensor (Pack)')",
+        "source": f"{_ALFA}; device 265 BPCM ('Battery Voltage (cell sum)' "
+                  "+ 'High Voltage Sensor (Pack)')",
     },
     "soc": {
         "name": "State of Charge",
@@ -131,14 +133,16 @@ DID_MAP = {
 # standard ISO F186–F191 block is offered but *not* confirmed on this vehicle.
 IDENTIFICATION_DIDS = [
     {"did": "F100", "name": "CUSW architecture id", "verified": True, "source": _ID_SRC},
-    {"did": "F110", "name": "Atlantis architecture id (offsets unverified)", "verified": False, "source": _ID_SRC},
+    {"did": "F110", "name": "Atlantis architecture id (offsets unverified)", "verified": False,
+     "source": _ID_SRC},
     {"did": "F154", "name": "Supplier identifier", "verified": True, "source": _ID_SRC},
     {"did": "F155", "name": "Supplier identifier (alternate)", "verified": True, "source": _ID_SRC},
     {"did": "F18C", "name": "ECU serial number", "verified": True, "source": _ID_SRC},
     {"did": "F190", "name": "VIN", "verified": True, "source": _ID_SRC},
     {"did": "F122", "name": "Software part number", "verified": True, "source": _ID_SRC},
     {"did": "F132", "name": "ECU part number", "verified": True, "source": _ID_SRC},
-    {"did": "F186", "name": "Active diagnostic session", "verified": False, "source": _ID_UNCONFIRMED},
+    {"did": "F186", "name": "Active diagnostic session", "verified": False,
+     "source": _ID_UNCONFIRMED},
     {"did": "F187", "name": "Spare part number", "verified": False, "source": _ID_UNCONFIRMED},
     {"did": "F188", "name": "ECU software number", "verified": False, "source": _ID_UNCONFIRMED},
     {"did": "F189", "name": "ECU software version", "verified": False, "source": _ID_UNCONFIRMED},
@@ -151,9 +155,12 @@ IDENTIFICATION_DIDS = [
 GUIDED_ROUTINES = [
     {"name": "HV Battery Balance Test", "rid": None, "verified": False, "source": _ALFA},
     {"name": "HV Battery Isolation Test", "rid": None, "verified": False, "source": _ALFA},
-    {"name": "High Voltage Battery Negative Contactor Test", "rid": None, "verified": False, "source": _ALFA},
-    {"name": "High Voltage Battery Positive Contactor Test", "rid": None, "verified": False, "source": _ALFA},
-    {"name": "High Voltage Battery Precharge Contactor Test", "rid": None, "verified": False, "source": _ALFA},
+    {"name": "High Voltage Battery Negative Contactor Test", "rid": None, "verified": False,
+     "source": _ALFA},
+    {"name": "High Voltage Battery Positive Contactor Test", "rid": None, "verified": False,
+     "source": _ALFA},
+    {"name": "High Voltage Battery Precharge Contactor Test", "rid": None, "verified": False,
+     "source": _ALFA},
 ]
 
 # A synthetic fixture honoured only by the ``--demo`` adapter. It is *not* a
@@ -332,8 +339,8 @@ def _verdict(imbalance_mv: float | None, *, complete: bool = True,
     if spread <= 120:
         return band("imbalanced", f"A {spread:.0f} mV spread — a real imbalance. Note the weakest "
                                   f"cell and re-check at rest.")
-    return band("severe", (f"A {spread:.0f} mV spread — severe. Re-check at rest and do not treat this "
-                           "as a diagnosis; a dealer pack test is the authority."))
+    return band("severe", (f"A {spread:.0f} mV spread — severe. Re-check at rest and do not "
+                           "treat this as a diagnosis; a dealer pack test is the authority."))
 
 
 def _decode_cells(record: dict, preset: dict) -> dict:
@@ -506,9 +513,12 @@ def _schema(request: Request) -> dict:
         "demo_preset": demo_preset,
         "dataset_reference": _reference_fields(),
         "notes": [
-            "No pack DID was recovered from the analysis database: the BPCM/HCP rows carry names and units only, no DID/hex column.",
-            "The identification block (F1xx) is the only confirmed-readable DID set; it is not pack data.",
-            "Unverified DIDs may read nothing on a real vehicle — confirm one column against the Raw console (22 <DID>) before trusting the chart.",
+            "No pack DID was recovered from the analysis database: the BPCM/HCP rows carry "
+            "names and units only, no DID/hex column.",
+            "The identification block (F1xx) is the only confirmed-readable DID set; "
+            "it is not pack data.",
+            "Unverified DIDs may read nothing on a real vehicle — confirm one column against "
+            "the Raw console (22 <DID>) before trusting the chart.",
         ],
     }
 

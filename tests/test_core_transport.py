@@ -176,6 +176,35 @@ def test_padded_text_is_still_text():
     assert uds.ascii_payload("62F190" + FAKE_VIN.encode().hex() + "0000", "62F190") == FAKE_VIN
 
 
+def test_ctrl_c_during_a_write_is_not_an_error_and_unplugging_is():
+    import errno
+    import termios
+
+    from pacifica_obd.elm import Elm327, Elm327Error
+
+    class Port:
+        def __init__(self, *failures):
+            self.failures, self.written = list(failures), []
+
+        def write(self, data):
+            self.written.append(data)
+
+        def flush(self):
+            if self.failures:
+                raise termios.error(self.failures.pop(0), "from tcdrain")
+
+    elm = Elm327.__new__(Elm327)
+    elm.ser = Port(errno.EINTR, errno.EINTR)
+    elm._write(b"22F190\r")
+    assert elm.ser.written == [b"22F190\r"], "an interrupted wait must not send again"
+    elm.ser = Port(errno.EIO)
+    try:
+        elm._write(b"22F190\r")
+    except Elm327Error:
+        return
+    raise AssertionError("an unplugged adapter must be reported as an adapter error")
+
+
 if __name__ == "__main__":
     for name, func in sorted(globals().items()):
         if name.startswith("test_") and callable(func):

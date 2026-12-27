@@ -98,7 +98,8 @@ def code_report(dump: dict) -> dict:
                              for module in modules if module["dtc_status"] != "ok"],
         "generic_obd_read": generic.get("read"),
         "generic_obd_codes": _generic_rows(generic),
-        "note": "a total of null, or a module under modules_not_read, means unknown, not clean",
+        "note": "a total of null, or a module under modules_not_read, means unknown, not clean;"
+                " a generic_obd_read status other than ok means that list may be incomplete",
         "module_codes": sorted(rows, key=_state_rank),
     }
 

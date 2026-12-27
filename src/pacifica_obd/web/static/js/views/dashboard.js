@@ -212,13 +212,17 @@ export function render(root, ctx) {
         }
         continue;
       }
+      // Codes that did arrive are shown, but a damaged reply may have lost others.
+      if ((engine.read?.[kind] || "ok") !== "ok") {
+        unread.push(`${word} codes: the reply was damaged, so there may be more`);
+      }
       for (const dtc of codes) if (!rows.has(dtc.code)) rows.set(dtc.code, { ...dtc, state: kind });
     }
     mount(engineBody,
       rows.size ? dtcList([...rows.values()]) : null,
       !rows.size && !unread.length ? emptyState({ icon: "check-circle", title: "No engine codes",
         hint: "The engine computer answered and has no trouble codes." }) : null,
-      unread.length ? h("p.sub", { text: `Could not be read. ${unread.join("; ")}.` }) : null,
+      unread.length ? h("p.sub", { text: `Not fully read. ${unread.join("; ")}.` }) : null,
       engine.stored?.length ? freezeBlock() : null);
   }
 

@@ -310,7 +310,9 @@ async def session_detail(request: Request, session_id: int):
     return data
 
 
-@router.get("/db/vehicles/{vin}/summary", summary="Everything stored for a VIN (parity with `show`)")
+@router.get(
+    "/db/vehicles/{vin}/summary", summary="Everything stored for a VIN (parity with `show`)"
+)
 async def vehicle_summary(request: Request, vin: str):
     return await asyncio.to_thread(_vehicle_summary, vin)
 

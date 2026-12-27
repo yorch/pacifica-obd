@@ -16,10 +16,21 @@ addressed.
 
 from __future__ import annotations
 
+import errno
 import re
 import time
 
 import serial
+
+try:
+    from termios import error as _TermiosError
+except ImportError:  # Windows
+    class _TermiosError(Exception):
+        """Never raised: there is no termios here."""
+
+#: What a port that fails or is unplugged can raise. pyserial lets ``termios.error``
+#: through from flush and reset, and that is not an OSError.
+_PORT_ERRORS = (serial.SerialException, OSError, _TermiosError)
 
 #: Absolute limit on one reply: a full 4095-byte ISO-TP message is ~600 frames.
 MAX_REPLY_S = 15.0
@@ -62,7 +73,7 @@ class Elm327:
         self.last_complete = True
         try:
             self.ser = serial.Serial(port, baudrate=baudrate, timeout=0.1, write_timeout=2.0)
-        except (serial.SerialException, ValueError, OSError) as exc:  # noqa: TRY003
+        except (*_PORT_ERRORS, ValueError) as exc:  # noqa: TRY003
             raise Elm327Error(f"cannot open {port}: {exc}") from exc
         if init:
             try:
@@ -85,11 +96,20 @@ class Elm327:
             # Some other serial device: every later read would look like a silent car.
             raise Elm327Error(f"no ELM327 adapter answered on {self.port}")
 
+    def _drain(self) -> None:
+        """Wait until the bytes left the port; a signal (Ctrl-C) only restarts the wait."""
+        while True:
+            try:
+                return self.ser.flush()
+            except _TermiosError as exc:
+                if exc.args[:1] != (errno.EINTR,):
+                    raise
+
     def _write(self, data: bytes) -> None:
         try:
             self.ser.write(data)
-            self.ser.flush()
-        except (serial.SerialException, OSError) as exc:
+            self._drain()
+        except _PORT_ERRORS as exc:
             raise Elm327Error(f"serial write failed: {exc}") from exc
 
     def _read(self) -> bytes:
@@ -97,7 +117,7 @@ class Elm327:
             # Not read(256): that waits out the port timeout after every short reply,
             # 0.1 s on each of a scan's ~2,000 commands.
             return self.ser.read(self.ser.in_waiting or 1)
-        except (serial.SerialException, OSError) as exc:
+        except _PORT_ERRORS as exc:
             raise Elm327Error(f"serial read failed: {exc}") from exc
 
     def _drain_to_prompt(self, limit: float) -> bytes | None:
@@ -140,7 +160,7 @@ class Elm327:
             raise ValueError(f"not a single adapter command: {command!r}")
         try:
             self.ser.reset_input_buffer()
-        except (serial.SerialException, OSError) as exc:
+        except _PORT_ERRORS as exc:
             raise Elm327Error(f"serial write failed: {exc}") from exc
         self._write((command + "\r").encode("ascii"))
 
