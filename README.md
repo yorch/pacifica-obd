@@ -138,6 +138,7 @@ uv sync --extra web
 uv run ruff check
 uv run python tests/run_all.py          # every tests/test_*.py, in parallel
 node tests/browser/smoke.js             # web UI in a real browser (needs playwright)
+node tests/browser/guards.js            # expert screens: nothing stale is ever sent
 ```
 
 ## Layout

@@ -9,11 +9,14 @@
 import { h, clear, mount, on } from "../dom.js";
 import { api } from "../api.js";
 import {
-  card, kpi, emptyState, errorState, toast, banner, field, checkbox, loadingState,
+  card, kpi, emptyState, errorState, toast, banner, field, select, checkbox, loadingState,
   verdict, tonePill, dataTable, progressBar, readPill,
 } from "../components.js";
 import { escapeControls, numberText, readText, timeOf } from "../format.js";
 import { createTask, scanFraction } from "../jobs.js";
+import { blockedByScan } from "../scans.js";
+import { parseId } from "../target.js";
+import { busOptions, loadModuleMap } from "../vehicle.js";
 
 export function render(root, ctx) {
   const state = { schema: null, preset: null, snapshot: null, busy: false, readAt: null,
@@ -204,6 +207,16 @@ export function render(root, ctx) {
     const module = state.preset?.module || state.schema?.module?.bpcm || "7E7";
     const moduleField = field({ id: "batt-sweep-module", label: "Module (request ID)", mono: true,
       value: module });
+    const busField = select({ id: "batt-sweep-bus", label: "Network",
+      value: state.schema?.module?.bus || "can-c", options: busOptions() });
+    // An id asked on the wrong network reaches nothing and looks like a silent module.
+    on(moduleField.querySelector("input"), "change", async (event) => {
+      const id = parseId(event.target.value);
+      const map = await loadModuleMap().catch(() => null);
+      const known = Object.entries(map?.bundled || {})
+        .filter(([, rows]) => rows.some((row) => row.request === id)).map(([bus]) => bus);
+      if (known.length === 1) busField.querySelector("select").value = known[0];
+    });
     const startField = field({ id: "batt-sweep-start", label: "First DID", mono: true,
       value: "F200" });
     const endField = field({ id: "batt-sweep-end", label: "Last DID", mono: true, value: "F2FF" });
@@ -212,7 +225,7 @@ export function render(root, ctx) {
     const timeoutField = field({ id: "batt-sweep-timeout", label: "Timeout (ms)", mono: true,
       type: "number", value: "100" });
     sweepUseButton = h("button.btn", { type: "button", text: "Fill the form with the best guesses",
-      disabled: !(state.sweep?.preset?.available), onClick: () => applyProposedPreset() });
+      disabled: !canUse(), onClick: () => applyProposedPreset() });
     sweepRunButton = h("button.btn", { type: "button", text: "Search", onClick: () => discover() });
     sweepCancelButton = h("button.btn.btn--danger", { type: "button", id: "batt-sweep-cancel",
       text: "Cancel",
@@ -225,11 +238,18 @@ export function render(root, ctx) {
         h("p.sub", { text: "Asks one module for every identifier in a range and guesses what each "
           + "reply "
           + "is. It only reads (10 03, then 22 <DID>); replies it cannot recognise stay unknown." }),
-        h("div.row", null, moduleField, startField, endField, stepField, timeoutField),
+        h("div.row", null, moduleField, busField, startField, endField, stepField, timeoutField),
         h("div.row", null, sweepRunButton, sweepCancelButton),
         sweepProgressBox, sweepResults),
     }));
     renderSweepResults();
+  }
+
+  // The battery read only asks on its own network, so guesses from another are no use to it.
+  function canUse() {
+    const sweep = state.sweep;
+    return Boolean(sweep?.preset?.available
+      && sweep.bus === (state.schema?.module?.bus || "can-c"));
   }
 
   function didValue(id, fallback) {
@@ -238,7 +258,7 @@ export function render(root, ctx) {
   }
 
   async function discover() {
-    if (sweepTask.running) return;
+    if (sweepTask.running || blockedByScan()) return;
     sweepTask.begin();
     sweepUseButton.disabled = true;
     sweepRunButton.disabled = true;
@@ -249,7 +269,7 @@ export function render(root, ctx) {
     try {
       const sweep = await sweepTask.step("battery-sweep", () => api.batterySweep({
         module: didValue("batt-sweep-module", state.preset?.module || "7E7"),
-        bus: state.schema?.module?.bus || "can-c",
+        bus: didValue("batt-sweep-bus", "can-c"),
         start: didValue("batt-sweep-start", "F200").toUpperCase().replace(/^0X/, ""),
         end: didValue("batt-sweep-end", "F2FF").toUpperCase().replace(/^0X/, ""),
         step: Number(didValue("batt-sweep-step", "1")),
@@ -265,7 +285,7 @@ export function render(root, ctx) {
       sweepProgressBox.hidden = true;
       sweepRunButton.disabled = false;
       sweepCancelButton.disabled = true;
-      sweepUseButton.disabled = !(state.sweep?.preset?.available);
+      sweepUseButton.disabled = !canUse();
     }
   }
 
@@ -273,7 +293,7 @@ export function render(root, ctx) {
     clear(sweepResults);
     const sweep = state.sweep;
     if (!sweepUseButton) return;
-    sweepUseButton.disabled = !(sweep?.preset?.available);
+    sweepUseButton.disabled = !canUse();
     if (!sweep) {
       sweepResults.appendChild(h("p.sub", { text: "Not searched yet." }));
       return;
@@ -306,7 +326,7 @@ export function render(root, ctx) {
     for (const entry of sweep.dids || []) {
       const kind = entry.verdict && entry.verdict.kind !== "unknown"
         ? entry.verdict.kind
-        : (entry.status === "ok" ? "unclassified" : "no response");
+        : ({ ok: "unclassified", negative: "refused" }[entry.status] || "no response");
       if (!groups.has(kind)) groups.set(kind, []);
       groups.get(kind).push(entry);
     }
@@ -349,20 +369,38 @@ export function render(root, ctx) {
   function applyProposedPreset() {
     const preset = state.sweep?.preset?.preset;
     if (!preset) { toast("There is no good guess to use", "warn"); return; }
+    const module = state.sweep.module;
+    const before = document.getElementById("batt-module")?.value.trim().toUpperCase();
     const set = (id, value) => {
       const node = document.getElementById(id);
       if (node && value !== null && value !== undefined) node.value = String(value);
     };
-    set("batt-cells-did", preset.cells_did || "");
-    set("batt-count", preset.count || 0);
-    set("batt-scale", preset.scale ?? 1);
-    set("batt-pack-did", preset.pack_voltage_did || "");
-    set("batt-pack-scale", preset.pack_voltage_scale ?? 0.1);
-    set("batt-soc-did", preset.soc_did || "");
-    set("batt-soc-scale", preset.soc_scale ?? 0.5);
-    set("batt-temp-did", preset.temp_did || "");
-    set("batt-temp-scale", preset.temp_scale ?? 1);
-    state.preset = { ...state.preset, ...preset };
+    // A value the search did not find keeps the address the user has. It is not a
+    // reason to erase one that works.
+    const kept = [];
+    const use = (did, name, id, others) => {
+      if (!did) {
+        if (document.getElementById(id)?.value) kept.push(name);
+        return;
+      }
+      set(id, did);
+      for (const [other, value] of others) set(other, value);
+    };
+    use(preset.cells_did, "cell voltages", "batt-cells-did",
+      [["batt-count", preset.count], ["batt-scale", preset.scale]]);
+    use(preset.pack_voltage_did, "pack voltage", "batt-pack-did",
+      [["batt-pack-scale", preset.pack_voltage_scale]]);
+    use(preset.soc_did, "charge level", "batt-soc-did", [["batt-soc-scale", preset.soc_scale],
+      ["batt-soc-module", module]]);
+    use(preset.temp_did, "temperature", "batt-temp-did", [["batt-temp-scale", preset.temp_scale]]);
+    // An address only means something in the module it was found in.
+    const moved = module !== before
+      && (preset.cells_did || preset.pack_voltage_did || preset.temp_did);
+    if (moved) set("batt-module", module);
+    if (kept.length) {
+      toast(`Not found, so left as it was: ${kept.join(", ")}.${moved
+        ? ` The battery module is now ${module}, so check these.` : ""}`, moved ? "warn" : "info");
+    }
     const ambiguous = Object.values(state.sweep.preset.confidence || {}).includes("ambiguous");
     toast(ambiguous
       ? "Form filled. Some guesses have more than one candidate, so confirm them first"
