@@ -37,6 +37,10 @@ class Elm327Error(RuntimeError):
     pass
 
 
+class OutcomeUnknown(Elm327Error):
+    """The adapter was lost during a state-changing request: it may have been carried out."""
+
+
 def _still_pending(buf: bytes) -> bool:
     """True if the last complete line received is a ``7F <service> 78`` reply."""
     text = buf.decode("ascii", errors="replace").upper().replace("\n", "\r")

@@ -50,6 +50,10 @@ class BusBusy(RuntimeError):
     """Another job owns the adapter (HTTP 409 ``bus_busy``)."""
 
 
+# How long after a failed database open before the next try. An open can wait 5 s for a lock.
+STORE_RETRY_S = 30.0
+
+
 class JobCancelled(RuntimeError):
     """The job was cancelled before it could start."""
 
@@ -500,7 +504,8 @@ class BusWorker:
         self.bus = bus
         self.store_factory = store_factory
         self._store = None
-        self._store_ready = False
+        self._store_lock = threading.Lock()
+        self._store_retry_at = 0.0
         self._wake = threading.Condition()
         self._pending: deque[Job] = deque()
         self._jobs: dict[str, Job] = {}
@@ -582,14 +587,22 @@ class BusWorker:
             return self._jobs.get(job_id)
 
     def store(self):
-        """The writable store for recording (opened once, on the worker thread)."""
-        if not self._store_ready:
-            self._store_ready = True
+        """The persistence store, or None. Opened on first use.
+
+        A failed open is tried again, at most every ``STORE_RETRY_S``: a database that is
+        locked for a moment must not switch recording off until the next restart.
+        """
+        with self._store_lock:
+            if getattr(self._store, "available", False) or time.monotonic() < self._store_retry_at:
+                return self._store
+            self._store_retry_at = time.monotonic() + STORE_RETRY_S
             try:
-                self._store = self.store_factory() if self.store_factory else None
+                store = self.store_factory() if self.store_factory else None
             except Exception:  # noqa: BLE001 - persistence never breaks a job
-                self._store = None
-        return self._store
+                store = None
+            # An unavailable store still writes the event log, so None does not replace it.
+            self._store = store if store is not None else self._store
+            return self._store
 
     @property
     def active(self) -> Job | None:
@@ -1029,7 +1042,8 @@ class FakeOBD:
             "INTAKE_TEMP": _FakeQuantity(round(25 + 2 * math.sin(phase / 8), 1), "degC"),
             "MAF": _FakeQuantity(round(3.4 + 0.9 * math.sin(phase), 2), "g/s"),
             "FUEL_LEVEL": _FakeQuantity(62.0, "percent"),
-            "CONTROL_MODULE_VOLTAGE": _FakeQuantity(round(14.1 + 0.12 * math.sin(phase / 2), 2), "V"),
+            "CONTROL_MODULE_VOLTAGE": _FakeQuantity(
+                round(14.1 + 0.12 * math.sin(phase / 2), 2), "V"),
             "ELM_VOLTAGE": _FakeQuantity(12.4, "V"),
             "ELM_VERSION": "STN1170 v4.3.2",
             "VIN": self.vin,

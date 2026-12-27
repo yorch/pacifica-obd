@@ -47,7 +47,7 @@ from pacifica_obd.diag_session import (
     confirm_unlock,
     prepare_unlock,
 )
-from pacifica_obd.elm import Elm327Error
+from pacifica_obd.elm import Elm327Error, OutcomeUnknown
 from pacifica_obd.profiles import looks_like_vin, normalize_vin, year_from_vin
 from pacifica_obd.report import check_formats, write_dump
 from pacifica_obd.security import SecurityLeaseStore
@@ -284,7 +284,7 @@ def _can_id(text) -> int:
     try:
         value = int(str(text), 16)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"not a hex CAN ID: {text!r}")
+        raise argparse.ArgumentTypeError(f"not a hex CAN ID: {text!r}") from None
     if not 0 <= value <= 0x7FF:
         raise argparse.ArgumentTypeError(f"CAN ID out of 11-bit range: {text!r}")
     return value
@@ -308,7 +308,7 @@ def _integer(text, low: int, high: int | None, what: str) -> int:
     try:
         value = int(str(text))
     except ValueError:
-        raise argparse.ArgumentTypeError(f"not an integer: {text!r}")
+        raise argparse.ArgumentTypeError(f"not an integer: {text!r}") from None
     if value < low or (high is not None and value > high):
         raise argparse.ArgumentTypeError(what)
     return value
@@ -336,7 +336,7 @@ def _number(text) -> int:
     try:
         number = int(value, 16) if value.startswith("0x") else int(value)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"not a number: {text!r}")
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
     if number < 0:
         raise argparse.ArgumentTypeError("must not be negative")
     return number
@@ -353,7 +353,7 @@ def _positive_interval(text) -> float:
     try:
         value = float(str(text))
     except ValueError:
-        raise argparse.ArgumentTypeError(f"not a number: {text!r}")
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
     if not 0 < value < float("inf"):
         raise argparse.ArgumentTypeError("must be a finite positive number")
     return value
@@ -379,7 +379,7 @@ def _checked(check):
         try:
             return check(text)
         except ValueError as exc:
-            raise argparse.ArgumentTypeError(str(exc))
+            raise argparse.ArgumentTypeError(str(exc)) from None
     return parse
 
 
@@ -447,11 +447,15 @@ def _render_codes(codes: dict, kind: str, label: str) -> None:
     if items is None:
         console.print(f"[yellow]{label}: not read ({_NOT_READ_TEXT.get(status, status)})"
                       "[/yellow]")
-    elif not items:
+        return
+    if not items:
         console.print(f"[green]{label}: none[/green]")
-    else:
-        _table(label, ("Code", "Description"),
-               [(item["code"], item["description"]) for item in items])
+        return
+    _table(label, ("Code", "Description"),
+           [(item["code"], item["description"]) for item in items])
+    if status != "ok":
+        console.print(f"[yellow]{label}: not every module gave its list "
+                      f"({_NOT_READ_TEXT.get(status, status)}); there may be more.[/yellow]")
 
 
 def _render_all_codes(codes: dict) -> None:
@@ -772,7 +776,6 @@ def cmd_modules(args: argparse.Namespace) -> None:
         fail(f"--session {args.session} is refused: a scan only sends reads to a whole range "
              f"of modules ({decision.reason}).")
 
-    vins = []
     with open_elm(args) as elm, \
             _scanning(args, f"Scanning {args.bus} for modules") as (cancel, progress):
         result = capture.discover(
@@ -780,20 +783,11 @@ def cmd_modules(args: argparse.Namespace) -> None:
             probes=(args.session, *DEFAULT_PROBES[1:]), cancel=cancel, progress=progress)
         found = result["modules"]
         if args.identify:
-            wait = read_wait(args.timeout_ms)
-            for entry in found:
-                if cancel.is_set():
-                    break
-                expected = capture.open_module(elm, entry["request_id"], wait=wait)
-                for did, key in ((0xF190, "vin"), (0xF187, "part_number")):
-                    record = read_did(elm, did, wait, expect_header=expected)
-                    if record["status"] == "ok" and record.get("ascii"):
-                        entry[key] = record["ascii"]
-                vins += [entry["vin"]] if looks_like_vin(entry.get("vin")) else []
+            capture.identify_modules(elm, found, timeout_ms=args.timeout_ms, cancel=cancel)
         cancelled = cancel.is_set()
 
     args.discovered_powertrain = result["powertrain"]
-    _settle_vin(args, vins[0] if vins else None)
+    _settle_vin(args, next((entry["vin"] for entry in found if entry.get("vin")), None))
     if _store(args):
         for entry in found:
             _store(args).add_module(_session(args), _vin(args), args.bus, entry)
@@ -845,7 +839,8 @@ def cmd_dtc_all(args: argparse.Namespace) -> None:
     elif records:
         _render_module_codes(args, result)
     _finish(cancelled=result["cancelled"],
-            answered=any(record["status"] in ("ok", "negative") for record in records),
+            answered=any(record["status"] in ("ok", "negative", "not_supported")
+                         for record in records),
             # Some modules always refuse this request; that alone is a normal scan.
             complete=result["total_dtcs"] is not None)
 
@@ -1585,6 +1580,12 @@ def cmd_security(args: argparse.Namespace) -> None:
         sys.exit(EXIT_INCOMPLETE)
 
 
+def _record_write(args: argparse.Namespace, session, status: str, reason: str | None) -> None:
+    if _store(args):
+        _store(args).event(_session(args), args.command, session.request_id,
+                           {"bus": session.bus, "status": status, "reason": reason})
+
+
 def _guarded(args: argparse.Namespace, action: str, send) -> None:
     """Run one state-changing request, unlocking first in the same session if asked.
 
@@ -1605,7 +1606,12 @@ def _guarded(args: argparse.Namespace, action: str, send) -> None:
                                 f"{_outcome(unlock)}"}
         else:
             session = keeper.open(args.bus, args.module, timeout_ms=args.timeout_ms)
-            result = send(keeper, read_wait(args.timeout_ms), session.response_id)
+            try:
+                result = send(keeper, read_wait(args.timeout_ms), session.response_id)
+            except OutcomeUnknown as exc:
+                _record_write(args, session, "unknown", str(exc))
+                raise
+            _record_write(args, session, result["status"], result.get("reason"))
             result["module"] = session.request_id
     if unlock:
         result["unlock"] = unlock
@@ -1699,7 +1705,8 @@ def _add_range(parser, module_help: str | None = None) -> None:
     if module_help:
         parser.add_argument("--module", type=_can_id, metavar="ID", help=module_help)
     parser.add_argument("--start", type=_can_id, default=0x700, metavar="ID",
-                        help="first request ID, hex (default 700)")
+                        help="first request ID, hex (default 700; the default range also tries "
+                             "the known modules outside it, such as 620)")
     parser.add_argument("--end", type=_can_id, default=0x7FF, metavar="ID",
                         help="last request ID, hex (default 7FF)")
 

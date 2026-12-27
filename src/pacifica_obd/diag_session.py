@@ -54,6 +54,15 @@ _BUS_BY_PRESET = {str(preset): bus for bus, preset in BUS_PROTOCOL.items()}
 _HEX = re.compile(r"[0-9A-F]{2,}")
 
 
+def _silent(lines) -> bool:
+    """True for no reply at all. ``CAN ERROR`` and the like mean it was not delivered."""
+    return all(line.strip().upper() in ("", "NO DATA") for line in lines or [])
+
+
+def _stopped(cancel) -> bool:
+    return cancel is not None and cancel.is_set()
+
+
 class SessionLapsed(AdapterError):
     """The session a held seed belongs to has ended; nothing was sent."""
 
@@ -66,6 +75,7 @@ class _Active:
     last: float
     hold_until: float | None = None
     unlocked_level: int | None = None
+    unlock_until: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -139,7 +149,7 @@ class SessionKeeper:
             return
         if uds and uds.startswith("7F") and uds[4:6] in ("7E", "7F"):
             self._active = None  # "not supported in this session": it already ended
-        elif uds or command == "3E80":
+        elif uds or (command == "3E80" and _silent(lines)):
             active.last = self._clock()
 
     # -- sessions --------------------------------------------------------------
@@ -148,6 +158,11 @@ class SessionKeeper:
         if active is None or (active.bus, active.request_id) != (bus, request_id):
             return None
         if self._clock() - active.last >= S3_TIMEOUT_S - S3_MARGIN_S:
+            self._active = None
+            return None
+        if active.unlocked_level is not None and self._clock() >= active.unlock_until:
+            # Other traffic can keep the session itself alive for ever. Not reusing it
+            # makes the next access send 10 03, which locks the module again.
             self._active = None
             return None
         return active
@@ -205,6 +220,7 @@ class SessionKeeper:
         with self._lock:
             if self._active is not None:
                 self._active.unlocked_level = int(level)
+                self._active.unlock_until = self._clock() + self.hold_limit_s
 
     def close_session(self) -> None:
         """Forget the session and stop keeping it alive (it then lapses by itself)."""
@@ -213,10 +229,13 @@ class SessionKeeper:
 
     # -- keeping it alive --------------------------------------------------------
     def hold(self, limit_s: float | None = None) -> None:
-        """Keep the current session alive through :meth:`tick`, for a limited time."""
+        """Keep the current session alive through :meth:`tick`, for a limited time.
+
+        An unlock ends at the same moment, even if other requests keep the session open.
+        """
         with self._lock:
             if self._active is not None:
-                self._active.hold_until = self._clock() + (
+                self._active.hold_until = self._active.unlock_until = self._clock() + (
                     self.hold_limit_s if limit_s is None else limit_s)
 
     def hold_remaining(self) -> float:
@@ -279,15 +298,21 @@ class SessionKeeper:
 # held-seed unlock: one seed, reviewed, then the key against that same seed
 # --------------------------------------------------------------------------- #
 def prepare_unlock(keeper: SessionKeeper, leases: SecurityLeaseStore, *, bus: str, module,
-                   level: int, provider, generation: str = "", timeout_ms: int = 100) -> dict:
+                   level: int, provider, generation: str = "", timeout_ms: int = 100,
+                   cancel=None) -> dict:
     """Read **one** seed, compute the key and hold both for review. Sends no key.
 
     ``status`` is ``preview`` (``token``, ``seed``, ``key`` and ``request`` are set),
     ``already_unlocked``, or why there is no key to send. The session is then kept
     alive by :meth:`SessionKeeper.tick`; pass ``token`` to :func:`confirm_unlock`.
+    ``cancel`` set before the seed was asked for gives ``cancelled``.
     """
     epoch = leases.reserve(module, level, bus)
     session = keeper.open(bus, module, timeout_ms=timeout_ms)
+    if _stopped(cancel):  # some modules count every seed request as an attempt
+        return {"module": session.request_id, "bus": bus, "level": int(level), "seed": None,
+                "key": None, "request": None, "token": None, "sent": False, "unlocked": False,
+                "status": "cancelled", "reason": "stopped before a seed was requested"}
     seed = request_seed(keeper, level, wait=read_wait(timeout_ms),
                         expect_header=session.response_id)
     result = {**seed, "module": session.request_id, "bus": bus, "key": None,
@@ -310,23 +335,27 @@ def prepare_unlock(keeper: SessionKeeper, leases: SecurityLeaseStore, *, bus: st
 
 def confirm_unlock(keeper: SessionKeeper, leases: SecurityLeaseStore, token: str, *, bus: str,
                    module, level: int, generation: str = "", timeout_ms: int = 100,
-                   strict_seed_reread: bool = False) -> dict:
+                   strict_seed_reread: bool = False, cancel=None) -> dict:
     """Send the reviewed key once, in the session that issued its seed.
 
     Never asks for a second seed unless ``strict_seed_reread`` is set, and never
     re-enters the session. ``status`` is ``unlocked``, ``rejected`` (see ``nrc``),
     ``pending``, another :mod:`pacifica_obd.uds` status, or a lease refusal
-    (``expired``, ``consumed``, ``session_lapsed``, …) with ``sent`` False.
+    (``expired``, ``consumed``, ``session_lapsed``, …) with ``sent`` False. ``cancel``
+    is checked just before the key goes out, so a Stop during the setup still counts.
     """
     def refused(status: str, reason: str) -> dict:
         return {"module": normalize_module(module), "bus": bus, "level": int(level),
                 "status": status, "reason": reason, "sent": False, "unlocked": False}
 
+    stopped = "stopped before the key was sent; nothing was sent"
     target = {"module": module, "level": level, "bus": bus, "generation": generation}
     try:
         session = keeper.open(bus, module, timeout_ms=timeout_ms, require_active=True)
     except SessionLapsed as exc:
         return refused("session_lapsed", str(exc))
+    if _stopped(cancel):
+        return refused("cancelled", stopped)
     wait = read_wait(timeout_ms)
     decision = leases.consume(
         token, **target, strict_seed_reread=strict_seed_reread,
@@ -337,6 +366,8 @@ def confirm_unlock(keeper: SessionKeeper, leases: SecurityLeaseStore, token: str
         decision = leases.authorize(token, **target)
     if not decision:
         return refused(decision.status, decision.reason)
+    if _stopped(cancel):  # the strict re-read above can take a while
+        return refused("cancelled", stopped)
     result = send_security_key(keeper, level, decision.lease.key_hex, wait=wait,
                                expect_header=session.response_id)
     if result["unlocked"]:

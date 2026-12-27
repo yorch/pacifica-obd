@@ -160,6 +160,12 @@ async function assistant(page) {
   await page.getByText("Model: fake-1").waitFor();
   const send = page.getByRole("button", { name: "Send", exact: true });
   await page.getByRole("button", { name: "Is the car all right for a trip?" }).click();
+  await page.getByRole("button", { name: "Show what will be sent" }).click();
+  const shown = page.locator("[role=dialog], dialog").filter({ hasText: "What will be sent" });
+  await shown.getByText("comes from the check you ran on the Dashboard").waitFor();
+  check((await shown.innerText()).includes("Pre-trip verdict"),
+    "the preview holds the verdict of that check");
+  await page.keyboard.press("Escape");
   const asked = page.waitForRequest(/tasks\/pretrip/);
   await send.click();
   check(Boolean((await asked).postDataJSON().checks?.readiness),

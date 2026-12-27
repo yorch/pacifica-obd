@@ -17,6 +17,10 @@
   flag is checked immediately before transmit, and the outcome is written to the
   ``events`` table with the exact bytes.
 
+A hex request names its **target** (module and bus). The adapter is aimed at it in the
+same job, right before the bytes go out, and the confirm token is bound to it: which
+module an earlier read, a scan or a raw ``ATSH`` left selected never matters.
+
 Two bypasses were closed after adversarial review (see ``tests/test_web_raw.py``):
 
 * **Framing.** ``ATCAF0`` is refused outright: with auto-formatting off the
@@ -37,8 +41,13 @@ from typing import Callable
 
 from fastapi import APIRouter, Request
 
-from pacifica_obd import raw_guard
-from pacifica_obd.adapter import AdapterError
+from pacifica_obd import pacifica_data, raw_guard
+from pacifica_obd.adapter import (
+    AdapterError,
+    address_module,
+    configure_bus,
+    reset_flow_control,
+)
 from pacifica_obd.uds import collect_frames, messages_from_frames, parse_uds_frame
 from pacifica_obd.web import audit, deps, errors, service
 from pacifica_obd.web.confirm import ConfirmError, ConfirmTokenStore
@@ -46,10 +55,12 @@ from pacifica_obd.web.schemas import RawCommandRequest, RawConfirmRequest
 
 router = APIRouter()
 
-RAW_WARNING = (
-    "The exact bytes go to the adapter and can change its state (headers, "
-    "filters, protocol framing). This tool cannot undo that."
-)
+RAW_WARNING = {
+    "hex": "The exact bytes go to the module named here and may change it. This tool cannot "
+           "undo that.",
+    "at": "The exact bytes go to the adapter and can change its state (headers, "
+          "filters, protocol framing). This tool cannot undo that.",
+}
 
 
 def _store(request: Request) -> ConfirmTokenStore:
@@ -129,11 +140,27 @@ def _parse_lines(lines) -> tuple[str | None, str | None, list[dict]]:
     return response_id, uds_hex, frames
 
 
-def _result(decision: raw_guard.Decision, lines) -> dict:
+def _target(decision: raw_guard.Decision, body: RawCommandRequest) -> dict:
+    """``{module, bus}`` a hex request goes to; both None for the adapter itself."""
+    if decision.kind != "hex":
+        return {"module": None, "bus": None}
+    if body.module in (None, ""):
+        raise errors.validation("choose the module this request goes to, such as 7E0",
+                                code="raw_target_required")
+    return {"module": "%03X" % deps.parse_can_id(body.module), "bus": body.bus}
+
+
+def _named(target: dict) -> dict:
+    row = pacifica_data.module_row(target["module"]) if target["module"] else None
+    return {**target, "module_name": (row or {}).get("name")}
+
+
+def _result(decision: raw_guard.Decision, target: dict, lines) -> dict:
     response_id, uds_hex, frames = _parse_lines(lines)
     return {
         **{key: getattr(decision, key) for key in (
             "tier", "command", "kind", "service", "reason", "note", "pointer")},
+        **_named(target),
         "lines": [str(line) for line in lines],
         "response_id": response_id,
         "uds": uds_hex,
@@ -142,40 +169,55 @@ def _result(decision: raw_guard.Decision, lines) -> dict:
     }
 
 
-def _send(adapter, decision: raw_guard.Decision, timeout_ms: int, cancel=None) -> list[str]:
-    """Send exactly the classified bytes, in automatic ISO-TP framing."""
+def _send(adapter, decision: raw_guard.Decision, target: dict, timeout_ms: int,
+          ready: Callable[[], None]) -> list[str]:
+    """Send exactly the classified bytes to the target, in automatic ISO-TP framing.
+
+    ``ready`` raises if it must not go out any more; it runs after the setup.
+    """
     if decision.kind == "hex":
+        configure_bus(adapter, target["bus"], timeout_ms)
+        reset_flow_control(adapter)
+        address_module(adapter, target["module"])
         # Framing off turns the first data byte into the PCI, so a hex "read" could
         # deliver any service; and CAN extended addressing (ATCEA) moves the first
         # data byte into the address position, which ATCAF1 does not undo. Restore
-        # framing, refuse if it is not accepted, and re-check the cancellation that
-        # may have arrived during that exchange.
+        # framing and refuse if it is not accepted.
         if not _acknowledged(adapter.cmd("ATCAF1")):
             raise AdapterError(
                 "the adapter would not restore ISO-TP automatic formatting "
                 "(ATCAF1); refusing to send a hex request"
             )
-        if cancel is not None and cancel.is_set():
-            raise AdapterError("cancelled before the request was sent")
+    ready()
     return list(adapter.cmd(decision.command, wait=service.read_wait(timeout_ms)))
 
 
-async def _transmit(request: Request, decision: raw_guard.Decision, timeout_ms: int,
-                    gate: Callable | None = None) -> dict:
-    """Send one classified command and record it. ``gate(ctx)`` is the token check."""
+async def _transmit(request: Request, decision: raw_guard.Decision, target: dict,
+                    timeout_ms: int, token: str | None = None) -> dict:
+    """Send one classified command and record it. ``token`` is the confirmation, if any."""
+    tokens = _store(request)
 
     def job(ctx):
-        args = {"command": decision.command, "tier": decision.tier}
+        args = {"command": decision.command, "tier": decision.tier, **target}
         with ctx.session("raw", args) as record:
             def note(**detail) -> dict:
                 return audit.record(ctx.store, record.id, "raw-send", decision.command,
                                     {**args, **detail})
             try:
                 adapter = ctx.uds()  # acquisition can change the generation: do it first
-                if gate is not None:
-                    gate(ctx)
+                claim = {"kind": "raw", "generation": _generation(ctx)}
+                if token is not None:
+                    tokens.verify(token, **claim)
                 service.ensure_live(ctx.cancel)
-                lines = _send(adapter, decision, timeout_ms, ctx.cancel)
+
+                def ready() -> None:
+                    # Again, last: the setup takes time, and Stop or the token's
+                    # expiry can fall within it.
+                    service.ensure_live(ctx.cancel)
+                    if token is not None:
+                        tokens.authorize(token, **claim)
+
+                lines = _send(adapter, decision, target, timeout_ms, ready)
             except ConfirmError as exc:
                 record.status = exc.status
                 note(sent=False, outcome=exc.status)
@@ -185,7 +227,7 @@ async def _transmit(request: Request, decision: raw_guard.Decision, timeout_ms: 
             except Exception as exc:  # audit, never claim transmission
                 note(sent=None, outcome="error", error=str(exc)[:200])
                 raise
-            result = _result(decision, lines)
+            result = _result(decision, target, lines)
             result["audit"] = note(sent=True, outcome="ok", lines=result["lines"][:16],
                                    response_id=result["response_id"])
             return result
@@ -221,6 +263,7 @@ async def raw_send(request: Request, body: RawCommandRequest):
         raise _refused(decision)
 
     timeout_ms = deps.parse_timeout_ms(body.timeout_ms)
+    target = _target(decision, body)
 
     if decision.tier == raw_guard.CONFIRM:
         if deps.get_settings(request).read_only:
@@ -234,15 +277,15 @@ async def raw_send(request: Request, body: RawCommandRequest):
             # connection that will actually send the bytes.
             ctx.uds()
             entry = _store(request).issue(
-                kind="raw", module=decision.command, bus=worker.bus,
+                kind="raw", module=target["module"] or "adapter", bus=target["bus"] or "",
                 request=decision.command, ack=decision.command,
-                params={"command": decision.command, "timeout_ms": timeout_ms,
+                params={"command": decision.command, "timeout_ms": timeout_ms, **target,
                         "generation": _generation(ctx)},
                 ttl_s=120.0,
             )
-            with ctx.session("raw-preview", {"command": decision.command}) as record:
+            with ctx.session("raw-preview", {"command": decision.command, **target}) as record:
                 audit.record(ctx.store, record.id, "raw-preview", decision.command,
-                             {"command": decision.command, "tier": raw_guard.CONFIRM,
+                             {"command": decision.command, "tier": raw_guard.CONFIRM, **target,
                               "sent": False, "outcome": "previewed"})
             return {"token": entry.token, "ack": entry.ack, "ttl_s": entry.ttl_s}
 
@@ -252,6 +295,7 @@ async def raw_send(request: Request, body: RawCommandRequest):
             "tier": raw_guard.CONFIRM,
             "sent": False,
             "command": decision.command,
+            **_named(target),
             "reason": decision.reason,
             "note": decision.note,
             "pointer": decision.pointer,
@@ -259,10 +303,10 @@ async def raw_send(request: Request, body: RawCommandRequest):
             "acknowledgement": prepared["ack"],
             "request": decision.command,
             "expires_in_s": prepared["ttl_s"],
-            "warning": RAW_WARNING,
+            "warning": RAW_WARNING["hex" if decision.kind == "hex" else "at"],
         }
 
-    return await _transmit(request, decision, timeout_ms)
+    return await _transmit(request, decision, target, timeout_ms)
 
 
 # --------------------------------------------------------------------------- #
@@ -286,8 +330,8 @@ async def raw_confirm(request: Request, body: RawConfirmRequest):
                               "this token does not name a confirm-tier command",
                               status="tier_mismatch")
 
-    def gate(ctx) -> None:
-        # The token's TTL can lapse, or the connection change, after the click.
-        _store(request).authorize(body.confirm_token, kind="raw", generation=_generation(ctx))
-
-    return await _transmit(request, decision, params["timeout_ms"], gate)
+    target = {"module": params.get("module"), "bus": params.get("bus")}
+    if decision.kind == "hex" and not (target["module"] and target["bus"]):
+        raise errors.ApiError("confirm_stale", "confirm", "this token names no target module",
+                              status="target_missing")
+    return await _transmit(request, decision, target, params["timeout_ms"], body.confirm_token)

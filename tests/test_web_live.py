@@ -7,6 +7,9 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import signal
+import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -177,6 +180,68 @@ def test_monitor_samples_have_the_documented_shape():
         assert re.search(r'"t": "\d{4}-\d\d-\d\dT[\d:]+\.\d{3}\+00:00"', text), text[:600]
 
     run_async(body)
+
+
+def test_a_recording_that_cannot_be_saved_does_not_start():
+    async def refused(app, client):
+        response = await client.post("/api/live/watch/start",
+                                     json={"source": "pid", "values": ["RPM"], "store": True})
+        error = response.json()["error"]
+        assert response.status_code == 409 and error["code"] == "recording_unavailable", error
+        await start(client)            # watching alone still works
+
+    def no_log(app):
+        os.environ["PACIFICA_OBD_NO_LOG"] = "1"
+
+    try:
+        run_async(refused, prepare=no_log)
+    finally:
+        os.environ.pop("PACIFICA_OBD_NO_LOG", None)
+
+    async def failed(app, client):
+        job = await ended(app, await start(client, store=True))
+        assert job.error["code"] == "recording_unavailable", job.error
+        assert not any(data.get("recording") for _seq, _event, data in job.channel._history)
+
+    run_async(failed, prepare=lambda app: setattr(app.state.worker, "store", lambda: None))
+
+
+@with_limit("ORPHAN_S", 0.8)
+def test_a_reload_during_a_slow_cycle_does_not_end_the_stream():
+    async def body(app, client):
+        stream_id = await start(client, interval_ms=1500)
+        job = app.state.worker.get(stream_id)
+        subscription, _queue = job.channel.subscribe(asyncio.get_running_loop())
+        await asyncio.sleep(1.35)
+        job.channel.unsubscribe(subscription)
+        await asyncio.sleep(0.4)       # the next cycle starts while nobody is there
+        assert job.finished is None, "nobody was away for as long as the limit"
+        subscription, _queue = job.channel.subscribe(asyncio.get_running_loop())
+        job.channel.unsubscribe(subscription)
+        await ended(app, stream_id)
+
+    run_async(body)
+
+
+def test_a_demo_stopped_by_a_signal_leaves_nothing_behind():
+    with tempfile.TemporaryDirectory() as temporary:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        process = subprocess.Popen(
+            [sys.executable, "-m", "pacifica_obd.web", "--demo", "--port", str(port)],
+            env={**os.environ, "TMPDIR": temporary}, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, text=True)
+        try:
+            for line in process.stderr:
+                if "running on" in line:
+                    break
+            assert os.listdir(temporary), "the demo has a folder of its own"
+            process.send_signal(signal.SIGTERM)
+            process.communicate(timeout=20)
+            assert os.listdir(temporary) == []
+        finally:
+            process.kill()
 
 
 if __name__ == "__main__":

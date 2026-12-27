@@ -232,7 +232,11 @@ class WriteConfirmRequest(BaseModel):
 
 # -- raw console (design §3.14) -------------------------------------------- #
 class RawCommandRequest(BaseModel):
+    """``module`` and ``bus`` say who gets a hex request; an AT/ST command ignores them."""
+
     command: str = Field(min_length=1, max_length=256)
+    module: str | int | None = None
+    bus: Literal["can-c", "can-ihs"] = "can-c"
     timeout_ms: int = 100
 
 

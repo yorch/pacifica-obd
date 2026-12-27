@@ -18,7 +18,7 @@ os.environ["PACIFICA_OBD_HOME"] = tempfile.mkdtemp()
 for _name in ("PACIFICA_OBD_DB", "PACIFICA_OBD_LOG", "PACIFICA_OBD_NO_LOG"):
     os.environ.pop(_name, None)
 
-from fake_elm import FAKE_VIN, FakeCar, FakeElm, FakeModule, serve_pty  # noqa: E402
+from fake_elm import FAKE_VIN, FakeCar, FakeClock, FakeElm, FakeModule, serve_pty  # noqa: E402
 from textual.widgets import Button, DataTable, Input, Label, Switch  # noqa: E402
 
 from pacifica_obd import tui  # noqa: E402
@@ -692,6 +692,67 @@ def test_front_end_shares_the_logic():  # TUI-16, TUI-18, ARCH-12
     source = Path(tui.__file__).read_text(encoding="utf-8")
     assert "pacifica_obd.cli" not in source and "configure_flow_control" not in source
     assert "_query(" not in source
+
+
+def test_stop_during_the_setup_stops_the_write():  # SAFE-7
+    async def check(d):
+        module = FakeModule("744", replies={"2E012301": "6E0123"})
+        elm = adapter(module)
+        inner = elm.cmd
+
+        def cmd(command, wait=None):
+            if command.startswith("STPTO"):
+                d.app.call_from_thread(d.app.action_stop)
+            return inner(command, wait)
+
+        elm.cmd = cmd
+        await d.attach(elm)
+        await _open_write(d)()
+        await d.type_and_send("744")
+        assert "2E012301" not in module.received, module.received
+        assert "nothing was sent" in d.flat, d.log
+
+    drive(check, no_log=True)
+
+
+def test_an_adapter_lost_after_a_write_leaves_the_outcome_unknown():  # SAFE-12
+    store = new_store()
+
+    async def check(d):
+        elm = adapter(FakeModule("744", replies={"2E012301": "6E0123"}))
+        inner = elm.cmd
+
+        def cmd(command, wait=None):
+            reply = inner(command, wait)
+            if command.startswith("2E"):
+                raise Elm327Error("serial read failed")
+            return reply
+
+        elm.cmd = cmd
+        await d.attach(elm)
+        await _open_write(d)()
+        await d.type_and_send("744")
+        assert "outcome is unknown: do not repeat it" in d.flat, d.log
+        assert "disconnected" in d.status
+
+    drive(check, store=store)
+    events = store.query("SELECT kind, detail FROM events WHERE kind = 'write-did'", ())
+    assert events and '"unknown"' in events[0]["detail"], events
+
+
+def test_monitoring_lets_an_unlock_end():  # SAFE-6
+    clock = FakeClock()
+    module = FakeModule("744")
+    keeper = tui.SessionKeeper(FakeElm([module], clock=clock), clock=clock)
+    session = keeper.open("can-c", "744")
+    module.unlocked = True
+    keeper.mark_unlocked(1)
+    keeper.hold()
+    for _second in range(70):
+        tui.PacificaTui._open_for_read(None, keeper, session.bus, "744")
+        tui.read_did(keeper, 0xF190, 0.25)
+        clock.advance(1)
+    assert not module.unlocked, "polling kept the module unlocked"
 
 
 if __name__ == "__main__":

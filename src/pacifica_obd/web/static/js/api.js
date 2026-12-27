@@ -186,5 +186,6 @@ export const api = {
   aiModels: (params, options) => get(`/api/ai/models${query(params)}`, options),
   aiConversations: () => get("/api/ai/conversations"),
   aiDeleteConversations: () => del("/api/ai/conversations"),
-  aiWhatWillBeSent: (params) => get(`/api/ai/what-will-be-sent${query(params)}`),
+  // Takes the body that sending takes, plus the task; nothing goes to a provider.
+  aiWhatWillBeSent: (body) => post("/api/ai/what-will-be-sent", body),
 };

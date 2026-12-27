@@ -7,6 +7,9 @@ The provider is an in-process stand-in, so these checks see exactly what is sent
 from __future__ import annotations
 
 import json
+import os
+import re
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -16,7 +19,8 @@ import httpx  # noqa: E402
 
 import ai_support as support  # noqa: E402
 from ai_support import OTHER_VIN, VIN, ask, scan  # noqa: E402
-from pacifica_obd.store import Store  # noqa: E402
+from pacifica_obd.store import Store, db_path  # noqa: E402
+from pacifica_obd.web.ai.backend import CacheToolBackend  # noqa: E402
 from pacifica_obd.web.ai.config import AIConfig, estimate_cost  # noqa: E402
 
 LOCAL = "http://127.0.0.1:11434/v1"
@@ -215,8 +219,6 @@ def test_the_preview_shows_what_is_really_sent():
 
     def comparable(messages):
         # The fence's nonce is new for every request, on purpose.
-        import re
-
         return [(message["role"], re.sub(r'nonce="\w+"', "", message["content"]))
                 for message in messages if message["role"] != "system"]
 
@@ -430,6 +432,87 @@ def test_without_a_provider_the_error_says_so_first():
         assert response.json()["error"]["code"] == "no_provider"
 
     support.run(support.make_app(), body)
+
+
+def test_the_preview_with_check_results_shows_what_is_really_sent():
+    app = _start()
+    scan({"7E0": [("P0300", "8B")]})
+
+    def comparable(messages):
+        return [(message["role"], re.sub(r'nonce="\w+"', "", message["content"]))
+                for message in messages if message["role"] != "system"]
+
+    # Unlike the stored scan, the check just found a brake code and read everything else.
+    checks = {"discovery": {"modules": [{"request_id": "747", "bus": "can-c"}]},
+              "dtcs": {"modules": [{"request_id": "747", "bus": "can-c", "status": "ok",
+                                    "dtcs": support.codes(("C0035", "8B"))}]},
+              "generic": support.generic_codes(stored=[], pending=[], permanent=[]),
+              "readiness": None}
+
+    async def body(client):
+        payload = {"message": "Can I go?", "checks": checks}
+        preview = (await client.post("/api/ai/what-will-be-sent", headers=support.HEADERS,
+                                     json={**payload, "task": "pretrip"})).json()
+        assert not support.bodies(), "a preview contacted the provider"
+        await ask(client, "/api/ai/tasks/pretrip", **payload)
+        assert comparable(preview["messages"]) == comparable(support.bodies()[-1]["messages"])
+        assert "DO_NOT_DRIVE" in preview["context_pack"] and "C0035" in preview["context_pack"]
+        assert preview["problem"] is None
+        broken = (await client.post("/api/ai/what-will-be-sent", headers=support.HEADERS,
+                                    json={"task": "pretrip", "checks": {"dtcs": "x"}})).json()
+        assert "checks" in broken["problem"], broken["problem"]
+        # What would be refused says so.
+        AIConfig(provider="openai_compat", model="m", base_url=REMOTE).save()
+        refused = (await client.post("/api/ai/what-will-be-sent", headers=support.HEADERS,
+                                     json={**payload, "task": "pretrip"})).json()
+        assert refused["context_pack"] is None and "remote" in refused["problem"]
+
+    support.run(app, body)
+
+
+def test_a_database_with_byte_vins_serves_the_assistant_and_leaks_nothing():
+    app = _start()
+    part = VIN[1:]                     # an older version stored it as bytes, cut short
+    scan({"7E0": [("P0300", "8B")]}, vin=part, command="scan")
+    conn = sqlite3.connect(db_path())
+    for table in ("vehicles", "sessions", "modules", "dtcs", "dtc_reads"):
+        conn.execute(f"UPDATE {table} SET vin = CAST(vin AS BLOB)")
+    conn.commit()
+    conn.close()
+
+    async def body(client):
+        _meta, _done, _answer, _events = await ask(client, message="hello")
+        assert part not in support.wire()
+        report = await client.post("/api/reports/from-session", headers=support.HEADERS,
+                                   json={"session_id": 1})
+        assert report.status_code == 200, report.text
+        for tool, args in (("list_sessions", {}), ("search_db", {"table": "vehicles"}),
+                           ("search_db", {"table": "dtcs"}), ("get_session", {"session_id": 1})):
+            result = CacheToolBackend().call(tool, args)
+            assert part not in str(result) and "<VIN:redacted" in str(result), tool
+
+    support.run(app, body)
+    # Starting the server again brings the rows up to date for every screen.
+    support.make_app().state.worker.stop()
+    store = Store(readonly=True)
+    assert len(store.vehicle_summary(part)["dtcs"]) == 1
+    store.close()
+
+
+def test_nothing_is_stored_with_recording_off():
+    app = _start(persist_conversations=True)
+    os.environ["PACIFICA_OBD_NO_LOG"] = "1"
+
+    async def body(client):
+        assert (await client.get("/api/ai/config")).json()["recording"] is False
+        await ask(client, message="hello")
+        listing = (await client.get("/api/ai/conversations")).json()
+        assert listing["conversations"] == []
+        deleted = await client.delete("/api/ai/conversations", headers=support.HEADERS)
+        assert deleted.status_code == 200
+        assert not db_path().exists(), "--no-log means nothing is recorded"
+
+    support.run(app, body)
 
 
 if __name__ == "__main__":

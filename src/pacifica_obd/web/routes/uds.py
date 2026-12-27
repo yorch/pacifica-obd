@@ -179,8 +179,10 @@ async def module_map(request: Request):
                     "path": str(db.path),
                     "modules": [
                         {"ecu": row["ecu"], "name": row["name"], "bus": row["bus"],
-                         "request": _id3(None if row["request"] is None else "%03X" % row["request"]),
-                         "response": _id3(None if row["response"] is None else "%03X" % row["response"])}
+                         "request": _id3(
+                             None if row["request"] is None else "%03X" % row["request"]),
+                         "response": _id3(
+                             None if row["response"] is None else "%03X" % row["response"])}
                         for row in db.pn_modules()
                     ],
                 }

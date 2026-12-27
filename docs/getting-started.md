@@ -27,6 +27,10 @@ uv sync                     # creates .venv and installs python-OBD, rich, textu
 uv run pacifica-obd --help  # every subcommand, generated from the CLI
 ```
 
+Prefer a browser? `uv sync --extra web && uv run pacifica-obd web --demo --open`
+shows the full UI against a made-up car, no adapter needed — see
+[Web UI](usage.md#web).
+
 `uv run pacifica-obd …` is the only invocation you need — it keeps the project
 environment in sync and never touches your system Python.
 
@@ -70,7 +74,7 @@ uv run pacifica-obd info
 Port            /dev/cu.usbserial-1420
 Status          Car Connected
 Protocol        ISO 15765-4 (CAN 11/500)
-Adapter (ATI)   ELM327 v1.5 (vLinker FS)
+Adapter (ATI)   ELM327 v2.3
 Voltage (ATRV)  12.4 Volts
 VIN             <VIN>
 ```
@@ -94,15 +98,17 @@ uv run pacifica-obd dtc-all   # UDS 19 02 from *every* module on CAN-C
 is the interesting one: it discovers modules by probing the address range, then
 asks each responder for its codes — no SGW bypass needed to *read*.
 
-!!! note "Discovery takes about a minute per bus"
+!!! note "Discovery takes a few minutes per bus with no responders"
 
-    The default range is `0x700`–`0x7FF`, and each address waits at least 0.25 s,
-    so a full CAN-C or CAN-IHS sweep is roughly a minute; `--bus both` is over
-    two. Narrow it with `--start`/`--end` (or `--module 7E0`) while you are
-    iterating.
+    The default range is `0x700`–`0x7FF`, and a silent address is probed with up
+    to three services, each waiting at least 0.25 s — worst case a few minutes
+    per bus; `--bus both` is roughly double. Narrow it with `--start`/`--end` (or
+    `dtc-all --module 7E0`) while you are iterating.
 
-UDS codes come back as `P1234-12` style values plus status flags, with **no text
-descriptions** — that is what a proprietary DTC database would add.
+UDS codes come back as values like `P1234-12` with a state (active, pending,
+stored, history or never tested) and status flags. Descriptions are shown where
+the bundled dataset has them; a module that could not be read is reported as not
+read, never as having no codes.
 
 Then, when you want the wider picture:
 
@@ -115,9 +121,11 @@ uv run pacifica-obd module-map                  # what modules are known, no car
 !!! note "Nothing writes unless you ask it to"
 
     Every command above is read-only. The tool also ships guarded, experimental
-    write primitives (`write-did`, `routine`, `dtc --clear`), which demand an
-    explicit `--confirm` and are usually refused by the Security Gateway on a
-    2021 anyway — see [Guarded write path](usage.md#guarded-write-path).
+    write primitives, `write-did` and `routine`, which demand an explicit
+    `--confirm` (and refuse without it), and `dtc --clear`, which asks you to
+    type `yes` (or pass `--force`). All of them are usually refused by the
+    Security Gateway on a 2021 anyway — see
+    [Guarded write path](usage.md#guarded-write-path).
 
 ## 5. Optional: talk to the adapter directly
 
@@ -140,7 +148,8 @@ uv run pacifica-obd raw "ATSH 7E0" 22F187 --allow-long --headers
     on (`ATCAF1`), allows long messages (`ATAL`) and sets a per-request timeout
     (`STPTO`). It restores whatever protocol was active when it opened the port,
     and it never selects a protocol in a way that persists to adapter EEPROM
-    (`ATSP` is never used).
+    (`ATSP` is never used — `raw_guard.py` keeps it, `ATPP` and the adapter's
+    other EEPROM-writing commands in the deny tier).
 
     `raw` is the exception: it configures the adapter per invocation for exactly
     what you asked for (protocols via non-saving `ATTP`) and does not
@@ -154,7 +163,7 @@ uv run pacifica-obd raw "ATSH 7E0" 22F187 --allow-long --headers
 | `Could not open the port: …` | Another app (FORScan, `screen`, a serial monitor) holds it | Quit that app; unplug/replug |
 | `ELM Connected`, no protocol | Ignition off, or the adapter's on a bus with no traffic | Ignition **ON**, re-run |
 | `CAN ERROR` / `NO DATA` | Wrong bus, empty address range, or a module that ignores the probe | Try `--bus can-ihs` (or `--bus both`), widen `--start`/`--end` |
-| No VIN | Vehicle off, or the PCM refused mode `09 02` | Ignition ON; try `read-did --module 7E0 F190` |
+| No VIN | Vehicle off, or the car does not serve mode `09 02` (common on the Hybrid) | Ignition ON; `vin` falls back to UDS `22 F190` automatically |
 | Fewer modules than expected | The module is on the other bus, asleep, outside the probe range, or ignores `10 03` | Try the other bus and a wider range before suspecting wiring; a scan is not proof a module is absent |
 | `No local database found.` | Nothing has been captured yet (or `--no-log` was used) | Run a command that stores data, then `history` |
 
@@ -169,8 +178,8 @@ uv run pacifica-obd show --vin <VIN>   # everything stored for one VIN
 ```
 
 The files live under `$PACIFICA_OBD_HOME`, else `$XDG_DATA_HOME/pacifica-obd`,
-else `~/.local/share/pacifica-obd`. Nothing is uploaded anywhere, and no VIN or
-capture is ever committed to the repository — see
+else `~/.local/share/pacifica-obd`, in a folder readable only by you. The CLI
+uploads nothing, and no VIN or capture is ever committed to the repository — see
 [Storage](technical.md#storage-model) for the schema and overrides.
 
 ## Next

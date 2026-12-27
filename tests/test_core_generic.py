@@ -9,11 +9,12 @@ from contextlib import contextmanager
 from fake_elm import FAKE_VIN, FakeCar, FakeElm, serve_pty
 from pacifica_obd import obd_generic as g
 from pacifica_obd.adapter import AdapterError
+from pacifica_obd.obd_link import ElmObd
 
 
 @contextmanager
-def connected(car=None, **car_options):
-    elm = FakeElm(car=car if car is not None else FakeCar(**car_options))
+def connected(car=None, elm=None, **car_options):
+    elm = elm or FakeElm(car=car if car is not None else FakeCar(**car_options))
     port, stop = serve_pty(elm)
     conn = None
     try:
@@ -119,6 +120,53 @@ def test_readiness_and_live_values():
     with connected(FakeCar(obd={"0101": "7F0122"})) as (conn, _elm):
         ready = g.read_readiness(conn)
         assert ready["available"] is False and ready["status"] == "negative", ready
+
+
+class TwoModules(FakeElm):
+    """The engine computer sends ``lines``; the transmission always says "no codes"."""
+
+    def __init__(self, request, lines):
+        super().__init__(car=FakeCar())
+        self.request, self.lines = request, lines
+
+    def _request(self, text):
+        if text != self.request:
+            return super()._request(text)
+        return [*self.lines, "7E9 02 %02X 00" % (int(text, 16) + 0x40)]
+
+
+def test_one_modules_none_does_not_hide_anothers_answer():  # SAFE-3
+    pending = "7E8 03 7F 03 78"
+    cases = (
+        ([pending, "7E8 04 43 01 03 01"], "ok", ["P0301"]),
+        ([pending], "no_response", None),
+        (["7E8 03 7F 03 22"], "negative", None),
+        # six codes announced, the last frame lost; and one with no frame but the first
+        (["7E8 10 0A 43 04 03 01 03 02"], "no_response", None),
+        (["7E8 10 10 43 07 03 01 03 02", "7E8 21 03 03 03 04 03 05 03"], "no_response", None),
+        (["7E8 04 43 02 03 01"], "no_response", ["P0301"]),  # counts two, names one
+        (["7E8 01 43"], "no_response", None),
+        (["7E8 04 43 <RX ERROR"], "no_response", None),
+    )
+    for lines, status, expected in cases:
+        with connected(elm=TwoModules("03", lines)) as (conn, elm):
+            for link in (conn, ElmObd(elm)):
+                codes = g.read_codes(link)
+                found = codes["stored"] and [d["code"] for d in codes["stored"]]
+                assert (codes["read"]["stored"], found) == (status, expected), (lines, codes)
+                assert codes["total"] == (1 if status == "ok" else None), (lines, codes)
+    with connected(elm=TwoModules("0A", ["7E8 03 7F 0A 22"])) as (conn, _elm):
+        assert g.read_codes(conn)["read"]["permanent"] == "negative"
+
+
+def test_a_clear_is_not_confirmed_by_half_the_car():
+    for lines, cleared in ((["7E8 03 7F 04 78", "7E8 01 44"], True), (["7E8 03 7F 04 78"], False)):
+        elm = TwoModules("04", lines)
+        elm._request = lambda text, elm=elm: [*elm.lines, "7E9 01 44"] if text == "04" \
+            else FakeElm._request(elm, text)
+        with connected(elm=elm) as (conn, _elm):
+            result = g.clear_codes(conn)
+            assert result["cleared"] is cleared, (lines, result)
 
 
 if __name__ == "__main__":

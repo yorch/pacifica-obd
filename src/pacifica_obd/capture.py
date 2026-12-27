@@ -23,8 +23,10 @@ from typing import Iterable, Iterator
 from pacifica_obd import pacifica_data
 from pacifica_obd.adapter import AdapterError, address_module, configure_bus
 from pacifica_obd.elm import Elm327Error
-from pacifica_obd.obd_generic import unread_codes
+from pacifica_obd.obd_generic import found_codes, unread_codes
 from pacifica_obd.profiles import (
+    SCAN_END,
+    SCAN_START,
     detect_powertrain,
     looks_like_vin,
     normalize_vin,
@@ -37,16 +39,13 @@ from pacifica_obd.uds import (
     DEFAULT_PROBES,
     INFO_DIDS,
     count_dtcs,
-    dtc_read_status,
     enter_session,
+    is_counted,
     probe_ids_multi,
     read_did,
     read_dtcs,
     read_wait,
 )
-
-SCAN_START, SCAN_END = 0x700, 0x7FF
-
 
 def bus_list(bus: str | Iterable[str]) -> list[str]:
     """``"both"`` / one bus / several, checked, as a list."""
@@ -69,13 +68,24 @@ def _note(progress, **event) -> None:
 # --------------------------------------------------------------------------- #
 # discovery
 # --------------------------------------------------------------------------- #
-def probe_modules(elm, *, start: int = SCAN_START, end: int = SCAN_END, wait: float = 0.25,
-                  probes=DEFAULT_PROBES, cancel=None, progress=None) -> Iterator[dict]:
-    """Modules answering on the bus already selected, as they are found."""
+def known_outside(bus: str) -> tuple[int, ...]:
+    """Known modules on a bus that the default range misses, such as the body computer."""
+    ids = {int(row["request"], 16) for row in pacifica_data.modules() if row.get("bus") == bus}
+    return tuple(sorted(rid for rid in ids if not SCAN_START <= rid <= SCAN_END))
+
+
+def probe_modules(elm, bus: str, *, start: int = SCAN_START, end: int = SCAN_END,
+                  wait: float = 0.25, probes=DEFAULT_PROBES, cancel=None,
+                  progress=None) -> Iterator[dict]:
+    """Modules answering on ``bus`` (already selected), as they are found.
+
+    The default range means "the whole car", so it includes :func:`known_outside`.
+    """
     if end < start:
         raise ValueError("end must be >= start")
+    extra = known_outside(bus) if (start, end) == (SCAN_START, SCAN_END) else ()
     return probe_ids_multi(elm, start, end, probes, wait, receive_id=response_id,
-                           cancel=cancel, progress=progress)
+                           cancel=cancel, progress=progress, extra=extra)
 
 
 def discover(elm, *, bus="can-c", start: int = SCAN_START, end: int = SCAN_END,
@@ -89,13 +99,32 @@ def discover(elm, *, bus="can-c", start: int = SCAN_START, end: int = SCAN_END,
             break
         configure_bus(elm, one, timeout_ms)
         _note(progress, kind="bus", bus=one)
-        for target in probe_modules(elm, start=start, end=end, wait=read_wait(timeout_ms),
-                                    probes=probes, cancel=cancel, progress=progress):
+        for target in probe_modules(elm, one, start=start, end=end,
+                                    wait=read_wait(timeout_ms), probes=probes, cancel=cancel,
+                                    progress=progress):
             modules.append({"bus": one, **target})
             _note(progress, kind="found", bus=one, request_id=target["request_id"],
                   count=len(modules))
     return {"buses": buses, "modules": modules, "cancelled": _stopped(cancel),
             "powertrain": detect_powertrain({m["request_id"] for m in modules})}
+
+
+def identify_modules(elm, modules: list[dict], *, timeout_ms: int = 100, cancel=None) -> None:
+    """Add ``vin`` and ``part_number`` to :func:`discover` rows that report them.
+
+    F190 can hold anything ("UNPROGRAMMED"), so only a real VIN is taken from it.
+    """
+    wait, selected = read_wait(timeout_ms), None
+    for entry in modules:
+        if _stopped(cancel):
+            return
+        if entry["bus"] != selected:
+            selected = entry["bus"]
+            configure_bus(elm, selected, timeout_ms)
+        expected = open_module(elm, entry["request_id"], wait=wait)
+        vin = vin_of([read_did(elm, 0xF190, wait, expect_header=expected)])
+        part = read_did(elm, 0xF187, wait, expect_header=expected).get("ascii")
+        entry.update({key: text for key, text in (("vin", vin), ("part_number", part)) if text})
 
 
 # --------------------------------------------------------------------------- #
@@ -115,8 +144,8 @@ def open_module(elm, module, *, wait: float = 0.25) -> str | None:
 def read_module_codes(elm, bus: str, module: str, *, wait: float = 0.25) -> dict:
     """``{bus, request_id, response_id, status, detail, raw, dtcs}`` for one module.
 
-    ``status`` is ``ok`` | ``no_response`` | ``negative`` | ``not_read`` (the adapter
-    would not address it). ``dtcs`` means nothing unless it is ``ok``.
+    ``status`` is ``ok`` | ``no_response`` | ``negative`` | ``not_supported`` |
+    ``not_read`` (the adapter would not address it). ``dtcs`` means nothing unless it is ``ok``.
     """
     try:
         expected = open_module(elm, module, wait=wait)
@@ -145,7 +174,7 @@ def _targets(elm, bus: str, module, start, end, timeout_ms, cancel, progress) ->
     if module is not None:
         return ["%03X" % (module if isinstance(module, int) else int(str(module), 16))]
     return [t["request_id"] for t in probe_modules(
-        elm, start=start, end=end, wait=read_wait(timeout_ms), cancel=cancel,
+        elm, bus, start=start, end=end, wait=read_wait(timeout_ms), cancel=cancel,
         progress=progress)]
 
 
@@ -262,8 +291,8 @@ def capture_snapshot(elm, *, bus="can-c", start: int = SCAN_START, end: int = SC
                 break
             configure_bus(elm, one, timeout_ms)
             _note(progress, kind="bus", bus=one)
-            for target in probe_modules(elm, start=start, end=end, wait=wait, cancel=cancel,
-                                        progress=progress):
+            for target in probe_modules(elm, one, start=start, end=end, wait=wait,
+                                        cancel=cancel, progress=progress):
                 module = {"bus": one, "request_id": target["request_id"],
                           "response_id": target.get("response_id"),
                           "kind": target.get("kind"), "vin": None, "part_number": None}
@@ -360,7 +389,8 @@ def assemble_dump(*, snapshot: dict | None = None, generic: dict | None = None,
 
     Rows are joined on **(bus, request ID)**: the same ID can exist on both buses.
     Each module carries ``dtc_status``; ``generic["dtcs"]`` lists are None when not
-    read. ``totals.dtcs`` is None when nothing was read at all, and
+    read. ``totals.dtcs`` counts a code that a module and the generic read both
+    report once; it is None when nothing was read at all, and
     ``totals.unread_modules`` counts modules whose codes are unknown.
     """
     snapshot = snapshot or {}
@@ -388,7 +418,10 @@ def assemble_dump(*, snapshot: dict | None = None, generic: dict | None = None,
             "identification": identification.get(key, {}),
         })
     read = [module for module in modules if module["dtc_status"] == "ok"]
-    generic_total = generic["dtcs"].get("total")
+    # The engine computer answers both ways, so its codes are in both lists.
+    listed = {dtc["code"] for module in read for dtc in module["dtcs"] if is_counted(dtc)}
+    engine = found_codes(generic["dtcs"])
+    nothing = not read and not engine and generic["dtcs"].get("total") is None
     return {
         "generated_at": generated_at or datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "tool": {"name": "pacifica-obd", "version": tool_version()},
@@ -399,8 +432,8 @@ def assemble_dump(*, snapshot: dict | None = None, generic: dict | None = None,
         "readings": readings,
         "totals": {
             "modules": len(modules),
-            "dtcs": None if not read and generic_total is None
-            else (generic_total or 0) + sum(count_dtcs(m["dtcs"]) for m in read),
+            "dtcs": None if nothing
+            else len(engine - listed) + sum(count_dtcs(m["dtcs"]) for m in read),
             "readings": sum(1 for row in readings if row["status"] == "ok"),
             "unread_modules": len(modules) - len(read),
         },
@@ -440,10 +473,9 @@ def dump_from_session(store, session_id: int) -> dict | None:
         status = newest[key]["status"] if key in newest else "ok" if key in codes else None
         if status:
             generic["read"][kind] = status
-            generic[kind] = codes.get(key, []) if status == "ok" else None
-    if generic["stored"] is not None:
-        generic["total"] = len({d["code"] for kind in generic["read"]
-                                for d in generic[kind] or []})
+            generic[kind] = codes.get(key, [] if status == "ok" else None)
+    if generic["read"]["stored"] == "ok":
+        generic["total"] = len(found_codes(generic))
 
     modules = {(r["bus"], r["request_id"]): {
         "bus": r["bus"], "request_id": r["request_id"], "response_id": r.get("response_id"),

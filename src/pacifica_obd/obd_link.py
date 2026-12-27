@@ -8,6 +8,9 @@ No printing here.
 
 from __future__ import annotations
 
+from obd.protocols import ISO_15765_4_11bit_500k
+from obd.protocols.protocol import Message
+
 from pacifica_obd.adapter import address_module, configure_bus, reset_flow_control
 from pacifica_obd.obd_guard import command_text
 from pacifica_obd.uds import read_wait
@@ -16,6 +19,36 @@ from pacifica_obd.uds import read_wait
 OBD_BUS = "can-c"
 #: The functional address: every emissions module answers, as with python-OBD itself.
 OBD_BROADCAST = 0x7DF
+
+
+class CanProtocol(ISO_15765_4_11bit_500k):
+    """python-OBD's 11-bit CAN parser, without its two ways of losing a module's answer.
+
+    It drops the whole reply when a module first says "still working" (NRC 78), and
+    drops a damaged reply without a word, so another module's "no codes" looks like the
+    car's. Here the pending notice is skipped, and what could not be put together is
+    kept as an unparsed message, like the ones python-OBD makes of ``NO DATA``.
+    """
+
+    def __init__(self, lines_0100):
+        self._damaged: list[Message] = []
+        super().__init__(lines_0100)
+
+    def __call__(self, lines):
+        self._damaged = []
+        return super().__call__(lines) + self._damaged
+
+    def parse_message(self, message) -> bool:
+        final = [frame for frame in message.frames
+                 if not (frame.data[:2] == b"\x03\x7f" and frame.data[3:4] == b"\x78")]
+        message.frames = final or message.frames
+        try:
+            if super().parse_message(message):
+                return True
+        except IndexError:  # a one-byte reply to mode 03
+            pass
+        self._damaged.append(Message(message.frames))
+        return False
 
 
 class ElmObd:
@@ -28,7 +61,6 @@ class ElmObd:
 
     def __init__(self, elm, *, port: str | None = None, timeout_ms: int = 100):
         import obd
-        from obd.protocols import ISO_15765_4_11bit_500k
 
         self._elm = elm
         self._port = port
@@ -37,7 +69,7 @@ class ElmObd:
         reset_flow_control(elm)
         address_module(elm, OBD_BROADCAST)
         first = elm.cmd("0100", wait=self._wait)
-        self._parse = ISO_15765_4_11bit_500k(first)
+        self._parse = CanProtocol(first)
         self.supported_commands: set = set()
         for base, getter in enumerate((obd.commands.PIDS_A, obd.commands.PIDS_B,
                                        obd.commands.PIDS_C)):

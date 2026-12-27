@@ -1,8 +1,11 @@
 # Chrysler Security Gateway (SGW) & enhanced diagnostics — 2021 Pacifica
 
 Notes for going beyond generic OBD‑II on a 2021 Chrysler Pacifica (RU platform).
-This is background/reference; `pacifica-obd` itself stays on the safe, generic
-OBD‑II side.
+This is background/reference. `pacifica-obd` itself reads UDS modules and, with
+an explicit confirmation, can attempt a guarded write or a `0x27` unlock (see
+[Command reference](usage.md#guarded-write-path)) — but it has no manufacturer
+coding/adaptation UI, and on this vehicle most writes are refused by the SGW
+without a bypass cable regardless.
 
 ## TL;DR
 

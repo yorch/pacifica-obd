@@ -19,8 +19,9 @@ Safety properties enforced here:
   check/send window;
 * a DID whose current value cannot be read is refused at preview rather than
   written blind;
-* the job checks its cancellation flag immediately before transmitting, so a
-  timed-out HTTP request cannot still send a write;
+* the job checks its cancellation flag and the token's expiry immediately before
+  transmitting, so a timed-out HTTP request or an old confirmation cannot still
+  send a write;
 * every preview and every send/refusal writes an audit event; a pre-transmission
   failure is never recorded as ``sent``.
 
@@ -104,7 +105,11 @@ async def _preview(request: Request, kind: str, body, params: dict, read: Callab
 
 async def _confirm(request: Request, kind: str, body: WriteConfirmRequest,
                    send: Callable) -> dict:
-    """Send what the token names. ``send(adapter, params, cancel)`` does the transmit."""
+    """Send what the token names.
+
+    ``send(adapter, params, **checks)`` does the transmit; ``checks`` are the ``cancel``
+    and ``authorize`` it must consult right before it.
+    """
     tokens = _store(request)
     try:
         entry = tokens.consume(body.confirm_token, kind=kind,
@@ -123,8 +128,10 @@ async def _confirm(request: Request, kind: str, body: WriteConfirmRequest,
                 # The adapter first, the token after: opening the port can change the
                 # generation, and the token can expire while it opens.
                 adapter = ctx.uds()
-                tokens.authorize(entry.token, kind=kind, generation=_generation(ctx))
-                result = send(adapter, params, ctx.cancel)
+                token = {"kind": kind, "generation": _generation(ctx)}
+                tokens.verify(entry.token, **token)
+                result = send(adapter, params, cancel=ctx.cancel,
+                              authorize=lambda: tokens.authorize(entry.token, **token))
             except ConfirmError as exc:
                 record.status = exc.status
                 note(sent=False, outcome=exc.status)
@@ -160,10 +167,10 @@ async def write_did_preview(request: Request, body: WriteDidPreviewRequest):
 async def write_did_confirm(request: Request, body: WriteConfirmRequest):
     return await _confirm(
         request, "write-did", body,
-        lambda adapter, params, cancel: service.execute_write_did(
+        lambda adapter, params, **checks: service.execute_write_did(
             adapter, bus=params["bus"], module=params["module"], did=int(params["did"], 16),
             data=params["data"], timeout_ms=params["timeout_ms"],
-            expected_current=params["expected_current"], cancel=cancel))
+            expected_current=params["expected_current"], **checks))
 
 
 @router.post("/writes/routine", summary="Preview a 0x31 routine (sends nothing)")
@@ -184,7 +191,7 @@ async def routine_preview(request: Request, body: RoutinePreviewRequest):
 async def routine_confirm(request: Request, body: WriteConfirmRequest):
     return await _confirm(
         request, "routine", body,
-        lambda adapter, params, cancel: service.execute_routine(
+        lambda adapter, params, **checks: service.execute_routine(
             adapter, bus=params["bus"], module=params["module"], rid=int(params["rid"], 16),
             sub=params["sub"], data=params["data"], timeout_ms=params["timeout_ms"],
-            cancel=cancel))
+            **checks))

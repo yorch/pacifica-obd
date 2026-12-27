@@ -83,7 +83,8 @@ def nrc_text(code: str | None) -> str | None:
 # --------------------------------------------------------------------------- #
 # ISO-TP reassembly
 # --------------------------------------------------------------------------- #
-def collect_frames(lines: list[str], header_len: int = _HEADER_LEN) -> list[tuple[str, list[bytes]]]:
+def collect_frames(lines: list[str],
+                   header_len: int = _HEADER_LEN) -> list[tuple[str, list[bytes]]]:
     """Group response lines by CAN header, preserving arrival order.
 
     Handles both spaced ("7E8 06 50 03") and compact ("7E8065003") formats.
@@ -157,7 +158,8 @@ def messages_from_frames(frames: list[bytes]) -> list[str]:
     return messages
 
 
-def parse_uds_frame(lines: list[str], prefer_header: str | None = None) -> tuple[str | None, str | None]:
+def parse_uds_frame(lines: list[str],
+                    prefer_header: str | None = None) -> tuple[str | None, str | None]:
     """Return (response_header, uds_hex), reassembling ISO-TP if needed.
 
     Prefers the last non-responsePending (NRC 0x78) message so a pending
@@ -219,8 +221,10 @@ def _reply_kind(service: int, uds: str) -> str:
 
 
 def probe_ids_multi(elm, start: int, end: int, probes=DEFAULT_PROBES, wait: float = 0.25,
-                    receive_id=None, cancel=None, progress=None):
+                    receive_id=None, cancel=None, progress=None, extra=()):
     """Probe each ID with several services; yield one dict per responding module.
+
+    ``extra`` are single IDs outside the range that are tried as well, first.
 
     `receive_id(request)` returns the address to accept replies from (the ELM
     otherwise expects `request+8` and silently drops `-0x280` and CAN-IHS
@@ -236,7 +240,7 @@ def probe_ids_multi(elm, start: int, end: int, probes=DEFAULT_PROBES, wait: floa
     accepted = rejected = 0
     for probe in dict.fromkeys(probes):
         service = int(probe[:2], 16)
-        for rid in range(start, end + 1):
+        for rid in (*extra, *range(start, end + 1)):
             if cancel is not None and cancel.is_set():
                 return
             if rid in known or rid in NEVER_PROBED:
@@ -343,9 +347,10 @@ def decode_dtc(b0: int, b1: int, b2: int) -> tuple[str, int]:
 
 
 def classify_dtc_response(uds_hex: str) -> str:
-    """Classify a 0x19 0x02 reply: ok | negative | pending | unexpected | malformed."""
+    """ok | negative | unsupported | pending | unexpected | malformed, for a 0x19 0x02 reply."""
     if uds_hex.startswith("7F"):
-        return "pending" if negative_code(uds_hex) == "78" else "negative"
+        return {"78": "pending", "11": "unsupported", "12": "unsupported"}.get(
+            negative_code(uds_hex) or "", "negative")
     if not uds_hex.startswith("5902"):
         return "unexpected"
     body = uds_hex[4:]
@@ -382,6 +387,7 @@ _DTC_READ_STATUS = {
     # reply classification -> (status shown to the user, what happened)
     "ok": ("ok", None),
     "negative": ("negative", "the module refused the request"),
+    "unsupported": ("not_supported", "the module does not support reading trouble codes"),
     "pending": ("no_response", "the module was still working and never sent the codes"),
     "malformed": ("no_response", "the reply was damaged"),
     "unexpected": ("no_response", "the reply was not a trouble-code list"),
@@ -389,7 +395,7 @@ _DTC_READ_STATUS = {
 
 
 def dtc_read_status(uds_hex: str | None) -> str:
-    """ok | negative | no_response for a stored 0x19 reply (None = no reply)."""
+    """ok | negative | not_supported | no_response for a stored 0x19 reply (None = no reply)."""
     if not uds_hex:
         return "no_response"
     return _DTC_READ_STATUS[classify_dtc_response(uds_hex)][0]
@@ -407,8 +413,8 @@ def read_dtcs(elm, wait: float = 0.5, expect_header: str | None = None) -> dict:
                 "detail": "the module did not answer", "raw": None, "dtcs": []}
     kind = classify_dtc_response(uds)
     status, detail = _DTC_READ_STATUS[kind]
-    if kind == "negative":
-        detail = f"the module refused the request ({nrc_text(negative_code(uds))})"
+    if kind in ("negative", "unsupported"):
+        detail = f"{detail} ({nrc_text(negative_code(uds))})"
     return {"response_id": header, "status": status, "detail": detail, "raw": uds,
             "dtcs": parse_dtcs(uds)}
 
@@ -508,6 +514,9 @@ def did_ascii(record: dict) -> str:
 #: What a front end should say after a write whose final answer never came.
 PENDING_TEXT = ("The module accepted the request and was still working when we stopped "
                 "listening. The outcome is unknown: do not repeat it, re-read to check.")
+#: The same, when the adapter went away between the request and its answer.
+LOST_TEXT = ("The module may have received the request, so the outcome is unknown: do not repeat "
+             "it. Reconnect, then re-read to check.")
 
 
 def _guarded_request(elm, request: str, expect: str, wait: float,
@@ -518,11 +527,18 @@ def _guarded_request(elm, request: str, expect: str, wait: float,
     (accepted, outcome unknown) | ``not_sent`` (the adapter rejected the command,
     nothing reached the bus) | ``no_response`` | ``wrong_responder`` |
     ``unexpected``. It is never retried here: a lost reply does not mean the
-    module did not act.
+    module did not act. Losing the adapter meanwhile raises :class:`elm.OutcomeUnknown`.
     """
+    from pacifica_obd.elm import Elm327Error, OutcomeUnknown
+
     if len(request) // 2 > MAX_PAYLOAD_BYTES:
         raise ValueError(f"the request is longer than {MAX_PAYLOAD_BYTES} bytes")
-    lines = elm.cmd(request, wait=wait)
+    try:
+        lines = elm.cmd(request, wait=wait)
+    except Elm327Error as exc:
+        # Not the request itself in the text: it may hold a security key.
+        raise OutcomeUnknown(f"the adapter was lost during the request ({exc}). "
+                             f"{LOST_TEXT}") from exc
     header, uds = parse_uds_frame(lines, prefer_header=expect_header)
     result = {"response_id": header, "raw": uds, "request": request, "nrc": None,
               "nrc_text": None, **extra, "status": "ok"}

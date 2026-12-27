@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from pacifica_obd import capture, obd_generic, pacifica_data
-from pacifica_obd.profiles import detect_powertrain, year_from_vin
+from pacifica_obd.profiles import detect_powertrain, looks_like_vin, year_from_vin
 from pacifica_obd.store import Store
 from pacifica_obd.uds import count_dtcs
 from pacifica_obd.web import service
@@ -35,6 +35,7 @@ __all__ = ["CacheToolBackend", "LiveToolBackend", "WebToolBackend", "open_store"
 #: Bytes as they were on the wire. The decoded values say the same without a VIN
 #: hidden in frames, so they are left out while the VIN is being redacted.
 _WIRE_FIELDS = frozenset({"raw", "lines", "frames"})
+_HIDDEN_VIN = re.compile(r"<VIN:redacted VIN-[0-9a-f]{10}>")
 #: A chart needs thousands of points; a model does not.
 _SERIES_POINTS = 120
 
@@ -68,6 +69,12 @@ class _BaseBackend:
     def _show_vin(self, vin):
         return redact_vin(vin, vin, enabled=self.redacting) if vin else None
 
+    def _hide_vin(self, value):
+        """A VIN field is hidden whatever is in it; the redactor only knows VIN shapes."""
+        if not isinstance(value, str) or _HIDDEN_VIN.fullmatch(value):
+            return self._presentable(value)
+        return self._show_vin(value) if value.strip() else value
+
     # -- dispatch (router by tool name) -----------------------------------
     def call(self, name: str, args: dict) -> Any:
         handler = getattr(self, f"_tool_{name}", None)
@@ -82,8 +89,9 @@ class _BaseBackend:
             # An event's detail is a free-form log of what went over the wire.
             if self.redacting and {"kind", "detail", "session_id"} <= set(value):
                 hidden = hidden | {"detail"}
-            return {key: self._presentable(item) for key, item in value.items()
-                    if key not in hidden}
+            return {key: self._hide_vin(item) if key in ("vin", "vin_read")
+                    else self._presentable(item)
+                    for key, item in value.items() if key not in hidden}
         if isinstance(value, (list, tuple)):
             return [self._presentable(item) for item in value]
         return value
@@ -254,7 +262,7 @@ class CacheToolBackend(_BaseBackend):
                      if vin else "this session has no VIN: it may be any of these vehicles"),
             "powertrain_detected": detect_powertrain([m for m in modules if m]),
             "detection_basis": "HCP (7E2) / BPCM (7E7) answering means PHEV",
-            "year_from_vin": year_from_vin(vin) if vin else None,
+            "year_from_vin": year_from_vin(vin) if looks_like_vin(vin) else None,
         }
 
     def _tool_list_dataset_modules(self, args):

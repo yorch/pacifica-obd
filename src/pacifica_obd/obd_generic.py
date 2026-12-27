@@ -24,8 +24,9 @@ from typing import Iterable
 from pacifica_obd import pacifica_data
 from pacifica_obd.adapter import AdapterError, find_port
 from pacifica_obd.obd_guard import command_text, is_live_command, is_read_only_command
+from pacifica_obd.obd_link import CanProtocol
 from pacifica_obd.profiles import looks_like_vin
-from pacifica_obd.uds import decode_dtc, nrc_text
+from pacifica_obd.uds import decode_dtc, messages_from_frames, nrc_text
 
 OK, NO_RESPONSE, NEGATIVE = "ok", "no_response", "negative"
 NOT_READ, NOT_SUPPORTED = "not_read", "not_supported"
@@ -52,7 +53,9 @@ def open_connection(port: str | None = None, *, baudrate: int = 115200, timeout:
     :func:`require_link`.
     """
     import obd
+    from obd.elm327 import ELM327
 
+    ELM327._SUPPORTED_PROTOCOLS[GENERIC_PROTOCOL] = CanProtocol
     resolved = find_port(port)
     if not resolved:
         raise AdapterError("no serial port found (is the adapter plugged in?)")
@@ -116,31 +119,66 @@ def _raw_command(name: str, description: str, request: str):
                       lambda messages: messages, ECU.ALL, False)
 
 
-def _ask(conn, command) -> tuple[str, list[bytes], object]:
-    """``(status, positive payloads, decoded value)`` for one request.
+def _payloads(messages) -> tuple[list[bytes], bool]:
+    """``(whole payloads, True if some module's answer never came through)``.
 
-    Raises if the adapter went away: python-OBD reports that as an empty reply.
+    Put together again from the frames where there are any: python-OBD accepts a
+    multi-frame reply that lost its end.
+    """
+    payloads: list[bytes] = []
+    lost = False
+    for message in messages:
+        frames = [bytes(frame.data) for frame in getattr(message, "frames", ()) if frame.data]
+        if frames:
+            whole = [bytes.fromhex(text) for text in messages_from_frames(frames)]
+        else:
+            whole = [bytes(message.data)] if message.data else []
+        final = [data for data in whole if not (data[:1] == b"\x7f" and data[2:3] == b"\x78")]
+        payloads += final or whole[:1]
+        if not final:
+            text = "" if whole or frames else message.raw().upper()
+            lost = lost or bool(whole or frames) or any(
+                word in text for word in ("ERROR", "FULL", "STOPPED"))
+    return payloads, lost
+
+
+def _refusal(payloads: list[bytes]) -> str | None:
+    """How the refusals among these replies are reported (None = there are none)."""
+    codes = {"%02X" % data[2] for data in payloads if data[:1] == b"\x7f" and len(data) >= 3}
+    if not codes:
+        return None
+    if codes <= {"11", "12"}:
+        return NOT_SUPPORTED
+    return NO_RESPONSE if codes == {"78"} else NEGATIVE
+
+
+def _positive(command, payloads: list[bytes]) -> list[bytes]:
+    service = int(command_text(command)[:2], 16) + 0x40
+    return [data for data in payloads if data[0] == service]
+
+
+def _query(conn, command) -> tuple[list, object]:
+    """``(raw messages, decoded value)``; raises if the adapter went away.
+
+    python-OBD reports a lost adapter as an empty reply.
     """
     response = conn.query(command, force=True)
     messages = getattr(response, "messages", None) or []
-    if not messages:
-        if _adapter_lost(conn):
-            raise AdapterError("the connection to the adapter was lost")
-        # A connection stand-in may carry only a decoded value.
-        return (NO_RESPONSE if response.is_null() else OK), [], response.value
-    service = command_text(command)[:2]
-    positive = "%02X" % (int(service, 16) + 0x40)
-    payloads = [bytes(message.data) for message in messages]
-    good = [data for data in payloads if data[:1].hex().upper() == positive]
+    if not messages and _adapter_lost(conn):
+        raise AdapterError("the connection to the adapter was lost")
+    return messages, None if response.is_null() else response.value
+
+
+def _ask(conn, command) -> tuple[str, list[bytes], object]:
+    """``(status, positive payloads, decoded value)`` for one request; one answer is enough."""
+    messages, value = _query(conn, command)
+    if not messages:  # a connection stand-in may carry only a decoded value
+        return (NO_RESPONSE if value is None else OK), [], value
+    payloads, _lost = _payloads(messages)
+    good = _positive(command, payloads)
     if good:
-        return OK, good, response.value
-    refusals = [data for data in payloads if data[:1] == b"\x7f" and len(data) >= 3]
-    if not refusals:
-        return NO_RESPONSE, [], None
-    codes = {"%02X" % data[2] for data in refusals}
-    if codes <= {"11", "12"}:
-        return NOT_SUPPORTED, [], None
-    return (NO_RESPONSE if codes == {"78"} else NEGATIVE), [], None
+        return OK, good, value
+    return _refusal(payloads) or NO_RESPONSE, [], None
 
 
 # --------------------------------------------------------------------------- #
@@ -167,23 +205,33 @@ def _decode_codes(payloads: list[bytes]) -> list[str]:
     return list(dict.fromkeys(codes))
 
 
-def _read_code_list(conn, command, state: str) -> tuple[str, list[dict] | None]:
-    status, payloads, value = _ask(conn, command)
-    if status != OK:
-        return status, None
-    if payloads:
-        codes = [(code, _describe(code)) for code in _decode_codes(payloads)]
-    else:
-        codes = [(str(code), str(text)) for code, text in value]
-    return OK, [{"code": code, "description": text, "state": state} for code, text in codes]
+def _read_code_list(conn, command) -> tuple[str, dict[str, str], bool]:
+    """``(status, {code: description}, whether anything answered)`` for one list.
+
+    The request goes to every module at once, so ``ok`` takes a whole list from each
+    one that spoke: one module's "none" says nothing about another that refused.
+    """
+    messages, value = _query(conn, command)
+    if not messages:
+        found = {str(code): str(text) for code, text in value or []}
+        return (NO_RESPONSE if value is None else OK), found, value is not None
+    payloads, lost = _payloads(messages)
+    good = _positive(command, payloads)
+    found = {code: _describe(code) for code in _decode_codes(good)}
+    # The count byte must be there, and must not promise more codes than came.
+    short = any(len(data) < 2 or data[1] > (len(data) - 2) // 2 for data in good)
+    status = NO_RESPONSE if lost or short else _refusal(payloads) or (OK if good else NO_RESPONSE)
+    return status, found, bool(payloads) or lost
 
 
 def read_codes(conn) -> dict:
     """Stored, pending and permanent codes, each with how its read went.
 
     ``{"stored": list|None, "pending": …, "permanent": …, "read": {kind: status},
-    "total": int|None}``. A list is None unless its status is ``ok``. ``total`` counts
-    distinct codes and is None when the stored codes could not be read.
+    "total": int|None}``. A list is ``ok`` only if every module that answered gave its
+    whole list. Otherwise it holds the codes that were found, or is None if there were
+    none: it is never an empty list. ``total`` counts distinct codes and is None when
+    the stored codes were not fully read.
     """
     import obd
 
@@ -195,17 +243,24 @@ def read_codes(conn) -> dict:
         ("pending", obd.commands.GET_CURRENT_DTC, "pending"),
         ("permanent", permanent, "stored"),
     ):
-        status, codes = _read_code_list(conn, command, state)
+        status, codes, answered = _read_code_list(conn, command)
         if status == NO_RESPONSE:  # reading twice is harmless; one lost reply is common
-            status, codes = _read_code_list(conn, command, state)
-        if kind == "permanent" and status == NO_RESPONSE and result["read"]["stored"] == OK:
+            status, again, heard = _read_code_list(conn, command)
+            codes, answered = {**codes, **again}, answered or heard
+        if kind == "permanent" and status == NO_RESPONSE and not answered \
+                and result["read"]["stored"] == OK:
             # Cars without mode 0A do not refuse a broadcast request, they ignore it.
             status = NOT_SUPPORTED
-        result[kind] = codes
+        result[kind] = None if status != OK and not codes else [
+            {"code": code, "description": text, "state": state} for code, text in codes.items()]
         result["read"][kind] = status
-    result["total"] = None if result["stored"] is None else len(
-        {item["code"] for kind in CODE_KINDS for item in result[kind] or []})
+    result["total"] = len(found_codes(result)) if result["read"]["stored"] == OK else None
     return result
+
+
+def found_codes(codes: dict) -> set[str]:
+    """Every distinct code in a :func:`read_codes` result."""
+    return {item["code"] for kind in CODE_KINDS for item in codes.get(kind) or []}
 
 
 def unread_codes() -> dict:
@@ -225,10 +280,10 @@ def clear_codes(conn) -> dict:
 
     require_link(conn)
     response = conn.query(obd.commands.CLEAR_DTC, force=True)
-    payloads = [bytes(m.data) for m in getattr(response, "messages", None) or []]
+    payloads, lost = _payloads(getattr(response, "messages", None) or [])
     accepted = [data for data in payloads if data[:1] == b"\x44"]
-    refused = [data for data in payloads if data[:1] == b"\x7f"]
-    result = {"cleared": bool(accepted) and not refused, "status": OK, "reason": None,
+    refused = [data for data in payloads if data[:1] == b"\x7f" and data[2:3] != b"\x78"]
+    result = {"cleared": bool(accepted) and not refused and not lost, "status": OK, "reason": None,
               "after": None}
     if refused:
         nrc = "%02X" % refused[0][2] if len(refused[0]) > 2 else None
@@ -238,7 +293,7 @@ def clear_codes(conn) -> dict:
             "On 2018 and newer cars the Security Gateway usually blocks this.")
         if accepted:
             result["reason"] = "Only some modules cleared their codes. " + result["reason"]
-    elif not accepted:
+    elif not accepted or lost:
         result["status"] = NO_RESPONSE
         result["reason"] = ("The car did not confirm the request, so the codes may still be "
                             "there. Read them again to check.")

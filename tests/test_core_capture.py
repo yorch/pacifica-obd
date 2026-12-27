@@ -12,10 +12,11 @@ import threading
 from pathlib import Path
 
 from fake_elm import FAKE_VIN, FakeElm, FakeModule
-from pacifica_obd import capture, report
+from pacifica_obd import capture, private_files, report
 from pacifica_obd.obd_generic import unread_codes
 from pacifica_obd.store import Store
 
+VIN = FAKE_VIN
 OTHER_VIN = "2C4TESTPAC2F2CA32"
 MISFIRE = ("P0300", 0x00, 0x09)
 
@@ -31,8 +32,8 @@ def bench_modules():
     ]
 
 
-def temp_store() -> Store:
-    folder = Path(tempfile.mkdtemp())
+def temp_store(folder: Path | None = None) -> Store:
+    folder = folder or Path(tempfile.mkdtemp())
     return Store(folder / "t.db", folder / "t.jsonl")
 
 
@@ -240,6 +241,12 @@ def test_an_unknown_ai_price_is_not_stored_as_free():
     assert costs == [None, 0.0], costs
 
 
+def test_a_partial_vin_gives_no_model_year():
+    from pacifica_obd.profiles import year_from_vin
+    assert year_from_vin("1A4AAAAA0MA000001") == 2021
+    assert year_from_vin("A4AAAAA0MA000001") is None and year_from_vin(None) is None
+
+
 def test_formats_are_checked_before_work():
     assert report.check_formats("JSON, html,") == ["json", "html"]
     for bad in ("pdf", "json,pdf", "", []):
@@ -248,6 +255,143 @@ def test_formats_are_checked_before_work():
         except ValueError:
             continue
         raise AssertionError(bad)
+
+
+VIN_COLUMNS = (("vehicles", "vin"), ("sessions", "vin"), ("modules", "vin"),
+               ("modules", "vin_read"), ("dtcs", "vin"), ("dtc_reads", "vin"),
+               ("readings", "vin"), ("samples", "vin"))
+
+
+def _store_vins_as(folder: Path, *replacements: tuple[str, bytes]) -> None:
+    """Rewrite stored VINs as the bytes an older version wrote."""
+    conn = sqlite3.connect(folder / "t.db")
+    for table, column in VIN_COLUMNS:
+        for vin, raw in replacements:
+            conn.execute(f"UPDATE {table} SET {column} = ? WHERE {column} = ?", (raw, vin))
+    conn.commit()
+    conn.close()
+
+
+def test_vins_stored_as_bytes_become_text_and_no_row_is_lost():
+    folder = Path(tempfile.mkdtemp())
+    cut, odd = VIN[1:], "ODD"          # the library that read them could drop an end
+    store = temp_store(folder)
+    sessions = {}
+    for vin in (VIN, cut, odd):
+        sid = sessions[vin] = store.start_session("scan")
+        store.upsert_vehicle(vin)
+        store.add_module(sid, vin, "obd", {"request_id": "7E0", "vin": vin})
+        store.add_dtcs(sid, vin, "obd", "PCM", [{"code": "P0300", "status": "stored"}])
+        store.add_reading(sid, vin, "can-c", "7E0", "F187", "Part", "41", "A", "ok")
+        store.add_sample(sid, vin, "can-c", "PCM", "0C", "RPM", 1.0, "1")
+        store.finish_session(sid, "ok", vin)
+    store.close()
+    _store_vins_as(folder, (VIN, VIN.encode()), (cut, cut.encode()), (odd, b"\xff\x00"))
+    # The car was scanned again since, so it has a proper row as well.
+    conn = sqlite3.connect(folder / "t.db")
+    conn.execute("INSERT INTO vehicles (vin, first_seen, last_seen) VALUES (?, '2030', '2030')",
+                 (VIN,))
+    conn.commit()
+    before = {table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+              for table, _column in VIN_COLUMNS}
+    conn.close()
+
+    # A read-only open cannot rewrite anything, but it must be able to read.
+    old = Store(folder / "t.db", folder / "t.jsonl", readonly=True)
+    assert old.session(sessions[VIN])["vin"] == VIN
+    assert capture.dump_from_session(old, sessions[VIN])["vehicle"]["vin"] == VIN
+    assert capture.dump_from_session(old, sessions[odd]) is not None
+    old.close()
+
+    for _again in range(2):
+        store = temp_store(folder)
+        for vin in (VIN, cut):
+            assert {name: len(rows) for name, rows in store.vehicle_summary(vin).items()
+                    if name != "vin"} == {"dtcs": 1, "modules": 1, "readings": 1, "samples": 1}
+        assert len(store.vehicles()) == 3, "one line per vehicle"
+        assert store.latest_vehicle()["vin"] == VIN
+        assert all(isinstance(row["vin"], str) for row in store.sessions())
+        store.close()
+        conn = sqlite3.connect(folder / "t.db")
+        after = {table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                 for table, _column in VIN_COLUMNS}
+        assert after == before, "a row was lost"
+        # What is no VIN is kept exactly as it was.
+        assert conn.execute("SELECT vin FROM sessions WHERE id = ?",
+                            (sessions[odd],)).fetchone() == (b"\xff\x00",)
+        conn.close()
+
+
+def test_only_our_own_files_are_made_private():
+    folder = Path(tempfile.mkdtemp())
+    pipe, shared = folder / "log", folder / "shared"
+    os.mkfifo(pipe, 0o666)
+    os.chmod(pipe, 0o666)
+    shared.mkdir()
+    os.chmod(shared, 0o1777)           # like /tmp
+    private_files.tighten(pipe)
+    private_files.make_dir(shared)
+    assert stat.S_IMODE(pipe.stat().st_mode) == 0o666, "a device or pipe belongs to others too"
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o1777
+    # Writing to one must not put a file in its place either.
+    reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+    private_files.write_text(pipe, "report")
+    assert os.read(reader, 100) == b"report" and stat.S_ISFIFO(pipe.stat().st_mode)
+    os.close(reader)
+
+
+def test_the_default_range_covers_known_modules_outside_it():  # SAFE-5
+    body = FakeModule("620", response="504", dtcs=[("B1234", 0, 0x09)])
+    elm = FakeElm([body, FakeModule("7E0")])
+    found = capture.discover(elm, bus="both")
+    assert {m["request_id"] for m in found["modules"]} == {"620", "7E0"}, found
+    codes = capture.scan_codes(elm)
+    assert codes["total_dtcs"] == 1, codes
+    snapshot, _ = full_capture(modules=[body], start=0x700, end=0x7FF)
+    assert [m["request_id"] for m in snapshot["modules"]] == ["620"], snapshot
+    # A few known addresses, not a sweep; and a range the user chose is kept to.
+    probed = {command for command in elm.sent if command.startswith("ATSH")}
+    assert len(probed) < 0x100 + 4 and "ATSH 500" not in probed
+    elm.sent.clear()
+    capture.discover(elm, start=0x7E0, end=0x7E1)
+    assert "ATSH 620" not in elm.sent
+
+
+def test_a_code_reported_both_ways_is_counted_once():  # SAFE-9
+    elm = FakeElm([FakeModule("7E0", dtcs=[("P0171", 0, 0x09)])])
+    snapshot = capture.capture_snapshot(elm, start=0x7E0, end=0x7E0)
+    generic = {"stored": [{"code": "P0171"}, {"code": "P0300"}], "pending": [],
+               "permanent": None, "total": 2,
+               "read": {"stored": "ok", "pending": "ok", "permanent": "not_supported"}}
+    dump = capture.assemble_dump(snapshot=snapshot, generic={"dtcs": generic})
+    assert dump["totals"]["dtcs"] == 2, dump["totals"]
+
+
+def test_a_partial_engine_list_keeps_its_codes_and_its_status():  # SAFE-3
+    store = temp_store()
+    session = store.start_session("dtc")
+    store.add_generic_codes(session, None, {
+        "stored": [{"code": "P0301"}], "pending": None, "permanent": None, "total": None,
+        "read": {"stored": "no_response", "pending": "ok", "permanent": "negative"}})
+    codes = capture.dump_from_session(store, session)["generic"]["dtcs"]
+    assert [d["code"] for d in codes["stored"]] == ["P0301"] and codes["total"] is None, codes
+    assert codes["read"]["stored"] == "no_response" and codes["permanent"] is None, codes
+
+
+def test_only_a_real_vin_identifies_a_module():  # SAFE-13
+    elm = FakeElm([FakeModule("7E0", dids={0xF190: b"UNPROGRAMMED".hex(), 0xF187: b"P1".hex()})])
+    rows = capture.discover(elm, start=0x7E0, end=0x7E0)["modules"]
+    capture.identify_modules(elm, rows)
+    assert "vin" not in rows[0] and rows[0]["part_number"] == "P1", rows
+
+
+def test_unsupported_is_told_apart_from_refused():  # SAFE-10
+    for reply, status in (("7F1911", "not_supported"), ("7F1912", "not_supported"),
+                          ("7F1922", "negative")):
+        elm = FakeElm([FakeModule("753", replies={"1902FF": reply})])
+        record = capture.scan_codes(elm, module="753")
+        assert record["modules"][0]["status"] == status and record["incomplete"], record
+        assert record["total_dtcs"] is None, record
 
 
 if __name__ == "__main__":

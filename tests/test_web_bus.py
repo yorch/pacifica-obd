@@ -53,7 +53,7 @@ def test_a_bus_holding_stream_refuses_other_jobs_with_bus_busy():
         for kwargs in ({}, {"exclusive": True}):
             try:
                 worker.submit(lambda ctx: "x", name="scan", **kwargs)
-                raise AssertionError("a second bus operation was allowed while a stream held the bus")
+                raise AssertionError("a second operation ran while a stream held the bus")
             except BusBusy as exc:
                 assert "watch" in str(exc)
         assert stream.future.result(timeout=5) == "stream"
@@ -465,6 +465,30 @@ def test_a_job_can_be_submitted_the_moment_a_stream_ends():
             worker.submit(lambda ctx: "scan", name="scan", exclusive=True).future.result(timeout=5)
     finally:
         worker.stop()
+
+
+def test_a_failed_database_open_is_tried_again_but_not_every_time():
+    class Db:
+        def __init__(self, available):
+            self.available = available
+
+    calls = []
+
+    def factory():
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("locked")
+        return Db(len(calls) == 3)
+
+    worker = BusWorker(FakeBackend())
+    worker.store_factory = factory
+    assert worker.store() is None and worker.store() is None and len(calls) == 1
+    worker._store_retry_at = 0  # the wait is over
+    assert worker.store().available is False and worker.store() and len(calls) == 2
+    worker._store_retry_at = 0
+    assert worker.store().available and len(calls) == 3
+    worker._store_retry_at = 0
+    assert worker.store().available and len(calls) == 3, "a working database is kept"
 
 
 if __name__ == "__main__":

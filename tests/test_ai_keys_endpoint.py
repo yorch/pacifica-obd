@@ -244,5 +244,25 @@ def test_a_key_file_others_can_read_is_reported_not_a_server_error():
     support.run(app, body)
 
 
+def test_an_address_typed_with_a_key_replaces_the_saved_one():
+    app = _start()
+
+    async def body(client):
+        await _put(client, provider="openai", model="m", base_url=OTHER)
+        saved = await _key(client, "openai", base_url=PROXY)
+        config = (await client.get("/api/ai/config")).json()
+        assert saved["selected"] is True and config["state"] == "ready", config
+        assert config["effective_base_url"] == PROXY and config["model"] == "m"
+        # An address the environment sets cannot be replaced, so the key is no use there.
+        os.environ["PACIFICA_OBD_AI_BASE_URL"] = OTHER
+        saved = await _key(client, "openai", base_url=PROXY)
+        assert saved["selected"] is False and "address" in saved["reason"], saved
+
+    try:
+        support.run(app, body)
+    finally:
+        os.environ.pop("PACIFICA_OBD_AI_BASE_URL", None)
+
+
 if __name__ == "__main__":
     support.run_tests(globals(), "AI key-endpoint")

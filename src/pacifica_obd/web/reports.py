@@ -209,7 +209,7 @@ def _codes_by_module(dump: dict) -> dict[tuple, dict[tuple, dict]]:
                 for dtc in module["dtcs"]}
     codes = (dump.get("generic") or {}).get("dtcs") or {}
     for kind in ("stored", "pending", "permanent"):
-        if codes.get(kind) is not None:
+        if codes.get(kind) is not None and (codes.get("read") or {}).get(kind, "ok") == "ok":
             out[("obd", f"PCM {kind}")] = {
                 (dtc["code"], ""): {**dtc, "state": kind} for dtc in codes[kind]}
     return out
@@ -300,21 +300,25 @@ h2{margin:32px 0 10px;font-size:18px;border-bottom:1px solid var(--line);padding
 h3{margin:18px 0 6px;font-size:15px;color:var(--mut)}
 .mono,.vin{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
 .sub{color:var(--mut);font-size:13px}
-header.hero{border:1px solid var(--line);border-radius:14px;padding:20px 22px;background:var(--soft)}
+header.hero{border:1px solid var(--line);border-radius:14px;padding:20px 22px;
+  background:var(--soft)}
 .cards{display:flex;gap:12px;flex-wrap:wrap;margin-top:16px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 16px;flex:1;min-width:140px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 16px;
+  flex:1;min-width:140px}
 .card .k{color:var(--mut);font-size:11px;text-transform:uppercase;letter-spacing:.08em}
 .card .v{font-size:22px;font-weight:600;margin-top:4px}
 table{width:100%;border-collapse:collapse;margin:8px 0;font-size:14px}
 th,td{text-align:left;padding:7px 9px;border-bottom:1px solid var(--line);vertical-align:top}
 th{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.05em}
-.pill{display:inline-block;padding:1px 8px;border-radius:999px;background:var(--pill);font-size:12px}
+.pill{display:inline-block;padding:1px 8px;border-radius:999px;background:var(--pill);
+  font-size:12px}
 .pill.ok{background:#e6f5ec;color:var(--ok)}.pill.warn{background:#fdf1df;color:var(--warn)}
 .pill.bad{background:#fdeae8;color:var(--bad)}
 details{border:1px solid var(--line);border-radius:10px;margin:8px 0;padding:4px 12px}
 summary{cursor:pointer;padding:8px 0;font-weight:600}
 .empty{color:var(--mut);font-style:italic}
-.banner{border:1px solid var(--line);border-radius:8px;padding:10px 14px;margin:12px 0;background:var(--soft)}
+.banner{border:1px solid var(--line);border-radius:8px;padding:10px 14px;margin:12px 0;
+  background:var(--soft)}
 footer{margin-top:36px;color:var(--mut);font-size:12px;text-align:center}
 @media print{
  body{font-size:11pt}.wrap{max-width:none;padding:0}
@@ -346,8 +350,8 @@ _UNREAD_TEXT = {
 }
 
 
-def _unread(status: str | None) -> str:
-    why = _UNREAD_TEXT.get(status or "not_read", status)
+def _unread(status: str | None, detail: str | None = None) -> str:
+    why = detail or _UNREAD_TEXT.get(status or "not_read", status)
     return f'<p class="empty"><b>Not read:</b> {_e(why)}.</p>'
 
 
@@ -363,7 +367,7 @@ def _dtc_table(dtcs: list[dict]) -> str:
 
 def _module_codes(module: dict) -> str:
     if module.get("dtc_status", "ok") != "ok":  # absent in dumps of older versions
-        return _unread(module["dtc_status"])
+        return _unread(module["dtc_status"], module.get("dtc_detail"))
     dtcs = module.get("dtcs") or []
     counted = [dtc for dtc in dtcs if is_counted(dtc)]
     past = [dtc for dtc in dtcs if dtc.get("state") == "history"]
@@ -379,10 +383,10 @@ def _generic_codes(codes: dict) -> str:
     out = []
     for kind, title in (("stored", "Stored"), ("pending", "Pending (seen once)"),
                         ("permanent", "Permanent")):
-        found = codes.get(kind)
+        found, status = codes.get(kind), (codes.get("read") or {}).get(kind)
         out.append(f"<h3>{title} trouble codes</h3>")
         if found is None:
-            out.append(_unread((codes.get("read") or {}).get(kind)))
+            out.append(_unread(status))
         elif not found:
             out.append('<p class="empty">None.</p>')
         else:
@@ -390,6 +394,9 @@ def _generic_codes(codes: dict) -> str:
                        + "".join(f'<tr><td class="mono"><b>{_e(dtc.get("code"))}</b></td>'
                                  f'<td>{_e(dtc.get("description"))}</td></tr>' for dtc in found)
                        + "</tbody></table>")
+            if status not in (None, "ok"):
+                out.append('<p class="empty"><b>Not complete:</b> another module did not give '
+                           "its list, so there may be more codes.</p>")
     return "".join(out)
 
 
@@ -424,7 +431,8 @@ def render_review_report(dump: dict, *, report_id: str, ai_narrative: str | None
     for module in modules:
         ident = module.get("identification") or {}
         ident_rows = "".join(
-            f'<tr><td>{_e(value.get("name") or did)}<br><span class="sub mono">{_e(did)}</span></td>'
+            f'<tr><td>{_e(value.get("name") or did)}<br>'
+            f'<span class="sub mono">{_e(did)}</span></td>'
             f'<td class="mono">{_e(value.get("hex"))}</td><td>{_e(value.get("ascii"))}</td>'
             f'<td>{_status_pill(value.get("status"))}</td></tr>'
             for did, value in ident.items()

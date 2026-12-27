@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Iterable
 
 from pacifica_obd import private_files
+from pacifica_obd.profiles import looks_like_vin
 from pacifica_obd.uds import dtc_read_status, dtc_state
 
 #: What sqlite3/json raise for values they cannot hold: undecodable text, integers
@@ -132,6 +134,28 @@ CREATE TABLE IF NOT EXISTS ai_messages (
 CREATE INDEX IF NOT EXISTS idx_ai_messages ON ai_messages(conversation_id, id);
 """
 
+#: Every column that holds a VIN.
+_VIN_COLUMNS = (("vehicles", "vin"), ("sessions", "vin"), ("modules", "vin"),
+                ("modules", "vin_read"), ("dtcs", "vin"), ("dtc_reads", "vin"),
+                ("readings", "vin"), ("samples", "vin"))
+#: What may be such a VIN: the library that read it could also lose a character or two.
+_STORED_VIN = re.compile(rb"[A-HJ-NPR-Za-hj-npr-z0-9]{8,17}")
+
+
+def _vins_to_text(conn: sqlite3.Connection) -> None:
+    """Turn the VINs an older version stored as bytes into text, so that they match.
+
+    Safe to repeat. No row is ever removed: bytes that are no VIN stay as they are, and
+    so does a vehicle that also has a text row (the VIN is the key of that table).
+    """
+    for table, column in _VIN_COLUMNS:
+        # Every blob sorts after every text, so this finds them through the index.
+        rows = conn.execute(f"SELECT DISTINCT {column} FROM {table} WHERE {column} >= x''")
+        for (value,) in rows.fetchall():
+            if isinstance(value, bytes) and _STORED_VIN.fullmatch(value):
+                conn.execute(f"UPDATE OR IGNORE {table} SET {column} = ? WHERE {column} = ?",
+                             (value.decode("ascii"), value))
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -142,6 +166,12 @@ def _text(value) -> str | None:
     if value is None:
         return None
     return str(value).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _row(row: sqlite3.Row) -> dict:
+    """A row as a dict. Bytes become text: no reader expects them (see _vins_to_text)."""
+    return {key: value.decode("utf-8", "backslashreplace") if isinstance(value, bytes)
+            else value for key, value in zip(row.keys(), row)}
 
 
 def _real(value) -> float | None:
@@ -218,6 +248,11 @@ class Store:
                 except sqlite3.Error:
                     pass
             conn.commit()
+            try:
+                _vins_to_text(conn)
+                conn.commit()
+            except sqlite3.Error:  # tried again at the next start; reads cope meanwhile
+                conn.rollback()
             self._conn = conn
         except (sqlite3.Error, OSError):
             self._conn = None
@@ -294,7 +329,7 @@ class Store:
             if self._conn is None:
                 return []
             try:
-                return [dict(row) for row in self._conn.execute(sql, params).fetchall()]
+                return [_row(row) for row in self._conn.execute(sql, params).fetchall()]
             except _BAD_VALUE:
                 try:
                     self._conn.rollback()
@@ -437,15 +472,15 @@ class Store:
 
     # -- queries -----------------------------------------------------------
     def vehicles(self) -> list[dict]:
-        """Known vehicles, newest first (rows keyed by raw bytes are skipped).
-
-        Older versions could store a VIN as bytes, which no screen can show.
-        """
-        return self._query("SELECT * FROM vehicles WHERE typeof(vin) = 'text'"
-                           " ORDER BY last_seen DESC")
+        """Known vehicles, newest first, each VIN once."""
+        rows: dict[str, dict] = {}
+        for row in self._query("SELECT * FROM vehicles ORDER BY last_seen DESC"):
+            rows.setdefault(row["vin"], row)
+        return list(rows.values())
 
     def latest_vehicle(self) -> dict | None:
-        return next(iter(self.vehicles()), None)
+        """The newest vehicle with a whole VIN: an older version could store part of one."""
+        return next((row for row in self.vehicles() if looks_like_vin(row["vin"])), None)
 
     def add_sample(self, session_id: int | None, vin: str | None, bus: str, module: str,
                    did: str, name: str | None, value_num: float | None, value_text: str | None,

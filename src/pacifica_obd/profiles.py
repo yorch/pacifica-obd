@@ -65,6 +65,10 @@ _PHEV_ADDRESSES: dict[str, list[tuple[str, int, int]]] = {
 }
 
 
+#: The request IDs a scan covers unless told otherwise.
+SCAN_START, SCAN_END = 0x700, 0x7FF
+
+
 def addresses(bus: str, powertrain: str | None = None) -> list[tuple[str, int, int]]:
     """Known (module, request_id, response_id) rows for a bus."""
     out = list(MODULE_ADDRESSES.get(bus, []))
@@ -154,7 +158,8 @@ _VIN_YEAR_CODES = {
 
 
 def year_from_vin(vin: str | None) -> int | None:
-    if not vin or len(vin) < 10:
+    # A partial VIN (old scans lost a character) has the year in an unknown position.
+    if not vin or len(vin) != 17:
         return None
     return _VIN_YEAR_CODES.get(vin[9].upper())
 

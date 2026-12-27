@@ -79,7 +79,7 @@ from pacifica_obd.diag_session import (
     confirm_unlock,
     prepare_unlock,
 )
-from pacifica_obd.elm import Elm327, Elm327Error
+from pacifica_obd.elm import Elm327, Elm327Error, OutcomeUnknown
 from pacifica_obd.fca_keys import resolve_builtin
 from pacifica_obd.obd_link import ElmObd
 from pacifica_obd.pacifica_data import module_row, modules as known_modules
@@ -146,7 +146,7 @@ _BUS_LABELS = {
 _READ_TEXT = {
     "no_response": "no answer",
     "negative": "refused by the module",
-    "not_supported": "not supported by this car",
+    "not_supported": "not supported",
     "not_read": "not read",
 }
 _CODE_KINDS = (("stored", "Stored"), ("pending", "Pending"), ("permanent", "Permanent"))
@@ -1328,8 +1328,10 @@ class PacificaTui(App[None]):
         if isinstance(stale, tuple):
             stale[0].close()  # no protocol restore: nobody is listening
         self._post_quiet(self._refresh_status)
-        self._post(self._log_err, f"{label}: the adapter was lost ({exc}). Check the cable, "
-                                  "then press c to reconnect.")
+        # After a write, "reconnect" alone would invite sending it again.
+        what = f"{exc}" if isinstance(exc, OutcomeUnknown) else f"the adapter was lost ({exc})."
+        self._post(self._log_err, f"{label}: {what} Check the cable, then press c to "
+                                  "reconnect.")
 
     def _warn(self, message: str) -> None:
         """Warning line for worker threads (marshalled to the UI thread)."""
@@ -1932,7 +1934,7 @@ class PacificaTui(App[None]):
                     f"{name} {value}" for name, value in info["ignored_ids"].items()) + ". "
         result = prepare_unlock(elm, self._leases, bus=bus, module=module, level=level,
                                 provider=provider, generation=str(self._generation),
-                                timeout_ms=DEFAULT_TIMEOUT_MS)
+                                timeout_ms=DEFAULT_TIMEOUT_MS, cancel=self._cancel)
         self._event("security", module, {"bus": bus, "level": level, "status": result["status"]})
         if result["status"] == "preview":
             self._post(self._security_confirm_key, elm, bus, module, level, result,
@@ -1978,7 +1980,8 @@ class PacificaTui(App[None]):
         """Send the reviewed key once, against the seed it was computed from."""
         self._security_section(bus, module, level, "Security unlock")
         result = confirm_unlock(elm, self._leases, token, bus=bus, module=module, level=level,
-                                generation=str(self._generation), timeout_ms=DEFAULT_TIMEOUT_MS)
+                                generation=str(self._generation), timeout_ms=DEFAULT_TIMEOUT_MS,
+                                cancel=self._cancel)
         self._event("security", module, {"bus": bus, "level": level, "status": result["status"],
                                          "nrc": result.get("nrc"), "sent": result["sent"]})
         if not result["sent"] and result.get("reason"):
@@ -2120,7 +2123,15 @@ class PacificaTui(App[None]):
         self._post(self._section, f"{label} — {_module_label(module)} on {_bus_label(bus)}")
         # Reuses an unlocked session; a new one would lock the module again.
         session = elm.open(bus, module, timeout_ms=DEFAULT_TIMEOUT_MS)
-        result = send(elm, session.response_id)
+        if self._cancel.is_set():
+            self._post(self._line, f"{label} stopped; nothing was sent.", "yellow")
+            return
+        try:
+            result = send(elm, session.response_id)
+        except OutcomeUnknown as exc:
+            self._event(record, module, {"bus": bus, **details, "status": "unknown",
+                                         "reason": str(exc)})
+            raise
         self._event(record, module, {"bus": bus, **details, "status": result["status"],
                                      "nrc": result["nrc"], "raw": result["raw"]})
         rows, style = _outcome_rows(result)
@@ -2353,12 +2364,12 @@ class PacificaTui(App[None]):
         rows: list[tuple[str, ...]] = []
         for kind, label in _CODE_KINDS:
             status = codes["read"][kind]
+            rows += [(label, dtc["code"], dtc["description"] or "") for dtc in codes[kind] or []]
             if status != "ok":
-                rows.append((label, "—", _READ_TEXT.get(status, status)))
+                why = _READ_TEXT.get(status, status)
+                rows.append((label, "—", f"incomplete: {why}" if codes[kind] else why))
             elif not codes[kind]:
                 rows.append((label, "none", ""))
-            else:
-                rows += [(label, dtc["code"], dtc["description"] or "") for dtc in codes[kind]]
         self._post(self._write_table, "Engine trouble codes (modes 03/07/0A)",
                    ["List", "Code", "Description"], rows)
         # Many cars have no permanent list, but every car must have the stored one.
@@ -2368,7 +2379,7 @@ class PacificaTui(App[None]):
         found = len({dtc["code"] for kind, _label in _CODE_KINDS for dtc in codes[kind] or []})
         text, style = f"{found} engine code(s).", "bold red" if found else "green"
         if failed:
-            text = f"The {' and '.join(failed)} codes could not be read. " + (
+            text = f"The {' and '.join(failed)} codes could not be read completely. " + (
                 text if found else "This is not a clean result.")
             style = "bold red" if found else "bold yellow"
         self._post(self._line, text, style)
@@ -2476,20 +2487,13 @@ class PacificaTui(App[None]):
                                  progress=self._progress)
         store = self._writable_store()
         rows: list[tuple[str, ...]] = []
-        wait = read_wait(DEFAULT_TIMEOUT_MS)
-        selected = None
+        if identify:
+            capture.identify_modules(elm, found["modules"], timeout_ms=DEFAULT_TIMEOUT_MS,
+                                     cancel=self._cancel)
         for module in found["modules"]:
             rid, extra = module["request_id"], ""
             if identify and not self._cancel.is_set():
-                if module["bus"] != selected:
-                    configure_bus(elm, module["bus"], DEFAULT_TIMEOUT_MS)
-                    selected = module["bus"]
-                expected = capture.open_module(elm, rid, wait=wait) or module["response_id"]
-                records = {did: read_did(elm, did, wait, expect_header=expected)
-                           for did in (0xF190, 0xF187)}
-                module["vin"] = capture.vin_of(records.values())
-                module["part_number"] = did_ascii(records[0xF187]) or None
-                extra = " / ".join(filter(None, (module["vin"], module["part_number"]))) \
+                extra = " / ".join(filter(None, (module.get("vin"), module.get("part_number")))) \
                     or "not reported"
             if store is not None:
                 store.add_module(self._session, vin, module["bus"], module)

@@ -123,7 +123,7 @@ def register_vins(vins: Iterable[str]) -> None:
     with separators, which a VIN *shape* alone cannot recognise."""
     global _KNOWN_VINS
     found = {str(vin).strip().upper() for vin in vins if vin}
-    _KNOWN_VINS |= {vin for vin in found if re.fullmatch(rf"[{_VIN_CHAR}]{{17}}", vin)}
+    _KNOWN_VINS |= {vin for vin in found if _is_vin(vin)}
 
 
 def known_vins() -> frozenset[str]:
@@ -132,6 +132,12 @@ def known_vins() -> frozenset[str]:
 
 def _vin_shaped(text: str) -> bool:
     return any(c.isdigit() for c in text) and any(c.isalpha() for c in text)
+
+
+def _is_vin(text: str) -> bool:
+    """A whole VIN, or most of one: an older version stored some without their ends."""
+    return bool(re.fullmatch(rf"[{_VIN_CHAR}]{{{_MIN_TEXT_PART},17}}", text)) and (
+        len(text) == 17 or _vin_shaped(text))
 
 
 @lru_cache(maxsize=64)
@@ -146,11 +152,11 @@ def _as_decimals(vin: str) -> re.Pattern:
 
 def _part_of(vin: str, text: str, size: int) -> tuple[int, int] | None:
     """The first piece of ``vin`` of at least ``size`` characters inside ``text``."""
-    for offset in range(17 - size + 1):
+    for offset in range(len(vin) - size + 1):
         start = text.find(vin[offset:offset + size])
         if start >= 0:
             end, at = start + size, offset + size
-            while end < len(text) and at < 17 and text[end] == vin[at]:
+            while end < len(text) and at < len(vin) and text[end] == vin[at]:
                 end, at = end + 1, at + 1
             return start, end
     return None
@@ -246,14 +252,14 @@ def vin_spans(text: str, vin: str | None = None) -> list[tuple[int, int, str]]:
         while start >= 0:
             spans.append((start, start + len(known), known))
             start = upper.find(known, start + 1)
-        if len(known) == 17:
+        if _is_vin(known):
             for pattern in (_spelled_out(known), _as_decimals(known)):
                 spans += [(m.start(), m.end(), known) for m in pattern.finditer(text)]
             position = 0
             while part := _part_of(known, upper[position:], _MIN_TEXT_PART):
                 spans.append((position + part[0], position + part[1], known))
                 position += part[1]
-    spans += _hex_spans(text, [known for known in vins if len(known) == 17])
+    spans += _hex_spans(text, [known for known in vins if _is_vin(known)])
     merged: list[tuple[int, int, str]] = []
     for start, end, found in sorted(spans, key=lambda s: (s[0], -s[1])):
         if merged and start < merged[-1][1]:
@@ -396,7 +402,7 @@ class StreamRedactor:
             head = self._buffer[max(0, end - 2 * _LONGEST_VIN):end]
             opened = _OPEN_SECRET.search(head)
             back = max(len(head) - opened.start() if opened else 0, _open_vin(head),
-                       _open_hex(self._buffer, end))
+                       _open_decimals(head), _open_hex(self._buffer, end))
             if back:
                 end = self._word_start(end - back)
         return max(0, end)
@@ -455,11 +461,28 @@ def _open_vin(head: str) -> int:
     """How many characters at the end of ``head`` begin a registered VIN."""
     places = [i for i, char in enumerate(head) if char.isalnum()][-17:]
     letters = "".join(head[i] for i in places).upper()
+    back = 0
     for vin in _KNOWN_VINS:
-        for size in range(min(16, len(letters)), 2, -1):
-            if letters.endswith(vin[:size]):
-                return len(head) - places[-size]
-    return 0
+        for size in range(min(len(vin) - 1, len(letters)), 0, -1):
+            if letters.endswith(vin[:size]) and (
+                    size > 2 or not head[:places[-size]][-1:].isalnum()):
+                # One or two characters count only at the start of a word: "2 C "
+                back = max(back, len(head) - places[-size])
+                break
+    return back
+
+
+def _open_decimals(head: str) -> int:
+    """How many characters at the end of ``head`` begin a registered VIN as decimals."""
+    numbers = list(re.finditer(r"\d+", head))[-16:]
+    back = 0
+    for vin in _KNOWN_VINS:
+        codes = [str(ord(char)) for char in vin]
+        for size in range(min(len(vin) - 1, len(numbers)), 0, -1):
+            if [match.group() for match in numbers[-size:]] == codes[:size]:
+                back = max(back, len(head) - numbers[-size].start())
+                break
+    return back
 
 
 def _open_hex(buffer: str, end: int) -> int:

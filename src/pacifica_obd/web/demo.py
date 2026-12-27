@@ -44,13 +44,25 @@ _MODULES = {
 }
 
 
+_folder: str | None = None
+
+
+def discard_data() -> None:
+    """Remove the folder :func:`isolate_data` made, if it did."""
+    if _folder is not None:
+        shutil.rmtree(_folder, ignore_errors=True)
+
+
 def isolate_data() -> str:
     """Send everything this process stores to a folder of its own, for this run only.
 
     Database, log, reports, battery presets and assistant settings all follow
     ``PACIFICA_OBD_HOME``. A demo must neither read nor add to the user's history.
     """
-    home = tempfile.mkdtemp(prefix="pacifica-obd-demo-")
+    global _folder
+    home = _folder = tempfile.mkdtemp(prefix="pacifica-obd-demo-")
+    # The app removes it when it shuts down, since a SIGTERM ends the process without
+    # running this. This covers an app that never got to run.
     atexit.register(shutil.rmtree, home, ignore_errors=True)
     os.environ["PACIFICA_OBD_HOME"] = home
     for name in ("PACIFICA_OBD_DB", "PACIFICA_OBD_LOG", "PACIFICA_OBD_NO_LOG"):

@@ -84,9 +84,9 @@ def test_all_module_dtcs_decodes_and_keeps_every_target():
     assert [dtc["code"] for dtc in by_id["7E0"]["dtcs"]] == ["P0300"]
     assert by_id["7E0"]["dtcs"][0]["flags"] == ["confirmed"]
     assert by_id["7E1"]["status"] == "ok" and by_id["7E1"]["dtcs"] == []
-    assert by_id["7E2"]["status"] == "negative"
+    assert by_id["7E2"]["status"] == "not_supported"  # 7F 19 11
     assert result["total_dtcs"] == 1
-    assert result["incomplete"] is True  # the negative module is surfaced, not hidden
+    assert result["incomplete"] is True  # that module is surfaced, not hidden
     assert _no_manual_flow_control(adapter)
 
 

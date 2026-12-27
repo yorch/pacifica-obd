@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 
 from pacifica_obd import pacifica_data
+from pacifica_obd.profiles import SCAN_END, SCAN_START
 from pacifica_obd.uds import dtc_state
 
 READY, ATTENTION, DO_NOT_DRIVE, INCOMPLETE = "READY", "ATTENTION", "DO_NOT_DRIVE", "INCOMPLETE"
@@ -34,11 +35,18 @@ _SAFETY_RANGES = {
               (0xC1000, 0xC1249)),
     "steering": ((0xC0051, 0xC005F), (0xC0131, 0xC05FF), (0xC060B, 0xC0614)),
 }
+#: Every one of these cars has these four, so silence from one is a gap in the check.
+#: A related module (occupant classification, brake booster) does not stand in for it.
+REQUIRED = {"744": "airbag controller", "747": "brake controller (ABS)",
+            "75A": "power steering controller", "7E0": "engine computer"}
+#: Plain names where the dataset's own is long: it lists every engine family for 7E0.
+_NAMES = {"7E0": "Engine computer"}
 _CODE = re.compile(r"[PCBU][0-9A-F]{4}")
 
 _STATUS_TEXT = {
     "no_response": "did not answer", "negative": "refused the request",
-    "not_supported": "does not support the request", "not_read": "was not read",
+    "not_supported": "does not support reading trouble codes, so it cannot be checked",
+    "not_read": "was not read",
 }
 _KIND_TEXT = {"stored": "stored engine codes", "pending": "pending engine codes",
               "permanent": "permanent engine codes"}
@@ -68,8 +76,7 @@ def safety_system(code, module=None) -> str | None:
 
 
 def _module_name(module) -> str:
-    row = pacifica_data.module_row(module) or {}
-    name = row.get("name")
+    name = _NAMES.get(module) or (pacifica_data.module_row(module) or {}).get("name")
     return f"{name} ({module})" if name else f"module {module}"
 
 
@@ -82,7 +89,8 @@ def assess(discovery: dict | None = None, dtcs: dict | None = None,
            generic: dict | None = None, readiness: dict | None = None) -> dict:
     """``{"level", "reasons": [str], "missing": [str]}`` for one pre-trip check.
 
-    ``discovery``  ``{"modules": [{"request_id"}], "cancelled"}``
+    ``discovery``  ``{"modules": [{"request_id"}], "cancelled"}``, optionally with the
+                   ``buses`` and ``range`` it covered
     ``dtcs``       ``{"modules": [{"request_id", "status", "dtcs"}], "cancelled"}``
     ``generic``    :func:`obd_generic.read_codes`
     ``readiness``  :func:`obd_generic.read_readiness`
@@ -97,7 +105,7 @@ def assess(discovery: dict | None = None, dtcs: dict | None = None,
     read = _assess_modules(dtcs, danger, attention, notes, missing)
     _check_coverage(discovery, dtcs, read, missing)
     _assess_generic(generic, dtcs, danger, attention, missing)
-    _assess_readiness(readiness, attention, notes, missing)
+    _assess_readiness(readiness, generic, attention, notes, missing)
 
     if danger:
         level = DO_NOT_DRIVE
@@ -156,11 +164,21 @@ def _check_coverage(discovery, dtcs, read: set[str], missing) -> None:
         return
     asked = {str(m.get("request_id") or "").upper() for m in dtcs.get("modules") or []}
     missing += [f"{_module_name(module)} was not read" for module in sorted(found - asked)]
-    ecus = {pacifica_data.ecu_for_request(module) for module in found | asked}
-    for system, members in SAFETY_ECUS.items():
-        # Every one of these cars has all three, so silence is a gap, not an absence.
-        if not ecus & members:
-            missing.append(f"No {system} module answered")
+    missing += [f"The {name} ({module}) did not answer"
+                for module, name in REQUIRED.items() if module not in found | asked]
+    _check_scope(dtcs if discovery is None else discovery, missing)
+
+
+def _check_scope(scan: dict, missing) -> None:
+    """Name what a scan left out, if it says which buses and addresses it covered."""
+    buses = scan.get("buses")
+    if buses:
+        missing += [f"The {name} network ({bus}) was not checked"
+                    for bus, name in (("can-c", "main"), ("can-ihs", "comfort"))
+                    if bus not in buses]
+    span = scan.get("range")
+    if span and span != ["%03X" % SCAN_START, "%03X" % SCAN_END]:
+        missing.append(f"Only module addresses {span[0]} to {span[1]} were checked")
 
 
 def _assess_generic(generic, dtcs, danger, attention, missing) -> None:
@@ -172,7 +190,8 @@ def _assess_generic(generic, dtcs, danger, attention, missing) -> None:
         status = read.get(kind) or ("ok" if generic.get(kind) is not None else "not_read")
         if status == "ok" or (status == "not_supported" and kind != "stored"):
             continue
-        missing.append(f"The {text} could not be read")
+        missing.append(f"The {text} could not be read"
+                       + (" completely" if generic.get(kind) else ""))
     # Mode 03 has no "active now" bit. If a module reported the same code with one,
     # trust that; otherwise assume the worst.
     inactive, active, reported = set(), set(), set()
@@ -201,12 +220,16 @@ def _assess_generic(generic, dtcs, danger, attention, missing) -> None:
                       if dtc.get("code") not in stored]
 
 
-def _assess_readiness(readiness, attention, notes, missing) -> None:
+def _assess_readiness(readiness, generic, attention, notes, missing) -> None:
     if not readiness or readiness.get("available") is False:
         missing.append("Emissions readiness could not be read")
         return
     if readiness.get("mil"):
         attention.append("The check-engine light is on")
+    count, stored = readiness.get("dtc_count") or 0, (generic or {}).get("stored")
+    if stored is not None and count > len({dtc.get("code") for dtc in stored}):
+        missing.append(f"The car reports {count} stored code(s), but not all of them "
+                       "could be listed")
     waiting = sum(1 for m in readiness.get("monitors") or [] if not m.get("complete"))
     if waiting:
         notes.append(f"{waiting} emissions self-test(s) not finished yet. This affects an "

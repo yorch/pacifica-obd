@@ -26,7 +26,10 @@ from fake_elm import FAKE_VIN, FakeCar, FakeElm, FakeModule, serve_pty
 
 os.environ["PACIFICA_OBD_HOME"] = tempfile.mkdtemp()
 
+from rich.console import Console  # noqa: E402
+
 from pacifica_obd import cli  # noqa: E402
+from pacifica_obd.elm import Elm327, Elm327Error  # noqa: E402
 
 OTHER_VIN = "2C4TESTPAC1F1CA99"  # synthetic
 SILENT = {"0100": None, "0120": None, "0140": None, "0101": None, "03": None, "07": None,
@@ -339,6 +342,37 @@ def test_a_refused_write_or_key_fails_in_both_modes():
                                     "--port", port)
         assert code == 3 and data["status"] == "not_sent" and not data["unlock"]["unlocked"]
         assert faults(module, "2E") == [] and module.written == {}
+
+
+def test_an_adapter_lost_after_a_write_leaves_the_outcome_unknown():  # SAFE-12
+    module = FakeModule("742", replies={"2EF1A001": "6EF1A0"})
+    home = tempfile.mkdtemp()
+    with car([module]) as (elm, port):
+        real = Elm327.cmd
+
+        def cmd(self, command, *args, **kwargs):
+            reply = real(self, command, *args, **kwargs)
+            if command.startswith("2E"):
+                raise Elm327Error("serial read failed")
+            return reply
+
+        with mock.patch.object(Elm327, "cmd", cmd):
+            code, _out, err = run("write-did", "--module", "742", "--did", "F1A0", "--data", "01",
+                                  "--confirm", "--port", port, home=home)
+    assert code == 2 and "do not repeat it" in " ".join(err.split()), (code, err)
+    assert faults(module, "2E") == ["2EF1A001"], module.received
+    saved = [detail for (detail,) in rows(home, "SELECT detail FROM events")
+             if detail and '"unknown"' in detail]
+    assert saved, "the event log does not say the outcome is unknown"
+
+
+def test_a_partial_code_list_is_shown_as_partial():  # SAFE-3
+    codes = {"stored": [{"code": "P0301", "description": "x"}], "pending": [], "permanent": None,
+             "read": {"stored": "no_response", "pending": "ok", "permanent": "negative"}}
+    out = io.StringIO()
+    with mock.patch.object(cli, "console", Console(file=out)):
+        cli._render_codes(codes, "stored", "Stored codes")
+    assert "P0301" in out.getvalue() and "may be more" in out.getvalue(), out.getvalue()
 
 
 def test_state_changes_need_confirmation_and_one_known_module():

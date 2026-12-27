@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from pacifica_obd.store import Store
+from pacifica_obd.store import Store, db_path, logging_enabled
 from pacifica_obd.web import deps, errors
 from pacifica_obd.web.ai import backend as ai_backend
 from pacifica_obd.web.ai import config as ai_config
@@ -69,6 +69,13 @@ class AITaskWithChecks(AITaskRequest):
     ``POST /api/pretrip/verdict``). A stored session has no readiness."""
 
     checks: dict | None = None
+
+
+class AIPreviewRequest(AITaskWithChecks):
+    """What the chat or a task would be sent, plus which of the two it is."""
+
+    task: str | None = None
+    context: dict | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -127,6 +134,13 @@ def _key_problem(config, store: ai_keys.KeyStore) -> tuple[str, str] | None:
     return "no_key", f"no API key is configured for {found.label}"
 
 
+def _require_key(config, store: ai_keys.KeyStore) -> None:
+    problem = _key_problem(config, store)
+    if problem:
+        raise errors.ApiError(problem[0], "validation", problem[1], http_status=400,
+                              detail={"hint": "POST /api/ai/keys", "provider": config.provider})
+
+
 def _build(config, store: ai_keys.KeyStore):
     """The provider with its key. The only place where the two meet, so that a key
     never goes to an address it was not saved for."""
@@ -140,12 +154,28 @@ def _require_provider(config) -> None:
                               http_status=400)
 
 
+def _require_consent(config, asked: _Question) -> None:
+    """Refuse a request that the privacy settings do not allow."""
+    if config.force_local_only and not config.is_local():
+        raise errors.ApiError("local_only", "refused",
+                              "local-only mode is on: a remote provider cannot be used",
+                              http_status=403)
+    # Bus-data consent gates *everything*, including tool-calling: a cache-first
+    # tool still returns stored vehicle data, so with a remote provider and consent
+    # off the tool loop must be refused, not merely stripped of its evidence pack.
+    if (asked.task or asked.selection or asked.tools) and not _may_send_vehicle_data(config):
+        raise errors.ApiError(
+            "remote_context_not_allowed", "refused",
+            "this request needs the vehicle's data, and sending bus data to a remote "
+            "model is off",
+            http_status=403,
+            detail={"hint": "enable it in Settings → AI, or use a local model"},
+        )
+
+
 def _provider_or_400(config, store: ai_keys.KeyStore):
     _require_provider(config)
-    problem = _key_problem(config, store)
-    if problem:
-        raise errors.ApiError(problem[0], "validation", problem[1], http_status=400,
-                              detail={"hint": "POST /api/ai/keys", "provider": config.provider})
+    _require_key(config, store)
     try:
         return _build(config, store)
     except ProviderError as exc:
@@ -244,6 +274,8 @@ def _public_config(config, store: ai_keys.KeyStore) -> dict:
     data["base_url"] = redact(config.base_url) if config.base_url else config.base_url
     data["url"] = redact(config.url()) if config.url() else config.url()
     data["is_local"] = config.is_local()
+    # With recording off nothing is saved, whatever ``persist_conversations`` says.
+    data["recording"] = logging_enabled()
     data["effective_model"] = redact(config.effective_model())
     data["effective_base_url"] = redact(config.url()) if config.url() else None
     data["format"] = config.format()
@@ -400,11 +432,20 @@ def _select_provider_for_key(provider: str, typed_url: str | None = None) -> dic
 
     Decisions use the *effective* configuration (file + environment) but writes
     target the **file** configuration only. Only empty fields are filled, so a
-    saved model or a custom base URL is never clobbered. Returns
+    saved model or a custom base URL is never clobbered, except by an address typed
+    together with the key: the key only works there. Returns
     ``{"selected": bool, "reason": str | None}`` and never raises: a preset with
     no default model (a custom endpoint) still needs one, so the call reports that
     instead of storing a configuration the config endpoint would reject.
     """
+    def outcome() -> dict:
+        """Selected, unless the address in use (the environment may set it) is another
+        than the one this key was typed for."""
+        if typed_url and not ai_keys.same_endpoint(_load_config().url(), typed_url):
+            return {"selected": False,
+                    "reason": "the key is for a different address than the one in use"}
+        return {"selected": True, "reason": None}
+
     effective = _load_config()
     if effective.provider and effective.provider != provider:
         return {"selected": False, "reason": "another provider is configured"}
@@ -414,9 +455,9 @@ def _select_provider_for_key(provider: str, typed_url: str | None = None) -> dic
         # The file names another provider; an environment override is what makes
         # this key usable right now. The key works, but do not rewrite the choice
         # the file already holds.
-        return {"selected": True, "reason": None}
+        return outcome()
     candidate = saved if saved.provider else saved.patch({"provider": provider})
-    if typed_url and not candidate.base_url:
+    if typed_url and not ai_keys.same_endpoint(candidate.url(), typed_url):
         candidate = candidate.patch({"base_url": typed_url})
     candidate = _fill_preset_defaults(candidate, preset)
     if _needs_base_url(candidate, preset):
@@ -430,7 +471,7 @@ def _select_provider_for_key(provider: str, typed_url: str | None = None) -> dic
             candidate.save()
         except ai_keys.KeyStoreError as exc:
             return {"selected": False, "reason": _safe_reason(exc)}
-    return {"selected": True, "reason": None}
+    return outcome()
 
 
 @router.post("/ai/select", summary="Select a provider (fills empty preset defaults)")
@@ -807,8 +848,7 @@ async def conversations(limit: int = 50):
     scrub = _scrubber(_load_config(), _keystore())
 
     def load():
-        store = Store()
-        try:
+        with ai_backend.open_store() as store:
             if not store.available:
                 return {"available": False, "conversations": []}
             ai_backend.register_stored_vins(store)
@@ -817,8 +857,6 @@ async def conversations(limit: int = 50):
             return {"available": True, "conversations": [
                 {**row, "title": scrub(row["title"])}
                 for row in store.ai_list_conversations(limit)]}
-        finally:
-            store.close()
 
     return await asyncio.to_thread(load)
 
@@ -828,8 +866,7 @@ async def conversation(conversation_id: str):
     scrub = _scrubber(_load_config(), _keystore())
 
     def load():
-        store = Store()
-        try:
+        with ai_backend.open_store() as store:
             if not store.available:
                 raise errors.ApiError("db_unavailable", "adapter", "no local database found",
                                       http_status=503)
@@ -842,8 +879,6 @@ async def conversation(conversation_id: str):
                                      "title": scrub(found["conversation"]["title"])},
                     "messages": [{**row, "content": scrub(row["content"])}
                                  for row in found["messages"]]}
-        finally:
-            store.close()
 
     return await asyncio.to_thread(load)
 
@@ -853,6 +888,9 @@ async def delete_conversations(request: Request):
     _memory(request).clear()
 
     def clear():
+        # Also with recording off: forgetting is not recording. Only never create one.
+        if not db_path().exists():
+            return {"deleted": True}
         store = Store()
         try:
             if store.available:
@@ -880,6 +918,17 @@ class _Question:
     a: int | None = None
     b: int | None = None
     checks: dict | None = None
+
+
+def _question(body, task: str | None) -> _Question:
+    """The one reading of a request, for sending and for the preview of it."""
+    if task and task not in TASKS:
+        raise errors.not_found(f"unknown task: {task}", code="unknown_task")
+    return _Question(
+        message=body.message or ai_prompts.TASK_PROMPTS.get(task or "", ""), task=task or None,
+        tools=body.tools, conversation_id=body.conversation_id,
+        selection=(getattr(body, "context", None) or {}).get("selection"),
+        **{name: getattr(body, name, None) for name in ("session_id", "a", "b", "checks")})
 
 
 @dataclass
@@ -973,20 +1022,36 @@ async def what_will_be_sent(request: Request, message: str = "", task: str | Non
                             tools: bool = False, conversation_id: str | None = None,
                             session_id: int | None = None, a: int | None = None,
                             b: int | None = None):
+    return await _preview(request, AIPreviewRequest(
+        message=message, task=task, tools=tools, conversation_id=conversation_id,
+        session_id=session_id, a=a, b=b))
+
+
+@router.post("/ai/what-will-be-sent",
+             summary="The same for a request with check results attached (nothing is sent)")
+async def what_will_be_sent_with_checks(request: Request, body: AIPreviewRequest):
+    return await _preview(request, body)
+
+
+async def _preview(request: Request, body: AIPreviewRequest) -> dict:
     config, store = _load_config(), _keystore()
     redact = store.redactor()
-    asked = _Question(message=message or ai_prompts.TASK_PROMPTS.get(task or "", ""),
-                      task=task if task in TASKS else None, tools=tools,
-                      conversation_id=conversation_id, session_id=session_id, a=a, b=b)
+    asked = _question(body, body.task)
     problem = None
+    try:
+        _require_provider(config)
+        _require_consent(config, asked)
+        _require_key(config, store)
+    except errors.ApiError as exc:
+        problem = exc.message
     try:
         turn = await _prepare(request, config, store, asked)
     except errors.ApiError as exc:
         # Sending would fail the same way; the rest of the preview is still right.
-        problem = exc.message
+        problem = problem or exc.message
         turn = await _prepare(request, config, store,
-                              _Question(message=asked.message, tools=tools,
-                                        conversation_id=conversation_id))
+                              _Question(message=asked.message, tools=asked.tools,
+                                        conversation_id=asked.conversation_id))
     local = config.is_local()
     return {
         # A provider id is normally a known token, but a key can be pasted into
@@ -1020,44 +1085,20 @@ async def what_will_be_sent(request: Request, message: str = "", task: str | Non
 # --------------------------------------------------------------------------- #
 @router.post("/ai/chat", summary="Stream an assistant turn (SSE; no write capability)")
 async def chat(request: Request, body: AIChatRequest, collect: int = Query(default=0)):
-    if body.task and body.task not in TASKS:
-        raise errors.not_found(f"unknown task: {body.task}", code="unknown_task")
-    return await _chat_stream(request, _Question(
-        message=body.message, tools=body.tools, task=body.task,
-        selection=(body.context or {}).get("selection"),
-        conversation_id=body.conversation_id), collect=bool(collect))
+    return await _chat_stream(request, _question(body, body.task), collect=bool(collect))
 
 
 @router.post("/ai/tasks/{name}", summary="Run a task prompt (SSE)")
 async def task(request: Request, name: str, body: AITaskWithChecks,
                collect: int = Query(default=0)):
-    if name not in TASKS:
-        raise errors.not_found(f"unknown task: {name}", code="unknown_task")
-    return await _chat_stream(request, _Question(
-        message=body.message or ai_prompts.TASK_PROMPTS[name], tools=body.tools, task=name,
-        conversation_id=body.conversation_id, session_id=body.session_id, a=body.a, b=body.b,
-        checks=body.checks), collect=bool(collect))
+    return await _chat_stream(request, _question(body, name), collect=bool(collect))
 
 
 async def _chat_stream(request: Request, asked: _Question, *, collect: bool = False):
     store = _keystore()
     config = _validated_config()
     _require_provider(config)
-    if config.force_local_only and not config.is_local():
-        raise errors.ApiError("local_only", "refused",
-                              "local-only mode is on: a remote provider cannot be used",
-                              http_status=403)
-    # Bus-data consent gates *everything*, including tool-calling: a cache-first
-    # tool still returns stored vehicle data, so with a remote provider and consent
-    # off the tool loop must be refused, not merely stripped of its evidence pack.
-    if (asked.task or asked.selection or asked.tools) and not _may_send_vehicle_data(config):
-        raise errors.ApiError(
-            "remote_context_not_allowed", "refused",
-            "this request needs the vehicle's data, and sending bus data to a remote "
-            "model is off",
-            http_status=403,
-            detail={"hint": "enable it in Settings → AI, or use a local model"},
-        )
+    _require_consent(config, asked)
     provider = _provider_or_400(config, store)
     # Before the stream starts, so that "no such session" is an ordinary error.
     turn = await _prepare(request, config, store, asked, provider,
@@ -1156,13 +1197,10 @@ def _record(config, engine: ChatEngine, conversation: Conversation, scrub) -> No
     usage = engine.meter
     if not usage.total_tokens:
         return
-    try:
-        store = Store()
-    except Exception:  # noqa: BLE001
+    store = deps.default_store_factory()  # None with --no-log
+    if store is None:
         return
     try:
-        if not store.available:
-            return
         store.ai_record_usage(engine.provider.id, scrub(effective_model(config)),
                               usage.input_tokens, usage.output_tokens, usage.usd_estimate)
         if config.persist_conversations and conversation.messages:

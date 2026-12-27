@@ -5,6 +5,9 @@
 // the badge is rendered from `GET /api/raw/allowlist?command=…`, and `POST
 // /api/raw` sends a read command straight away or returns a single-use confirm
 // token for the confirm tier. A deny never reaches the adapter.
+//
+// A hex request goes to the module chosen here, whatever the adapter was last aimed
+// at, and that module is named in the preview, the confirmation and the result.
 
 import { h, mount, on, debounce } from "../dom.js";
 import { api, ApiError } from "../api.js";
@@ -13,6 +16,8 @@ import {
   card, pill, banner, errorState, toast, typedConfirm, dataTable, emptyState, tierPill,
   loadingState,
 } from "../components.js";
+import { targetPicker } from "../target.js";
+import { busLabel, moduleNamer } from "../vehicle.js";
 
 // Read = neutral, confirm = amber, deny = red. Never colour alone: the badge
 // always carries the tier word and a glyph (components.js:tierPill).
@@ -34,11 +39,15 @@ export function render(root, ctx) {
   };
   const history = [];
   let confirmSend = null;
+  let nameOf = null;
+  moduleNamer().then((lookup) => { nameOf = lookup; });
 
   const input = h("input.mono", {
     id: "raw-command", type: "text", autocomplete: "off", spellcheck: "false",
     placeholder: "22F190 or ATI", value: params.get("command") || "",
   });
+  const picker = targetPicker(ctx, { module: params.get("module") || "7E0",
+    bus: params.get("bus") });
   const sendButton = h("button.btn.btn--primary", {
     type: "button", text: "Send", onClick: () => send(),
   });
@@ -52,6 +61,9 @@ export function render(root, ctx) {
       h("div.field", null,
         h("label", { for: "raw-command", text: "Command (hex bytes or one AT command)" }),
         input),
+      h("div.grid.grid--form", null, picker.fields),
+      h("p.sub", { text: "Hex requests go to this module. AT and ST commands go to the adapter "
+        + "itself." }),
       h("div.row.row--spaced", sendButton,
         h("button.btn.btn--ghost.btn--sm", {
           type: "button", text: "Reset addressing",
@@ -79,8 +91,8 @@ export function render(root, ctx) {
 
   mount(holders.result, emptyState({
     icon: "terminal", title: "Nothing sent yet",
-    hint: "Type a command above and press Send. A 22 <DID> read needs the header set first (ATSH "
-      + "7E0).",
+    hint: "Choose the module, type a command and press Send. For example, 22F190 asks it for the "
+      + "VIN.",
   }));
   renderHistory();
   loadAllowlist();
@@ -116,25 +128,43 @@ export function render(root, ctx) {
         : null);
   }
 
+  function isHex(command) { return /^[0-9A-F]+$/i.test(command.replace(/\s+/g, "")); }
+
+  function targetText(result) {
+    if (!result.module) return "the adapter";
+    const name = nameOf ? `${nameOf(result.bus, result.module)} (${result.module})`
+      : `module ${result.module}`;
+    return `${name}, network ${busLabel(result.bus)}`;
+  }
+
   /* -------------------------------------------------------------- sending */
   async function send() {
     const command = input.value.trim();
     if (!command) { toast("Type a command first", "warn"); return; }
+    let target = {};
+    if (isHex(command)) {
+      try {
+        const { module, bus } = picker.require();
+        target = { module, bus };
+      } catch (error) { mount(holders.result, errorState(error)); return; }
+    }
     sendButton.disabled = true;
     mount(holders.result, loadingState("Sending one command to the adapter…"));
     try {
-      const result = await api.raw({ command, timeout_ms: 100 });
+      const result = await api.raw({ command, ...target, timeout_ms: 100 });
       if (result.confirm_token) {
         mount(holders.result, previewCard(result));
         openConfirm(result);
       } else {
         mount(holders.result, resultCard(result));
-        pushHistory({ command: result.command, tier: result.tier, outcome: "sent" });
+        pushHistory({ command: result.command, target: targetText(result), tier: result.tier,
+          outcome: "sent" });
       }
     } catch (error) {
       const tier = error?.detail?.tier || "deny";
       mount(holders.result, errorState(error, { onRetry: send }));
-      pushHistory({ command, tier, outcome: error instanceof ApiError ? error.code : "error" });
+      pushHistory({ command, target: target.module ? targetText(target) : "the adapter", tier,
+        outcome: error instanceof ApiError ? error.code : "error" });
       if (error instanceof ApiError && error.kind === "refused") {
         mount(holders.badge, tierLine({
           tier: "deny", reason: error.message, note: error.detail?.note,
@@ -155,6 +185,7 @@ export function render(root, ctx) {
       h("div.wirerequest", null,
         h("div.eyebrow", { text: "exact bytes (nothing sent yet)" }),
         h("code.mono.code-line", { text: result.request })),
+      h("p", null, "Goes to ", h("b", { text: targetText(result) }), "."),
       h("p.sub", { text: escapeControls(result.note || result.reason || "") }),
       h("p.sub", { text: `Token expires in ${result.expires_in_s || 120}s. The bytes are held `
         + `server-side.` }),
@@ -163,11 +194,12 @@ export function render(root, ctx) {
 
   function openConfirm(result) {
     typedConfirm({
-      title: "Send this raw command?",
+      title: `Send this to ${targetText(result)}?`,
       request: result.request,
       module: result.acknowledgement,
-      warning: result.warning || "The exact bytes go to the adapter and cannot be undone.",
-      hint: `Type the exact bytes (${result.acknowledgement}) to send them.`,
+      warning: result.warning || "The exact bytes are sent and cannot be undone.",
+      hint: `Goes to ${targetText(result)}. Type the exact bytes (${result.acknowledgement}) to `
+        + "send them.",
       onConfirm: (close) => { close(); confirmSend.disabled = true; runConfirm(result); },
     });
   }
@@ -179,11 +211,12 @@ export function render(root, ctx) {
         confirm_token: result.confirm_token, acknowledgement: result.acknowledgement,
       });
       mount(holders.result, resultCard(response));
-      pushHistory({ command: response.command, tier: response.tier, outcome: "sent" });
-      toast(`Sent ${response.command}`, "ok");
+      pushHistory({ command: response.command, target: targetText(response), tier: response.tier,
+        outcome: "sent" });
+      toast(`Sent ${response.command} to ${targetText(response)}`, "ok");
     } catch (error) {
       mount(holders.result, errorState(error));
-      pushHistory({ command: result.command, tier: "confirm",
+      pushHistory({ command: result.command, target: targetText(result), tier: "confirm",
         outcome: error instanceof ApiError ? error.code : "error" });
       toast(error instanceof ApiError ? `${error.code}: ${error.message}` : String(error), "err",
         0);
@@ -195,7 +228,10 @@ export function render(root, ctx) {
     const audit = result.audit;
     return h("div", null,
       h("div.row", null, tierPill(result.tier),
-        pill(result.sent ? "sent" : "not sent", result.sent ? "ok" : "idle")),
+        pill(result.sent ? "sent" : "not sent", result.sent ? "ok" : "idle"),
+        h("span.sub", { text: `to ${targetText(result)}` })),
+      result.command.startsWith("ATSH") ? h("p.sub", { text: "Hex requests from this page go to "
+        + "the module chosen above, not to this header." }) : null,
       h("pre.code-block", {
         text: (result.lines || []).map((line) => escapeControls(line)).join("\n") || "(no lines)",
       }),
@@ -229,6 +265,7 @@ export function render(root, ctx) {
         { key: "at", label: "Time", render: (row) => row.at.toLocaleTimeString([],
           { hour12: false }) },
         { key: "command", label: "Command", mono: true },
+        { key: "target", label: "Sent to" },
         { key: "tier", label: "Tier", render: (row) => tierPill(row.tier) },
         { key: "outcome", label: "Outcome", mono: true },
       ],

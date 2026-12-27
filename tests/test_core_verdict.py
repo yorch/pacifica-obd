@@ -62,7 +62,7 @@ def test_what_was_not_read_is_named():
     result = check(status={"747": "no_response"})
     assert result["level"] == "INCOMPLETE" and "747" in result["missing"][0], result
     result = check(modules=["744", "747", "7E0"])
-    assert result["missing"] == ["No steering module answered"], result
+    assert result["missing"] == ["The power steering controller (75A) did not answer"], result
     result = check(generic={"stored": None, "read": {"stored": "negative", "pending": "ok",
                                                      "permanent": "ok"}})
     assert result["level"] == "INCOMPLETE" and "stored engine codes" in result["missing"][0]
@@ -96,6 +96,49 @@ def test_a_known_module_decides_before_the_code_range():
     assert safety_system("C0035", "7BE") is None and safety_system("C0035") == "brake"
     assert safety_system("B1A00", "744") == "airbag" and safety_system(None) is None
     assert is_misfire("P0312") and not is_misfire("P0315") and not is_misfire("P030A")
+
+
+def test_related_modules_do_not_stand_in_for_the_required_ones():  # SAFE-2, SAFE-4
+    # occupant classification, ABS OBD and the brake booster answer; the real ones do not
+    result = check(modules=["75E", "7E4", "7E3", "75A", "7E0"])
+    assert result["level"] == "INCOMPLETE" and len(result["missing"]) == 2, result
+    assert "744" in result["missing"][0] and "747" in result["missing"][1], result
+    result = check(modules=[*SAFETY, "7BE"])
+    assert result["missing"] == ["The engine computer (7E0) did not answer"], result
+
+
+def test_the_cars_own_code_count_is_believed():  # SAFE-4
+    result = check(readiness={**READINESS, "dtc_count": 2})
+    assert result["level"] == "INCOMPLETE" and "reports 2 stored" in result["missing"][0], result
+    stored = {"stored": [{"code": "P0171"}]}
+    result = check(generic=stored, readiness={**READINESS, "dtc_count": 1})
+    assert result["level"] == "ATTENTION" and not result["missing"], result
+
+
+def test_a_partial_scan_is_not_a_full_check():  # SAFE-5
+    found = {"modules": [{"request_id": m} for m in (*SAFETY, "7E0", "7BE")]}
+    assert check(discovery={**found, "buses": ["can-c", "can-ihs"],
+                            "range": ["700", "7FF"]})["level"] == "READY"
+    result = check(discovery={**found, "buses": ["can-c"], "range": ["740", "7FF"]})
+    assert result["level"] == "INCOMPLETE" and len(result["missing"]) == 2, result
+
+
+def test_a_module_without_a_code_service_is_named_as_such():  # SAFE-10
+    result = check(modules=[*SAFETY, "7E0", "753"], status={"753": "not_supported"})
+    assert result["level"] == "INCOMPLETE", result
+    assert "does not support reading trouble codes" in result["missing"][0], result
+
+
+def test_a_partly_read_list_still_counts_its_codes():  # SAFE-3
+    result = check(generic={"stored": [{"code": "P0301"}],
+                            "read": {"stored": "no_response", "pending": "ok",
+                                     "permanent": "ok"}})
+    assert result["level"] == "DO_NOT_DRIVE" and "completely" in result["missing"][0], result
+
+
+def test_the_engine_computer_has_a_plain_name():
+    result = check({"7E0": [("P0171", "active")]})
+    assert result["reasons"][0].endswith("in Engine computer (7E0)"), result
 
 
 if __name__ == "__main__":

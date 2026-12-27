@@ -213,7 +213,10 @@ export function render(root, ctx) {
       keyState,
       config.key_notice ? banner(`The ${providerShort(config, config.provider)} key is not used: `
         + `${config.key_notice}.`, "warn") : null,
-      toggles, advanced,
+      toggles,
+      config.recording === false ? banner("Recording is off for this run of the server "
+        + "(--no-log), so conversations are not saved whatever is chosen here.", "info") : null,
+      advanced,
       h("div.row", null, testBtn, saveBtn, clearBtn),
       formError,
       h("p.sub", { text: "Test uses the saved key. If a key is stored and you change Base URL, "

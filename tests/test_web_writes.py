@@ -375,6 +375,35 @@ def test_read_only_removes_the_write_surface():
         app.state.worker.stop()
 
 
+def test_a_token_that_expires_during_the_setup_sends_nothing():  # SAFE-8
+    for path, request, slow in (
+            ("write-did", WRITE, "22F190"),
+            ("routine", {"module": "744", "bus": "can-c", "rid": "0203", "sub": 1}, "ATSH 744")):
+        app = make_app()
+
+        async def body(client, app=app, path=path, request=request, slow=slow):
+            now = [1000.0]
+            app.state.confirm._clock = lambda: now[0]
+            preview = (await client.post(f"/api/writes/{path}", json=request,
+                                         headers=HEADERS)).json()
+            fake = adapter(app)
+            inner = fake.cmd
+
+            def cmd(command, wait=None):
+                if command == slow:
+                    now[0] += 500
+                return inner(command, wait)
+
+            fake.cmd = cmd
+            response = await client.post(f"/api/writes/{path}/confirm", headers=HEADERS, json={
+                "confirm_token": preview["confirm_token"], "acknowledgement": "744"})
+            assert response.status_code == 409, response.text
+            assert response.json()["error"]["status"] == "expired", response.text
+            assert fake.writes == [] and fake.routines == [], (path, fake.commands)
+
+        run_async(app, body)
+
+
 if __name__ == "__main__":
     for name, func in sorted(globals().items()):
         if name.startswith("test_") and callable(func):

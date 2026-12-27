@@ -52,7 +52,7 @@ def parse_can_id(text) -> int:
     try:
         value = int(str(text), 16)
     except (TypeError, ValueError):
-        raise ValueError(f"not a hex CAN ID: {text!r}")
+        raise ValueError(f"not a hex CAN ID: {text!r}") from None
     if not 0 <= value <= 0x7FF:
         raise ValueError(f"CAN ID out of 11-bit range: {text!r}")
     return value
@@ -71,7 +71,7 @@ def parse_timeout_ms(text) -> int:
     try:
         value = int(str(text))
     except (TypeError, ValueError):
-        raise ValueError(f"not an integer: {text!r}")
+        raise ValueError(f"not an integer: {text!r}") from None
     if not 1 <= value <= 65535:
         raise ValueError("timeout must be 1..65535 ms")
     return value
@@ -145,19 +145,8 @@ def discover_modules(adapter, *, bus: str = "can-c", start: int = capture.SCAN_S
     result = capture.discover(adapter, bus=bus, start=start, end=end, timeout_ms=timeout_ms,
                               cancel=cancel, progress=progress)
     if identify:
-        wait, selected = read_wait(timeout_ms), None
-        for entry in result["modules"]:
-            if _cancelled(cancel):
-                result["cancelled"] = True
-                break
-            if entry["bus"] != selected:
-                selected = entry["bus"]
-                configure_bus(adapter, selected, timeout_ms)
-            expected = capture.open_module(adapter, entry["request_id"], wait=wait)
-            for did, key in ((0xF190, "vin"), (0xF187, "part_number")):
-                text = read_did(adapter, did, wait, expect_header=expected).get("ascii")
-                if text:
-                    entry[key] = text
+        capture.identify_modules(adapter, result["modules"], timeout_ms=timeout_ms, cancel=cancel)
+        result["cancelled"] = result["cancelled"] or _cancelled(cancel)
     _named(result["modules"])
     return {"bus": bus, "protocol": BUS_PROTOCOL.get(bus),
             "range": ["%03X" % start, "%03X" % end], **result}
@@ -354,8 +343,12 @@ def preview_routine(adapter, *, bus: str, module, rid: int, sub: int, data: str,
 
 
 def execute_write_did(adapter, *, bus: str, module, did: int, data: str, timeout_ms: int = 100,
-                      expected_current: str | None = None, cancel: Cancel = None) -> dict:
+                      expected_current: str | None = None, cancel: Cancel = None,
+                      authorize: Callable[[], object] | None = None) -> dict:
     """Send a reviewed ``2E`` write once; refuses if the current value changed.
+
+    ``authorize`` raises if the confirmation is no longer valid. It is called last,
+    because the setup and the re-read can outlast it.
 
     The value is re-read in the same job as the write, so nothing can change it
     between the check and the send.
@@ -371,15 +364,20 @@ def execute_write_did(adapter, *, bus: str, module, did: int, data: str, timeout
                     "reason": "the current value changed since the preview" if changed else
                     f"the current value could not be read again ({status}); nothing was sent"}
     ensure_live(cancel)
+    if authorize is not None:
+        authorize()
     result = write_did(keeper, did, data, wait=read_wait(timeout_ms),
                        expect_header=session.response_id)
     return {**base, **result, "sent": result["status"] != "not_sent"}
 
 
 def execute_routine(adapter, *, bus: str, module, rid: int, sub: int, data: str,
-                    timeout_ms: int = 100, cancel: Cancel = None) -> dict:
-    """Send a reviewed ``31`` routine control once."""
+                    timeout_ms: int = 100, cancel: Cancel = None,
+                    authorize: Callable[[], object] | None = None) -> dict:
+    """Send a reviewed ``31`` routine control once (``authorize`` as above)."""
     keeper, session = _open(adapter, bus, module, timeout_ms, cancel)
+    if authorize is not None:
+        authorize()
     result = routine_control(keeper, rid, sub=sub, data_hex=data, wait=read_wait(timeout_ms),
                              expect_header=session.response_id)
     return {"module": session.request_id, "bus": bus,

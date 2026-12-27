@@ -45,7 +45,8 @@ def read_only_app():
 
 def run_async(app, fn):
     async def wrapper():
-        transport = ASGITransport(app=app)
+        # A cancelled request is answered by the catch-all handler, which also re-raises.
+        transport = ASGITransport(app=app, raise_app_exceptions=False)
         async with AsyncClient(transport=transport, base_url=BASE) as client:
             try:
                 return await fn(client)
@@ -72,8 +73,7 @@ def test_a_read_command_is_sent_and_returns_lines():
         assert "ATI" in adapter(app).commands, "the read command did not reach the adapter"
 
         # A framed UDS read is parsed for the response area.
-        await client.post("/api/raw", json={"command": "ATSH 7E0"}, headers=HEADERS)
-        framed = (await client.post("/api/raw", json={"command": "22 F1 90"},
+        framed = (await client.post("/api/raw", json={"command": "22 F1 90", "module": "7E0"},
                                     headers=HEADERS)).json()
         assert framed["response_id"] == "7E8"
         assert framed["uds"].startswith("62F190")
@@ -306,14 +306,13 @@ def test_the_caf0_framing_bypass_is_closed():
         assert adapter(app).commands == [], "a deny must not reach the adapter"
 
         before = len(adapter(app).commands)
-        result = (await client.post("/api/raw", json={"command": "0104000000000000"},
-                                    headers=HEADERS)).json()
+        result = (await client.post("/api/raw", headers=HEADERS, json={
+            "command": "0104000000000000", "module": "7E0"})).json()
         assert result["tier"] == "read"
         sent = adapter(app).commands[before:]
         assert sent, "nothing was sent"
-        assert sent[0] == "ATCAF1", "framing was not restored before a hex send"
-        assert "0104000000000000" in sent
-        assert sent.index("ATCAF1") < sent.index("0104000000000000")
+        assert sent[-2:] == ["ATCAF1", "0104000000000000"], \
+            "framing was not restored right before a hex send"
 
     run_async(app, body)
 
@@ -335,6 +334,82 @@ def test_a_refused_command_is_audited_with_sent_false():
                    and d["outcome"] == "denied" for d in details), details
 
     run_async(app, body)
+
+
+def test_a_hex_request_goes_to_the_module_it_was_reviewed_for():  # SAFE-1
+    app = make_app()
+
+    async def post(client, path, **body):
+        return await client.post(path, json=body, headers=HEADERS)
+
+    async def body(client):
+        fake = adapter(app)
+        aimed = []
+        inner = fake.cmd
+
+        def cmd(command, wait=None):
+            if command in ("3B0101", "22F190"):
+                aimed.append((command, fake.bus, fake.header, fake.filter))
+            return inner(command, wait)
+
+        fake.cmd = cmd
+        missing = await post(client, "/api/raw", command="22F190")
+        assert missing.status_code == 400, missing.text
+        assert missing.json()["error"]["code"] == "raw_target_required" and not fake.commands
+        assert (await post(client, "/api/raw", command="ATI")).status_code == 200
+
+        preview = (await post(client, "/api/raw", command="3B0101", module="744")).json()
+        assert (preview["module"], preview["bus"]) == ("744", "can-c"), preview
+        assert "Airbag" in preview["module_name"]
+        # Another tab reads a different module, and someone moves the header by hand.
+        await post(client, "/api/uds/dtc-all", module="783", bus="can-ihs")
+        await post(client, "/api/raw", command="ATSH 7E1")
+        sent = (await post(client, "/api/raw/confirm", confirm_token=preview["confirm_token"],
+                           acknowledgement="3B0101", module="7E1", bus="can-ihs")).json()
+        assert sent["module"] == "744" and sent["sent"] is True, sent
+        read = (await post(client, "/api/raw", command="22F190", module="783",
+                           bus="can-ihs")).json()
+        assert read["response_id"] == "503", read
+        assert aimed == [("3B0101", "can-c", "744", "4C4"),
+                         ("22F190", "can-ihs", "783", "503")], aimed
+        rows = (await client.get("/api/db/events")).json()["rows"]
+        details = [json.loads(row["detail"])["detail"] for row in rows
+                   if row["kind"] == "raw-send"]
+        assert any(d["command"] == "3B0101" and d["module"] == "744" for d in details), details
+
+    run_async(app, body)
+
+
+def test_stop_or_expiry_during_the_setup_stops_the_request():  # SAFE-7, SAFE-8
+    async def attempt(client, app, spoil):
+        fake = adapter(app)
+        preview = (await client.post("/api/raw", headers=HEADERS, json={
+            "command": "3B0101", "module": "744"})).json()
+        inner = fake.cmd
+
+        def cmd(command, wait=None):
+            if command.startswith("ATSH"):
+                spoil()
+            return inner(command, wait)
+
+        fake.cmd = cmd
+        response = await client.post("/api/raw/confirm", headers=HEADERS, json={
+            "confirm_token": preview["confirm_token"], "acknowledgement": "3B0101"})
+        assert response.status_code != 200 and "3B0101" not in fake.commands, response.text
+        return response
+
+    app = make_app()
+    run_async(app, lambda client: attempt(
+        client, app, lambda: app.state.worker.active.cancel.set()))
+
+    async def expired(client):
+        now = [1000.0]
+        app2.state.confirm._clock = lambda: now[0]
+        response = await attempt(client, app2, lambda: now.__setitem__(0, 9000.0))
+        assert response.json()["error"]["status"] == "expired", response.text
+
+    app2 = make_app()
+    run_async(app2, expired)
 
 
 if __name__ == "__main__":

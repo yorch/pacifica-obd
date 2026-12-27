@@ -31,6 +31,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from pacifica_obd.capture import tool_version
 from pacifica_obd.diag_session import HOLD_LIMIT_S
+from pacifica_obd.store import Store, db_path
 from pacifica_obd.web import errors
 from pacifica_obd.web.bus import BusWorker
 from pacifica_obd.web.confirm import ConfirmTokenStore
@@ -175,6 +176,10 @@ def create_app(settings: Settings | None = None, *, worker: BusWorker | None = N
             yield
         finally:
             app.state.worker.stop()
+            if settings.demo:
+                from pacifica_obd.web.demo import discard_data
+
+                discard_data()
 
     app = FastAPI(
         title="pacifica-obd web",
@@ -199,6 +204,10 @@ def create_app(settings: Settings | None = None, *, worker: BusWorker | None = N
         from pacifica_obd.web.demo import seed_store
 
         seed_store(worker.store())
+    elif db_path().exists():
+        # Opened once for writing, so that a database of an older version is brought up
+        # to date before the read-only screens use it.
+        Store().close()
 
     # The worker is started eagerly so a non-lifespan ASGI test client still has
     # one; the lifespan handler is idempotent.

@@ -103,7 +103,8 @@ export function render(root, ctx) {
       config.provider ? (config.is_local ? "Runs on this computer"
         : "Runs on the provider's servers") : null,
       config.redact_vin ? "VIN hidden" : "VIN included",
-      config.persist_conversations ? "Conversations saved" : "Conversations not saved",
+      config.recording === false ? "Conversations not saved: recording is off"
+        : config.persist_conversations ? "Conversations saved" : "Conversations not saved",
     ].filter(Boolean).map((text) => pill(text, "idle")));
     renderNotice();
   }
@@ -368,8 +369,7 @@ export function render(root, ctx) {
   async function preview() {
     try {
       const { kind, body } = await request();
-      const sent = await api.aiWhatWillBeSent({ message: body.message, task: kind,
-        tools: body.tools ? 1 : 0, conversation_id: conversation, a: body.a, b: body.b });
+      const sent = await api.aiWhatWillBeSent({ ...body, task: kind || null });
       const block = (title, text) => [h("h3", { text: title }), h("pre.code-block", { text })];
       const names = (sent.tools || []).map((item) => item.name
         || item.function?.name).filter(Boolean);
@@ -379,12 +379,12 @@ export function render(root, ctx) {
           ["Model", sent.model || "—"], ["VIN", sent.redact_vin ? "hidden" : "included"],
         ], { sans: true }),
         sent.problem ? banner(`This would fail now: ${sent.problem}`, "warn") : null,
-        body.checks ? h("p.sub", { text: "The results of the check you ran on the Dashboard are "
-          + "sent too." }) : null,
         block("Your question", sent.user || "(empty)"),
         block("Car data", sent.context_pack
           || (sent.context_withheld ? "None: sending car data to a remote model is off."
             : "None.")),
+        body.checks && sent.context_pack ? h("p.sub", { text: "The verdict in it comes from the "
+          + "check you ran on the Dashboard." }) : null,
         sent.history_withheld ? h("p.sub", { text: "The earlier messages are not sent: they "
           + "contain car data." })
           : sent.history_messages ? h("p.sub", { text: `${sent.history_messages} earlier messages `

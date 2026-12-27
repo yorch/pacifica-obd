@@ -24,6 +24,7 @@ from pacifica_obd import capture
 from pacifica_obd.adapter import configure_bus
 from pacifica_obd.obd_generic import select_live
 from pacifica_obd.profiles import year_from_vin
+from pacifica_obd.store import logging_enabled
 from pacifica_obd.uds import read_did, read_wait
 from pacifica_obd.web import deps, errors, service
 from pacifica_obd.web.schemas import MonitorStartRequest, StopRequest, WatchStartRequest
@@ -36,6 +37,8 @@ DEFAULT_WATCH = ["RPM", "SPEED", "COOLANT_TEMP", "ENGINE_LOAD", "CONTROL_MODULE_
 ORPHAN_S = 15.0
 RECORDING_LIMIT_S = 4 * 3600.0
 MIN_INTERVAL_MS, MAX_INTERVAL_MS = 50, 60_000
+#: How often to look for viewers while a stream waits for its next cycle.
+LOOK_S = 1.0
 #: How long Stop waits for the bus to become free before it answers.
 STOP_WAIT_S = 3.0
 
@@ -85,33 +88,66 @@ def _did_value(bus: str, rid: str, record: dict) -> dict:
     }
 
 
-def _poll(ctx, record, params: dict, read_cycle: Callable[[], list[dict]], **about) -> dict:
+class _Audience:
+    """When somebody last watched a stream.
+
+    Looked at often, not once per cycle: with a slow cycle a page reload could fall on
+    just that moment and end a stream that was watched all along.
+    """
+
+    def __init__(self, channel):
+        self._channel = channel
+        self._seen = time.monotonic()
+
+    def look(self) -> None:
+        if self._channel.subscribers:
+            self._seen = time.monotonic()
+
+    def away_s(self) -> float:
+        self.look()
+        return time.monotonic() - self._seen
+
+    def wait(self, cancel, until: float) -> None:
+        """Wait for ``cancel`` until then: Stop must free the bus at once."""
+        while not cancel.wait(max(0.0, min(LOOK_S, ORPHAN_S / 4, until - time.monotonic()))):
+            self.look()
+            if time.monotonic() >= until:
+                return
+
+
+def _recording_off(why: str) -> errors.ApiError:
+    return errors.ApiError(
+        "recording_unavailable", "validation",
+        f"this cannot be saved: {why}. Turn saving off to only watch it", http_status=409)
+
+
+def _poll(ctx, record, params: dict, read_cycle: Callable[[Callable], list[dict]],
+          **about) -> dict:
     """Read, publish and record one cycle after another until something ends it.
 
-    ``record`` is None when the stream is not recorded.
+    ``record`` is None when the stream is not recorded. ``read_cycle`` gets a function
+    to call now and then during a long cycle.
     """
     source, interval = params["source"], params["interval_ms"] / 1000
     common = {"source": source, "requested_ms": params["interval_ms"],
               "recording": record is not None}
-    started = watched = time.monotonic()
+    started, audience = time.monotonic(), _Audience(ctx.job.channel)
     count, reason = 0, "stopped"
     ctx.job.recording = record.id if record else None
     ctx.emit("status", {"state": "running", "interval_s": interval, **common, **about})
     while not ctx.cancelled():
         cycle = time.monotonic()
-        if ctx.job.channel.subscribers:
-            watched = cycle
-        if record is None and cycle - watched >= ORPHAN_S:
+        if record is None and audience.away_s() >= ORPHAN_S:
             reason = "no_viewers"
             break
         if record is not None and cycle - started >= RECORDING_LIMIT_S:
             reason = "recording_limit"
             break
-        values, now = read_cycle(), _now_ms()
+        values, now = read_cycle(audience.look), _now_ms()
         if ctx.cancelled():
             break  # an interrupted cycle is not a full set of values
         count += 1
-        if record is not None and ctx.store is not None:
+        if record is not None:
             ctx.store.add_samples(record.id, record.vin, [
                 {"bus": v["bus"], "module": v["module"], "did": v["did"] or "?",
                  "name": v["label"], "value_num": v["value"], "value_text": v["text"],
@@ -122,8 +158,7 @@ def _poll(ctx, record, params: dict, read_cycle: Callable[[], list[dict]], **abo
             v["key"]: {name: item for name, item in v.items() if name != "raw"}
             for v in values}})
         ctx.emit("status", {"state": "running", "samples": count, "achieved_hz": rate, **common})
-        # Waiting on the flag, not sleeping: Stop must free the bus at once.
-        ctx.cancel.wait(max(0.0, interval - (time.monotonic() - cycle)))
+        audience.wait(ctx.cancel, cycle + interval)
     if record is not None:
         record.status = "ok"  # being stopped is how a recording normally ends
     ctx.emit("status", {"state": "stopped", "samples": count, "reason": reason})
@@ -134,6 +169,9 @@ def _recorded(ctx, name: str, params: dict, run: Callable) -> dict:
     if not params["store"]:
         return run(None)
     with ctx.session(name, params) as record:
+        if record.id is None:
+            # Never "recording" with nothing behind it: the user would drive for hours.
+            raise _recording_off("the database cannot be written")
         return run(record)
 
 
@@ -149,7 +187,7 @@ def _watch_body(params: dict):
             service.require_link(conn)
             if record is not None:
                 record.vin = _connected_vin(ctx, lambda: service.obd_vin(conn))
-            return _poll(ctx, record, params, lambda: _pid_values(conn, commands),
+            return _poll(ctx, record, params, lambda _look: _pid_values(conn, commands),
                          signals=[command.name for command in commands])
 
         return _recorded(ctx, "watch", params, run)
@@ -180,13 +218,14 @@ def _monitor_body(params: dict):
                     raise ValueError("no modules responded")
             configure_bus(adapter, bus, timeout_ms)
 
-            def read_cycle() -> list[dict]:
+            def read_cycle(look) -> list[dict]:
                 values = []
                 for rid in modules:
                     expected = capture.open_module(adapter, rid, wait=wait)
                     for did in dids:
                         if ctx.cancelled():
                             return values
+                        look()
                         values.append(_did_value(bus, rid, read_did(
                             adapter, did, wait, expect_header=expected)))
                 return values
@@ -201,6 +240,8 @@ def _monitor_body(params: dict):
 
 def _start(request: Request, body, source: str, selection: dict) -> dict:
     """Validate *before* starting: a refused name must not become a stream."""
+    if body.store and not logging_enabled():
+        raise _recording_off("the server was started without recording (--no-log)")
     params = {
         "source": source, **selection, "bus": body.bus, "store": body.store,
         "module": None if body.module is None else deps.parse_can_id(body.module),

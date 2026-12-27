@@ -8,6 +8,7 @@ some filesystems have no permissions, and that must not break a command.
 from __future__ import annotations
 
 import os
+import stat
 import tempfile
 from pathlib import Path
 
@@ -16,12 +17,28 @@ DIR_MODE = 0o700
 
 
 def tighten(path: Path | str, mode: int = FILE_MODE) -> None:
-    """Remove group/other access if there is any. Never raises."""
+    """Remove group/other access if there is any. Never raises.
+
+    Only from a regular file or a folder of our own. ``/dev/null`` as the log, or
+    ``/tmp`` as the data dir, belongs to everybody: run as root, a chmod there would
+    break other programs.
+    """
     try:
-        if os.stat(path).st_mode & 0o077:
+        found = os.stat(path).st_mode
+        private = stat.S_ISREG(found) or (stat.S_ISDIR(found) and not found & stat.S_ISVTX)
+        if private and found & 0o077:
             os.chmod(path, mode)
     except OSError:
         pass
+
+
+def _is_special(path: Path) -> bool:
+    """True for a device or a pipe, which must be written to and never replaced."""
+    try:
+        found = os.stat(path).st_mode
+    except OSError:
+        return False
+    return not (stat.S_ISREG(found) or stat.S_ISDIR(found))
 
 
 def make_dir(path: Path | str) -> Path:
@@ -45,6 +62,10 @@ def ensure_file(path: Path | str) -> None:
 def write_text(path: Path | str, text: str) -> None:
     """Write a 0600 file atomically: never truncated, never briefly readable."""
     path = Path(path)
+    if _is_special(path):  # such as --out /dev/stdout
+        with open(path, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        return
     handle, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:  # mkstemp makes it 0600

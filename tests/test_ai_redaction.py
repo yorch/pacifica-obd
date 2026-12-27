@@ -12,6 +12,7 @@ import asyncio
 import io
 import json
 import logging
+import random
 import re
 
 from pacifica_obd.web.ai import redact
@@ -209,6 +210,45 @@ def test_long_evidence_is_shortened_by_whole_rows():
     assert len(text) <= 4000 and data["codes_total"] == 300 and data["last"] == "kept"
     assert data["codes_shown"] == f"{len(data['codes'])} of 300" and len(data["codes"]) > 20
     assert text.index("codes_shown") < text.index('"codes"')
+
+
+def test_a_registered_vin_spelled_out_never_leaves_a_stream_in_part():
+    redact.register_vins([VIN])
+    forms = {"spaces": " ".join(VIN), "lines": "\n".join(VIN), "groups": f"{VIN[:2]} {VIN[2:]}",
+             "decimals": ", ".join(str(ord(char)) for char in VIN)}
+    for name, form in forms.items():
+        text = "the car says " + form + " and that is all there is to say about it"
+        whole = redact.scrub(text)
+        assert form[:12] not in whole, name
+        for seed in range(40):
+            chunks, stream = random.Random(seed), redact.StreamRedactor(redact.scrub)
+            at, out = 0, ""
+            while at < len(text):
+                size = chunks.randint(1, 9)
+                out += stream.feed(text[at:at + size])
+                at += size
+            assert out + stream.flush() == whole, (name, seed)
+
+
+def test_most_of_a_vin_is_redacted_like_a_whole_one():
+    part = "1C4RC1BG7MR54321"          # 16 characters, as an older version stored it
+    redact.register_vins([part, "", None, "NOTAVIN", "12345678"])
+    assert part in redact.known_vins() and "12345678" not in redact.known_vins()
+    for text in (part, f"b'{part}'", part.encode().hex(), " ".join(part)):
+        assert "<VIN:redacted" in redact.scrub(text), text
+        assert part[2:12] not in redact.scrub(text)
+
+
+def test_a_vin_field_is_hidden_whatever_it_holds():
+    from pacifica_obd.web.ai.backend import CacheToolBackend
+
+    backend = CacheToolBackend()
+    shown = backend._presentable({"rows": [{"vin": "b'ODD 1'", "vin_read": "XY-77"},
+                                           {"vin": None, "code": "P0300"}]})
+    assert "ODD" not in str(shown) and "XY-77" not in str(shown), shown
+    assert shown["rows"][1] == {"vin": None, "code": "P0300"}
+    again = backend._presentable(shown)
+    assert again == shown, "a stand-in is not replaced by another one"
 
 
 if __name__ == "__main__":

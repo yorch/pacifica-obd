@@ -107,7 +107,8 @@ async def seed(request: Request, body: SecuritySeedRequest):
                               timeout_s=30.0)
 
 
-@router.post("/security/preview", summary="Compute the key and show the exact bytes (sends nothing)")
+@router.post("/security/preview",
+             summary="Compute the key and show the exact bytes (sends nothing)")
 async def preview(request: Request, body: SecurityPreviewRequest):
     module = _target(body)
     timeout_ms = deps.parse_timeout_ms(body.timeout_ms)
@@ -123,7 +124,8 @@ async def preview(request: Request, body: SecurityPreviewRequest):
             service.ensure_live(ctx.cancel)
             result = prepare_unlock(
                 keeper, _leases(request), bus=body.bus, module=module, level=body.level,
-                provider=provider, generation=_generation(ctx), timeout_ms=timeout_ms)
+                provider=provider, generation=_generation(ctx), timeout_ms=timeout_ms,
+                cancel=ctx.cancel)
             record.status = result["status"]
             audit.record(ctx.store, record.id, "security-preview",
                          f"{module} 27{body.level:02X}",
@@ -173,7 +175,7 @@ async def unlock(request: Request, body: SecurityUnlockRequest):
                 service.ensure_live(ctx.cancel)
                 result = confirm_unlock(
                     keeper, leases, body.confirm_token, **target, generation=_generation(ctx),
-                    timeout_ms=timeout_ms, strict_seed_reread=strict)
+                    timeout_ms=timeout_ms, strict_seed_reread=strict, cancel=ctx.cancel)
             except Exception as exc:  # the key may or may not have gone out: say so
                 note("security-send", sent=None, outcome="error", error=str(exc)[:200])
                 raise
