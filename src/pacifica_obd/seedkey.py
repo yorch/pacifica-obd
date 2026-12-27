@@ -1,8 +1,7 @@
 """Seed→key helpers: pluggable providers and a short-secret brute-forcer.
 
-We deliberately do **not** ship manufacturer algorithms: they are
-reverse-engineered and frequently GPL/licensed, so bundling them would change
-this project's licence and expose us to claims. Instead:
+This module holds no algorithms of its own (the bundled selector is
+:mod:`pacifica_obd.fca_keys`). For a module that one does not cover:
 
 * supply your own ``key_for(seed, **ctx) -> int`` function in a Python file and
   point ``security --provider`` at it; or

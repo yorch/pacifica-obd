@@ -402,7 +402,7 @@ def dtc_description(code: str | None) -> str | None:
     try:
         from pacifica_obd import pacifica_data
 
-        return pacifica_data.dtc_text("%04X" % int(code[1:], 16))
+        return pacifica_data.dtc_text(code)
     except Exception:  # noqa: BLE001 - a missing description must never break a read
         return None
 

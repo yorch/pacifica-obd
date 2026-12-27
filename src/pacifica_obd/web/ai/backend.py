@@ -354,7 +354,7 @@ class CacheToolBackend(_BaseBackend):
 
     def _tool_explain_dtc_code(self, args):
         code = str(args.get("code") or "").upper()
-        text = pacifica_data.dtc_text(code[1:]) if len(code) >= 2 else None
+        text = pacifica_data.dtc_text(code)
         return {"code": code, "description": text}
 
     def _tool_list_sessions(self, args):

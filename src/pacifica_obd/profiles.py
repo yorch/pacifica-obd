@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 from pacifica_obd.uds import INFO_DIDS
 
-_VIN_RE = re.compile(r"^[A-HJ-NPR-Z0-9]{17}$")
+_VIN_RE = re.compile(r"[A-HJ-NPR-Z0-9]{17}\Z")
 
 
 def normalize_vin(vin: str | None) -> str | None:
@@ -23,9 +23,9 @@ def normalize_vin(vin: str | None) -> str | None:
     return vin.strip().upper() or None
 
 
-def looks_like_vin(text: str | None) -> bool:
-    """True for a plausible 17-char VIN (rejects blanks/all-zeros)."""
-    if not text or not _VIN_RE.match(text.upper()):
+def looks_like_vin(text) -> bool:
+    """True for a plausible 17-char VIN (rejects blanks, all-zeros and non-text)."""
+    if not isinstance(text, str) or not _VIN_RE.match(text.upper()):
         return False
     return any(char not in "0" for char in text)
 
@@ -48,6 +48,7 @@ MODULE_ADDRESSES: dict[str, list[tuple[str, int, int]]] = {
         ("PCM", 0x7E0, 0x7E8),
         ("TCM", 0x7E1, 0x7E9),
         ("SGW", 0x47E, 0x47F),
+        ("BCM", 0x620, 0x504),
         ("IPC", 0x742, 0x4C2),
         ("ORC", 0x744, 0x4C4),
         ("ABS", 0x747, 0x4C7),

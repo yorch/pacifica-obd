@@ -939,7 +939,7 @@ def _dtc_description(code: str | None) -> str | None:
     try:
         from pacifica_obd import pacifica_data
 
-        return pacifica_data.dtc_text("%04X" % int(code[1:], 16))
+        return pacifica_data.dtc_text(code)
     except Exception:  # noqa: BLE001
         return None
 
@@ -1045,6 +1045,7 @@ def cmd_dtc_all(args: argparse.Namespace) -> None:
         else:
             note = {
                 "negative": "negative response",
+                "pending": "still working; the codes never came",
                 "malformed": "malformed response",
                 "unexpected": "unexpected response",
                 "no_response": "no response",

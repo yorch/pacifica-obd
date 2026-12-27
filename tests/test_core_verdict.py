@@ -1,0 +1,96 @@
+"""The pre-trip verdict: by module and severity, and never clean by omission.
+
+    uv run python tests/test_core_verdict.py
+"""
+from __future__ import annotations
+
+from pacifica_obd.verdict import assess, is_misfire, safety_system
+
+SAFETY = ("744", "747", "75A")
+CLEAN_CODES = {"stored": [], "pending": [], "permanent": None, "total": 0,
+               "read": {"stored": "ok", "pending": "ok", "permanent": "not_supported"}}
+READINESS = {"available": True, "mil": False, "monitors": [{"name": "X", "complete": True}]}
+
+
+def check(codes=None, *, generic=None, readiness=READINESS, status=None, modules=None, **parts):
+    """A full clean check, with `codes` = {module: [(code, state)]} added."""
+    names = modules or [*SAFETY, "7E0", "7BE"]
+    parts.setdefault("discovery", {"modules": [{"request_id": m} for m in names]})
+    parts.setdefault("dtcs", {"modules": [
+        {"request_id": m, "status": (status or {}).get(m, "ok"),
+         "dtcs": [{"code": c, "state": s} for c, s in (codes or {}).get(m, [])]}
+        for m in names]})
+    return assess(generic={**CLEAN_CODES, **(generic or {})}, readiness=readiness, **parts)
+
+
+def test_only_a_full_clean_read_is_ready():
+    result = check()
+    assert result == {"level": "READY", "reasons": [], "missing": []}, result
+    assert assess()["level"] == "INCOMPLETE", "nothing answered used to be READY"
+    assert len(assess()["missing"]) == 4, assess()
+
+
+def test_active_safety_faults_and_misfires_stop_the_trip():
+    for module, code in (("744", "B0001"), ("747", "C0035"), ("747", "U0121"), ("75A", "C2200"),
+                         ("7E0", "P0300"), ("7E0", "P0302")):
+        result = check({module: [(code, "active")]})
+        assert result["level"] == "DO_NOT_DRIVE" and code in result["reasons"][0], result
+
+
+def test_other_codes_only_need_attention():
+    # a speaker fault used to say DO NOT DRIVE because it is a body code
+    for module, code, state in (("7BE", "B1A00", "active"), ("7E0", "P0171", "active"),
+                                ("744", "B0001", "history"), ("747", "C0035", "stored"),
+                                ("7E0", "P0300", "pending"), ("7E0", "P0300", "history")):
+        result = check({module: [(code, state)]})
+        assert result["level"] == "ATTENTION", (module, code, state, result)
+    assert check({"744": [("B0001", "not_tested")]})["level"] == "READY"
+    assert check(readiness={**READINESS, "mil": True})["level"] == "ATTENTION"
+
+
+def test_generic_codes_are_judged_by_range():
+    def stored(code, **kwargs):
+        return check(generic={"stored": [{"code": code}]}, **kwargs)["level"]
+
+    assert stored("P0301") == stored("C0035") == stored("B0001") == "DO_NOT_DRIVE"
+    assert stored("P0171") == stored("B1A00") == stored("U0100") == "ATTENTION"
+    # the engine controller itself says the misfire is not happening now
+    assert stored("P0301", codes={"7E0": [("P0301", "stored")]}) == "ATTENTION"
+
+
+def test_what_was_not_read_is_named():
+    result = check(status={"747": "no_response"})
+    assert result["level"] == "INCOMPLETE" and "747" in result["missing"][0], result
+    result = check(modules=["744", "747", "7E0"])
+    assert result["missing"] == ["No steering module answered"], result
+    result = check(generic={"stored": None, "read": {"stored": "negative", "pending": "ok",
+                                                     "permanent": "ok"}})
+    assert result["level"] == "INCOMPLETE" and "stored engine codes" in result["missing"][0]
+    assert check(readiness={"available": False})["level"] == "INCOMPLETE"
+    cancelled = {"modules": [{"request_id": m} for m in SAFETY], "cancelled": True}
+    assert check(discovery=cancelled)["level"] == "INCOMPLETE"
+    found_more = {"modules": [{"request_id": m} for m in (*SAFETY, "7E0", "7BE", "753")]}
+    assert "753" in check(discovery=found_more)["missing"][0]
+    waiting = {**READINESS, "monitors": [{"name": "X", "complete": False}]}
+    assert check(readiness=waiting)["level"] == "READY", "a waiting self-test is not a fault"
+
+
+def test_missing_data_never_hides_a_fault():
+    result = check({"744": [("B0001", "active")]}, status={"747": "no_response"}, readiness=None)
+    assert result["level"] == "DO_NOT_DRIVE" and len(result["missing"]) == 2, result
+    result = check({"7E0": [("P0171", "active")]}, status={"747": "no_response"})
+    assert result["level"] == "ATTENTION" and result["missing"], result
+
+
+def test_a_known_module_decides_before_the_code_range():
+    assert safety_system("C0035", "7BE") is None and safety_system("C0035") == "brake"
+    assert safety_system("B1A00", "744") == "airbag" and safety_system(None) is None
+    assert is_misfire("P0312") and not is_misfire("P0315") and not is_misfire("P030A")
+
+
+if __name__ == "__main__":
+    for name, func in sorted(globals().items()):
+        if name.startswith("test_") and callable(func):
+            func()
+            print(f"ok  {name}")
+    print("all verdict checks passed")

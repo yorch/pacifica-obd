@@ -2638,6 +2638,9 @@ _PARTIAL = {
 # Selector + provider API
 # --------------------------------------------------------------------------- #
 _FIELDS = ("device", "variant", "supplier")
+#: How a user supplies each discriminator (the web form uses the same names).
+_FIELD_OPTIONS = {"device": "device ID (--device-id)", "variant": "variant (--variant)",
+                  "supplier": "supplier (--supplier)"}
 
 
 class FcaKeyError(RuntimeError):
@@ -2674,6 +2677,17 @@ def _known(entry: tuple, ids: dict) -> bool:
     return ids.get(entry[2]) == entry[3]
 
 
+def _ask_for(cand: list[tuple], ids: dict) -> str:
+    """Name the identifiers that would settle the choice, with their valid values."""
+    parts = []
+    for name in _FIELDS:
+        values = sorted({str(e[3]) for e in cand if e[2] == name})
+        if values and ids.get(name) is None:
+            listed = ("one of " if len(values) > 1 else "") + ", ".join(values)
+            parts.append(f"the {_FIELD_OPTIONS[name]}: {listed}")
+    return "; or ".join(parts) or "a different identifier"
+
+
 def explain(module, level: int = 1, device_id=None, variant_id=None,
             supplier=None) -> dict:
     """Describe the algorithm ``provider_for`` would pick (and why / why not).
@@ -2681,7 +2695,9 @@ def explain(module, level: int = 1, device_id=None, variant_id=None,
     Returns a dict with ``status`` one of ``resolved``, ``ambiguous`` or
     ``unmapped``; when resolved it carries ``algorithm``. Otherwise
     ``candidates`` lists every algorithm the recovered selector allows, so a
-    refusal is actionable rather than a guess.
+    refusal is actionable rather than a guess. ``ignored_ids`` holds supplied
+    identifiers the choice did not use: show them before a key is sent, because
+    they may contradict it.
     """
     module = _norm_module(module)
     level = int(level)
@@ -2695,6 +2711,8 @@ def explain(module, level: int = 1, device_id=None, variant_id=None,
         # only the supplied ids that the matching rows actually select on
         "ids": {k: v for k, v in ids.items()
                 if v is not None and k in used_fields},
+        "ignored_ids": {k: v for k, v in ids.items()
+                        if v is not None and k not in used_fields},
         "candidates": [
             {"algorithm": fn,
              "selectors": [{"field": e[2], "value": e[3]}
@@ -2713,14 +2731,12 @@ def explain(module, level: int = 1, device_id=None, variant_id=None,
         return info
     if len(funcs) > 1:
         info["status"] = "ambiguous"
-        info["reason"] = ("several algorithms match; supply --device-id / "
-                          "--variant / --supplier")
+        info["reason"] = ("several algorithms match; pass " + _ask_for(cand, ids))
         return info
     if not all(_known(e, ids) for e in cand):
-        unknown = sorted({e[2] for e in cand if not _known(e, ids)})
         info["status"] = "ambiguous"
-        info["reason"] = ("algorithm needs an unidentified discriminator ("
-                          + ", ".join(unknown) + "); supply it explicitly")
+        info["reason"] = ("one algorithm is known, but not that it fits this module; pass "
+                          + _ask_for(cand, ids) + ", after checking it on the module")
         return info
     info["status"] = "resolved"
     info["algorithm"] = funcs[0]
@@ -2753,6 +2769,35 @@ def provider_for(module, level: int = 1, device_id=None, variant_id=None,
     # the caller sends exactly this many key bytes, whatever the seed length
     key_for.key_width = _KEY_WIDTH.get(info["algorithm"], 0)
     return key_for
+
+
+def resolve_builtin(module=None, level: int = 1, *, ecu=None, device_id=None,
+                    variant_id=None, supplier=None):
+    """``(provider_or_None, info)`` for a CAN request ID or an ECU name.
+
+    The one lookup behind every front end, so they cannot disagree. Identifiers are
+    never filled in from the dataset: it lists what a module *may* be, and a wrong
+    key can lock it. ``provider`` is None unless ``info["status"]`` is ``resolved``;
+    ``info["reason"]`` then says which identifier to pass.
+    """
+    from pacifica_obd import pacifica_data
+
+    request = None
+    if ecu is None and module is not None:
+        row = pacifica_data.module_row(module)
+        ecu = row["ecu"] if row else str(module)
+        request = "%03X" % int(row["request"], 16) if row else None
+    if ecu is None:
+        raise ValueError("a module or an ECU name is required")
+    info = explain(ecu, level, device_id, variant_id, supplier)
+    info["ecu"] = info["module"]
+    if request:
+        info["request_id"] = request
+    elif info["status"] == "unmapped" and module is not None:
+        info["reason"] = f"module {module} has no entry in the bundled dataset"
+    if info["status"] != "resolved":
+        return None, info
+    return provider_for(ecu, level, device_id, variant_id, supplier), info
 
 
 def compute_key(module, level: int, seed, device_id=None, variant_id=None,

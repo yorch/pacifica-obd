@@ -69,9 +69,25 @@ def test_a_short_cell_block_is_ambiguous_with_pack_voltage():
 
 
 def test_pack_voltage_decodes_at_scale_0_1():
-    verdict = didsweep.classify("0DDF")  # 3551 x 0.1 = 355.1 V
+    verdict = didsweep.classify("0708")  # 1800 x 0.1 = 180.0 V
     assert verdict.kind == "pack_voltage" and verdict.confidence == "high", verdict
     assert verdict.scale == 0.1 and verdict.units == "V"
+
+
+def test_one_cell_is_never_offered_as_a_confident_pack_voltage():
+    """3551 is 355.1 V or one cell at 3.551 V; the bytes cannot say which."""
+    verdict = didsweep.classify("0DDF")
+    assert verdict.kind == "pack_voltage" and verdict.confidence == "ambiguous", verdict
+    assert "single_cell" in verdict.alternatives, verdict
+    assert didsweep.classify("0DDF", context="pack_voltage").confidence == "high"
+    # a longer record whose first word happens to fit is not a pack voltage either
+    longer = didsweep.classify("0708000000000000")
+    assert longer.confidence == "ambiguous", longer
+    # so a pack where every cell has its own DID yields no preset
+    entries = [{"did": "%04X" % did, "verdict": didsweep.classify("0E74")}
+               for did in range(0xF200, 0xF204)]
+    suggestion = didsweep.preset_suggestion(didsweep.candidates(entries))
+    assert suggestion["available"] is False and suggestion["preset"] is None, suggestion
 
 
 def test_pack_voltage_at_scale_1_overlaps_temperature():

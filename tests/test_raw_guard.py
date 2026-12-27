@@ -18,21 +18,31 @@ from pacifica_obd import raw_guard as g  # noqa: E402
 
 
 # Every command that must be sent with no confirmation.
-READ_HEX = ["01", "010C", "01 0C", "03", "07", "09 02", "0A",
+READ_HEX = ["01", "010C", "01 0C", "02", "020C00", "06", "03", "07", "09 02", "0A",
             "10 01", "1003", "19", "1902FF", "22F190", "22 F1 90",
             "23", "24", "3E", "3E00"]
 READ_AT = ["ATI", "ATRV", "ATDP", "ATDPN", "ATAR", "ATS1", "ATS0", "ATH1",
            "ATH0", "ATE0", "ATE1", "ATL1", "ATL0", "ATCAF1", "ATD",
-           "ATSH 7E0", "ATSH7E0", "ATCRA 7E8", "ATCRA7E8", "ATTP", "ATTP6"]
+           "ATSH 7E0", "ATSH7E0", "ATCRA 7E8", "ATCRA7E8", "ATTP", "ATTP6",
+           # printing the programmable parameters changes nothing
+           "ATPPS", "AT RV", "AT SH 7E0", "STI", "STPRS", "STPR"]
 
 # Every command that must be refused, in any mode, forever.
 DENY_HEX = ["04", "2E F1 90 01", "2EF19001", "27", "2711", "2702AABB", "31",
             "31010203", "2F", "3D", "34", "35", "36", "37",
             "11", "14", "28", "85",
             # 0x02 is the programming session; reads only need 0x01/0x03.
-            "1002"]
+            "1002",
+            # bit 7 only suppresses the reply: the same sessions and services
+            "1082", "10 82", "1181", "2E82", "3181010203", "2882", "8582",
+            "38", "380101"]
 DENY_AT = ["ATFCSM1", "ATFCSH 7E0", "ATFCSH7E0", "ATFCSD", "ATFCSD00",
-           "ATZ", "ATWS", "ATRST", "ATMA", "ATWM", "ATSW", "ATPPS",
+           "ATZ", "ATWS", "ATRST", "ATMA", "ATWM", "ATSW",
+           # saved in the adapter, or a monitor mode that cannot be stopped
+           "ATPP24SV00", "ATPP 24 SV 00".replace(" ", ""), "ATPP24ON", "ATPPFFOFF",
+           "ATSD12", "ATSD 12", "AT@3ABCDEFABCDEF", "ATMR7", "ATMT7", "ATMP7", "ATBRD23",
+           "STM", "STMA", "STWBR", "STSBR500000", "STSBR 500000", "STRSTNVM",
+           "STSAVCAL", "STUFC0",
            "ATSP0", "ATSP6",
            # Argument-bearing ELM forms must not slip to the confirm tier.
            "ATWM112233", "ATSW96", "ATPPS01", "ATMA0",
@@ -43,12 +53,13 @@ DENY_AT = ["ATFCSM1", "ATFCSH 7E0", "ATFCSH7E0", "ATFCSD", "ATFCSD00",
            "ATCAF0", "ATCEA", "ATCEA01", "ATCEA 01"]
 
 # Anything else: allowed only with a typed acknowledgement + a confirm token.
-CONFIRM_HEX = ["02", "05", "06", "08", "0B", "2101", "2B0F", "4154",
+CONFIRM_HEX = ["05", "08", "0B", "2101", "2B0F", "4154",
                # 0x2A schedules periodic transmission: a state change, so confirm.
                "2A", "2A01F1",
                # session control with an unusual subfunction
                "1005"]
-CONFIRM_AT = ["ATSTFF", "ATCFC0", "ATAL", "ATPC", "ATNL", "AT"]
+CONFIRM_AT = ["ATSTFF", "ATCFC0", "ATAL", "ATPC", "ATNL", "AT", "STP33", "STP 33",
+              "STPTO100", "STPTO 100"]
 
 
 def test_read_tier():
@@ -182,6 +193,25 @@ def test_the_allowlist_is_data_and_matches_the_tables():
         assert g.classify(code).tier == g.DENY, code
     for command in g.AT_DENY_EXACT:
         assert g.classify(command).tier == g.DENY, command
+
+
+def test_setup_values_cannot_smuggle_a_command():
+    """`raw --header $'7E0\\r14FFFFFF'` used to send a clear past the guard."""
+    assert g.parse_header("0x7E0") == "7E0" == g.parse_header(" 7e0 ")
+    assert g.parse_header("18DA10F1") == "18DA10F1"
+    assert g.parse_protocol("6") == "6" and g.parse_protocol("a6") == "A6"
+    for check, values in (
+        (g.parse_header, ["7E0\r14FFFFFF", "7E0\n", "FFF", "7E", "7E01", "", "7E0 04",
+                          "\uff17E0"]),
+        (g.parse_protocol, ["6\r04", "", "66", "SP6", "6 "+chr(0)]),
+        (g.check_text, ["a\rb", "\x00", "caf\u00e9"]),
+    ):
+        for value in values:
+            try:
+                check(value)
+            except g.RawCommandError:
+                continue
+            raise AssertionError((check.__name__, value))
 
 
 def test_decision_is_pure_and_never_raises():
