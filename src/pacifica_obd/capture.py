@@ -474,7 +474,16 @@ def dump_from_session(store, session_id: int) -> dict | None:
         generic={"dtcs": generic}, generated_at=session.get("started_at"),
         vehicle=vehicle_section(vin, powertrain=powertrain,
                                 known=store.vehicle(vin) if vin else None),
-        aborted="the session did not finish" if session.get("status") == "error" else None)
+        aborted=_unfinished(session.get("status")))
+
+
+def _unfinished(status: str | None) -> str | None:
+    """Why a stored session may be missing results; None if it ran to the end."""
+    if status in (None, "ok", "exit 0"):
+        return None
+    if status in ("interrupted", "cancelled"):
+        return "the session was stopped before it finished"
+    return "the session did not finish, or some reads failed"
 
 
 def _powertrain_of(modules: Iterable[tuple[str, str]]) -> str | None:

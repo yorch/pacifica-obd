@@ -82,6 +82,16 @@ def test_missing_data_never_hides_a_fault():
     assert result["level"] == "ATTENTION" and result["missing"], result
 
 
+def test_a_code_read_both_ways_is_listed_once():
+    both = {"stored": [{"code": "P0300"}], "pending": [], "permanent": [],
+            "read": {"stored": "ok", "pending": "ok", "permanent": "ok"}}
+    result = check({"7E0": [("P0300", "active")]}, generic=both)
+    assert result["level"] == "DO_NOT_DRIVE", result
+    assert len([r for r in result["reasons"] if "P0300" in r]) == 1, result
+    # A never-tested record is not a report, so the engine's own list still counts.
+    assert check({"7E0": [("P0300", "not_tested")]}, generic=both)["reasons"], "code lost"
+
+
 def test_a_known_module_decides_before_the_code_range():
     assert safety_system("C0035", "7BE") is None and safety_system("C0035") == "brake"
     assert safety_system("B1A00", "744") == "airbag" and safety_system(None) is None

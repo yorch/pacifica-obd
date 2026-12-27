@@ -11,19 +11,14 @@ keyless endpoint (a local model) can still be probed before saving.
 """
 from __future__ import annotations
 
-import asyncio
-import os
 import sys
-import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import httpx  # noqa: E402
-from httpx import ASGITransport, AsyncClient  # noqa: E402
 
-from pacifica_obd.web.app import create_app  # noqa: E402
-from pacifica_obd.web.settings import Settings  # noqa: E402
+import ai_support as support  # noqa: E402
 
 HEADERS = {"X-Pacifica-Request": "1"}
 SAVED = "https://api.anthropic.com"
@@ -32,23 +27,13 @@ EVIL = "https://attacker.example.com/v1"
 
 def make_app():
     """A clean home, with the ambient AI env cleared so the test owns the config."""
-    os.environ["PACIFICA_OBD_HOME"] = tempfile.mkdtemp()
-    for key in ("PACIFICA_OBD_AI_PROVIDER", "PACIFICA_OBD_AI_MODEL",
-                "PACIFICA_OBD_AI_BASE_URL", "PACIFICA_OBD_AI_OFFLINE",
-                "ANTHROPIC_API_KEY", "PACIFICA_OBD_AI_KEY_ANTHROPIC"):
-        os.environ.pop(key, None)
-    return create_app(Settings(demo=True))
+    support.clean_env()
+    # Nothing here may reach a real provider: this answers every request instead.
+    support.serve(lambda request: httpx.Response(200, json={"data": [{"id": "some-model"}]}))
+    return support.make_app()
 
 
-def run_async(app, fn):
-    async def wrapper():
-        # the app refuses a foreign Host header (bind is loopback by default), so
-        # the client must look like a local one, exactly as a browser would
-        async with AsyncClient(transport=ASGITransport(app=app),
-                               base_url="http://127.0.0.1:8765") as client:
-            return await fn(client)
-
-    return asyncio.run(wrapper())
+run_async = support.run
 
 
 async def _configure_anthropic(client) -> None:
@@ -77,6 +62,7 @@ def test_an_unsaved_endpoint_is_refused_while_a_key_is_stored():
         assert payload["ok"] is False, payload
         assert payload["error"]["code"] == "endpoint_not_saved", payload
         assert any("save" in c["detail"].lower() for c in payload["checks"]), payload["checks"]
+        assert not support.sent, "nothing may be sent to an address that is not saved"
 
     run_async(app, body)
 
@@ -89,8 +75,9 @@ def test_the_saved_endpoint_still_passes_the_guard():
         response = await client.post("/api/ai/test", headers=HEADERS, json={
             "provider": "anthropic", "base_url": SAVED, "probe": True})
         payload = response.json()
-        # the probe itself may fail for network reasons; the guard must not fire
-        assert (payload.get("error") or {}).get("code") != "endpoint_not_saved", payload
+        assert payload["ok"] is True, payload
+        assert [request.url.host for request in support.sent] == ["api.anthropic.com"]
+        assert support.sent[0].headers["x-api-key"] == "sk-ant-test-0123456789abcdef"
 
     run_async(app, body)
 

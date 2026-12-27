@@ -15,7 +15,9 @@ offline demos. There is **no silent fallback**: the model id is explicit.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import json
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Protocol, runtime_checkable
 
@@ -25,8 +27,8 @@ __all__ = [
     "ModelInfo", "Message", "ToolSpec", "ChatRequest",
     "Token", "ToolCall", "ToolResult", "Usage", "Done", "ProviderError", "Event",
     "Provider", "PROVIDERS", "build_provider", "map_http_error", "estimate_tokens",
-    "effective_model", "config_base_url", "iter_sse_data", "retry_backoff",
-    "read_capped", "MAX_MODELS",
+    "effective_model", "config_base_url", "HttpProvider", "Turn", "finish_reason",
+    "iter_sse_data", "retry_backoff", "read_capped", "MAX_MODELS",
 ]
 
 
@@ -67,6 +69,9 @@ class ChatRequest:
     tools: list[ToolSpec] = field(default_factory=list)
     temperature: float | None = None
     max_output_tokens: int | None = None
+    #: False: answer in words. The tools are still described, because a provider may
+    #: refuse a history that contains tool calls without them.
+    allow_tool_calls: bool = True
 
 
 @dataclass(frozen=True)
@@ -101,6 +106,27 @@ class Usage:
 class Done:
     reason: str = "stop"
     tool_calls: tuple = ()
+
+
+#: What the providers call it -> what the app calls it.
+_FINISH_REASONS = {
+    "end_turn": "stop", "stop_sequence": "stop", "eos": "stop",
+    "max_tokens": "length", "max_output_tokens": "length",
+    "model_context_window_exceeded": "length",
+    "tool_use": "tool_calls", "function_call": "tool_calls",
+    "refusal": "content_filter",
+}
+
+
+def finish_reason(raw: str | None) -> str:
+    """One vocabulary for why an answer ended.
+
+    ``stop`` is the only one that means the answer is whole; ``length``,
+    ``tool_calls``, ``content_filter``, ``incomplete`` (the connection ended first),
+    ``budget``, ``rate_limit``, ``cancelled`` and ``error`` all mean it is not.
+    """
+    text = str(raw or "incomplete").lower()
+    return _FINISH_REASONS.get(text, text)
 
 
 class ProviderError(Exception):
@@ -301,6 +327,201 @@ def retry_backoff(error: "ProviderError", attempt: int) -> float:
     if getattr(error, "retry_after_s", None):
         return float(min(max(int(error.retry_after_s), 0), MAX_BACKOFF_S))
     return min(0.5 * (2 ** (max(1, attempt) - 1)), MAX_BACKOFF_S)
+
+
+# --------------------------------------------------------------------------- #
+# what both HTTP adapters share
+# --------------------------------------------------------------------------- #
+DEFAULT_TIMEOUT_S = 120.0
+MAX_MODELS_BODY_BYTES = 4 * 1024 * 1024
+#: Retried only when nothing has been emitted yet, so a retry can never duplicate a
+#: token the client already saw.
+_MAX_ATTEMPTS = 2
+
+
+@dataclass
+class Turn:
+    """What one streamed response has said so far."""
+
+    calls: dict[int, dict] = field(default_factory=dict)
+    usage: Usage | None = None
+    finish: str | None = None
+    produced: bool = False   # any text or tool call at all
+    terminal: bool = False   # the provider said the answer was finished
+    ended: bool = False      # nothing more will follow, so stop reading
+
+    def call(self, index) -> dict:
+        self.produced = True
+        return self.calls.setdefault(int(index or 0), {"id": None, "name": "", "args": ""})
+
+    def tool_calls(self) -> tuple[ToolCall, ...]:
+        """The complete calls. One from a stream that broke off is not trusted."""
+        out = []
+        for index in sorted(self.calls) if self.terminal else ():
+            slot = self.calls[index]
+            if not slot["name"]:
+                continue
+            try:
+                args = json.loads(slot["args"] or "{}")
+            except ValueError:
+                args = {"_raw": slot["args"]}
+            out.append(ToolCall(id=slot["id"] or f"call_{index}", name=slot["name"],
+                                args=args if isinstance(args, dict) else {"value": args}))
+        return tuple(out)
+
+
+class HttpProvider:
+    """Client, retries, error mapping and the stream loop. A subclass only translates."""
+
+    id = ""
+    label = ""
+    requires_key = True
+    supports_model_discovery = True
+    default_base_url = "https://api.example.invalid"
+    chat_path = ""
+    models_path = ""
+
+    def __init__(self, config, *, key: str | None = None, transport=None):
+        # The preset id (e.g. "openai", "ollama") is what the UI and the rate
+        # limiter think in; the wire format is an implementation detail.
+        self.id = str(getattr(config, "provider", None) or type(self).id)
+        self.model = effective_model(config)
+        self.base_url = config_base_url(config, self.default_base_url)
+        self.key = key
+        self.local = bool(getattr(config, "is_local", lambda: False)())
+        self._transport = transport
+        self._client = None
+
+    # -- the translation, per wire format ----------------------------------
+    def _headers(self) -> dict:
+        raise NotImplementedError
+
+    def _payload(self, req: ChatRequest) -> dict:
+        raise NotImplementedError
+
+    def _read_chunk(self, chunk: dict, turn: Turn) -> str:
+        """Fold one event into ``turn`` and return the text it carried, if any."""
+        raise NotImplementedError
+
+    def _adjust(self, payload: dict, status: int, body: str) -> bool:
+        """Drop or rename a parameter this model refuses; True if it is worth a retry."""
+        if temperature_rejected(status, body) and "temperature" in payload:
+            del payload["temperature"]
+            return True
+        return False
+
+    # -- transport ---------------------------------------------------------
+    async def _client_(self):
+        import httpx
+
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(DEFAULT_TIMEOUT_S, connect=10.0),
+                transport=self._transport,
+                # A model on this machine must be reached directly: through
+                # HTTP_PROXY the vehicle data would leave it.
+                trust_env=not self.local,
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            try:
+                await self._client.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+            self._client = None
+
+    async def _model_rows(self) -> list[dict]:
+        """The ``data`` rows of the model list; a typed error for anything else."""
+        client = await self._client_()
+        try:
+            async with client.stream("GET", self.base_url + self.models_path,
+                                     headers=self._headers()) as response:
+                if response.status_code >= 400:
+                    body = (await read_capped(response)).decode("utf-8", "replace")
+                    raise map_http_error(response.status_code, body)
+                raw = await read_capped(response, limit=MAX_MODELS_BODY_BYTES)
+        except ProviderError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - httpx errors → typed provider error
+            raise _transport_error(exc) from exc
+        try:
+            payload = json.loads(raw or b"{}")
+        except ValueError as exc:
+            raise ProviderError("bad_request", "the provider returned no model list") from exc
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            raise ProviderError("bad_request", "the provider returned no model list")
+        return [row for row in rows[:MAX_MODELS] if isinstance(row, dict) and row.get("id")]
+
+    async def stream(self, req: ChatRequest) -> AsyncIterator[Event]:
+        payload = self._payload(req)
+        client = await self._client_()
+        emitted = False
+        attempt = 1
+        while True:
+            turn = Turn()
+            try:
+                async with client.stream("POST", self.base_url + self.chat_path,
+                                         json=payload, headers=self._headers()) as response:
+                    if response.status_code >= 400:
+                        body = (await read_capped(response)).decode("utf-8", "replace")
+                        if self._adjust(payload, response.status_code, body):
+                            continue
+                        raise map_http_error(response.status_code, body,
+                                             retry_after=_retry_after(response))
+                    async for data in iter_sse_data(response):
+                        if data.strip() == "[DONE]":
+                            turn.terminal = True
+                            break
+                        try:
+                            chunk = json.loads(data)
+                        except ValueError:
+                            continue
+                        if not isinstance(chunk, dict):
+                            continue
+                        text = self._read_chunk(chunk, turn)
+                        if text:
+                            turn.produced = emitted = True
+                            yield Token(text)
+                        if turn.ended:
+                            break
+                if not turn.terminal and not turn.produced:
+                    # A 200 that carried no events is not a successful empty answer;
+                    # it is a broken endpoint or a proxy's sign-in page.
+                    raise ProviderError(
+                        "bad_request", "the provider returned a response that is not a chat stream")
+                break
+            except Exception as exc:  # noqa: BLE001
+                error = exc if isinstance(exc, ProviderError) else _transport_error(exc)
+                if attempt >= _MAX_ATTEMPTS or emitted or error.code not in RETRYABLE_CODES:
+                    raise error from (None if error is exc else exc)
+                await asyncio.sleep(retry_backoff(error, attempt))
+                attempt += 1
+
+        calls = turn.tool_calls()
+        if turn.usage is not None:
+            yield turn.usage
+        if calls:
+            yield Done(reason="tool_calls", tool_calls=calls)
+        else:
+            yield Done(reason=(turn.finish or "stop") if turn.terminal else "incomplete")
+
+
+def _retry_after(response) -> int | None:
+    try:
+        return int(float(response.headers.get("retry-after") or ""))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _transport_error(exc: Exception) -> ProviderError:
+    import httpx
+
+    if isinstance(exc, httpx.TimeoutException):
+        return ProviderError("timeout", "the provider timed out")
+    return ProviderError("network", "could not reach the provider")
 
 
 # --------------------------------------------------------------------------- #

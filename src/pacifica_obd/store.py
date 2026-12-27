@@ -336,10 +336,10 @@ class Store:
                 (vin, session_id),
             )
         self._append_log({"kind": "vin", "session_id": session_id, "vin": vin})
-
-    # -- domain data -------------------------------------------------------
         self._execute("UPDATE sessions SET vin = ? WHERE id = ? AND vin IS NULL",
                       (vin, session_id))
+
+    # -- domain data -------------------------------------------------------
 
     def upsert_vehicle(self, vin: str, make: str | None = None, model: str | None = None,
                        year: int | None = None, profile_id: str | None = None,
@@ -555,12 +555,13 @@ class Store:
     # -- AI usage + opt-in conversations (design §4.8) ---------------------
     def ai_record_usage(self, provider: str | None, model: str | None,
                         input_tokens: int, output_tokens: int,
-                        cost_est: float) -> None:
+                        cost_est: float | None) -> None:
+        """``cost_est`` None means the price is unknown, which is not the same as free."""
         self._execute(
             "INSERT INTO ai_usage (ts, provider, model, input_tokens, output_tokens, cost_est)"
             " VALUES (?, ?, ?, ?, ?, ?)",
             (_now(), provider, model, int(input_tokens or 0), int(output_tokens or 0),
-             float(cost_est or 0.0)),
+             None if cost_est is None else float(cost_est)),
         )
 
     def ai_save_conversation(self, conversation_id: str, messages: list[dict],

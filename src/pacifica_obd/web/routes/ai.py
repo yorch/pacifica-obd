@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import uuid
+from contextlib import aclosing
+from dataclasses import dataclass
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -24,20 +25,21 @@ from pacifica_obd.store import Store
 from pacifica_obd.web import deps, errors
 from pacifica_obd.web.ai import backend as ai_backend
 from pacifica_obd.web.ai import config as ai_config
+from pacifica_obd.web.ai import evidence as ai_evidence
 from pacifica_obd.web.ai import keys as ai_keys
 from pacifica_obd.web.ai import models_cache as ai_models
 from pacifica_obd.web.ai import presets as ai_presets
 from pacifica_obd.web.ai import prompts as ai_prompts
+from pacifica_obd.web.ai import redact as ai_redact
 from pacifica_obd.web.ai import tools as ai_tools
 from pacifica_obd.web.ai.chat import ChatEngine, RateLimiter
-from pacifica_obd.web.ai.keys import redact_text
+from pacifica_obd.web.ai.memory import Conversation, ConversationMemory
 from pacifica_obd.web.ai.providers import (
     Message,
     ProviderError,
     build_provider,
     effective_model,
 )
-from pacifica_obd.web.ai.redact import redact_vin_text
 from pacifica_obd.web.schemas import (
     AIChatRequest,
     AIConfigPatch,
@@ -56,15 +58,43 @@ TEST_TIMEOUT_S = 8.0
 TEST_MODEL_LIMIT = 50
 
 
+class AIKeyWithAddress(AIKeyRequest):
+    """A key, and optionally the address typed next to it that it is meant for."""
+
+    base_url: str | None = None
+
+
+class AITaskWithChecks(AITaskRequest):
+    """``checks``: the results of a pre-trip check that was just run (the body of
+    ``POST /api/pretrip/verdict``). A stored session has no readiness."""
+
+    checks: dict | None = None
+
+
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
+# A key file that cannot be used raises KeyStoreError; the app answers that for every
+# route with an error that says what is wrong with the file.
 def _keystore() -> ai_keys.KeyStore:
     return ai_keys.KeyStore()
 
 
 def _load_config() -> ai_config.AIConfig:
     return ai_config.AIConfig.load()
+
+
+def _scrubber(config, store: ai_keys.KeyStore):
+    """``str -> str`` for anything shown, stored or sent: keys always, VINs if set."""
+    keys, vins = store.literals(), bool(config.redact_vin)
+    return lambda text: ai_redact.scrub(text, keys=keys, enabled=vins)
+
+
+def _memory(request: Request) -> ConversationMemory:
+    memory = getattr(request.app.state, "ai_memory", None)
+    if memory is None:
+        memory = request.app.state.ai_memory = ConversationMemory()
+    return memory
 
 
 def _validated_config() -> ai_config.AIConfig:
@@ -83,28 +113,43 @@ def _rate_limiter(request: Request, config) -> RateLimiter:
     return limiter
 
 
-def _provider_or_400(config, store: ai_keys.KeyStore):
+def _key_problem(config, store: ai_keys.KeyStore) -> tuple[str, str] | None:
+    """``(code, message)`` if this provider needs a key that may be sent to its address."""
+    found = config.preset()
+    # A key is only mandatory for a preset that declares one (the hosted vendors). A
+    # local server or a custom proxy may legitimately accept none; in that case a 401
+    # from the server becomes an actionable `auth` error.
+    if found is None or not found.requires_key or store.key_for(config.provider, config.url()):
+        return None
+    refusal = store.refusal(config.provider, config.url())
+    if refusal:
+        return "key_for_other_address", refusal
+    return "no_key", f"no API key is configured for {found.label}"
+
+
+def _build(config, store: ai_keys.KeyStore):
+    """The provider with its key. The only place where the two meet, so that a key
+    never goes to an address it was not saved for."""
+    return build_provider(config, key=store.key_for(config.provider, config.url()))
+
+
+def _require_provider(config) -> None:
     if not config.provider:
         raise errors.ApiError("no_provider", "validation",
                               "no AI provider is configured; open Settings → AI",
                               http_status=400)
-    found = ai_presets.preset(config.provider)
-    key = store.get(config.provider)
-    # A key is only mandatory for a preset that declares one (the hosted
-    # vendors). A local server or a custom proxy may legitimately accept none;
-    # in that case a 401 from the server becomes an actionable `auth` error.
-    if found is not None and found.requires_key and not key:
-        raise errors.ApiError(
-            "no_key", "validation",
-            f"no API key is configured for {found.label}",
-            http_status=400,
-            detail={"hint": "POST /api/ai/keys", "provider": config.provider})
+
+
+def _provider_or_400(config, store: ai_keys.KeyStore):
+    _require_provider(config)
+    problem = _key_problem(config, store)
+    if problem:
+        raise errors.ApiError(problem[0], "validation", problem[1], http_status=400,
+                              detail={"hint": "POST /api/ai/keys", "provider": config.provider})
     try:
-        provider = build_provider(config, key=key)
+        return _build(config, store)
     except ProviderError as exc:
-        raise errors.ApiError(exc.code, "validation", redact_text(exc.message),
-                              http_status=400) from exc
-    return provider
+        raise errors.ApiError(exc.code, "validation", exc.message, http_status=400) from exc
 
 
 #: The setup states a screen must tell apart (design §5.5). They are the whole
@@ -115,7 +160,8 @@ def _provider_or_400(config, store: ai_keys.KeyStore):
 #: ``key_without_provider`` — a key exists (file *or* environment) but no provider
 #:                            is selected, so the key is present and useless;
 #: ``provider_without_key`` — a provider is selected that requires a key and none
-#:                            is saved for it;
+#:                            is saved for it, or only one for another address
+#:                            (then ``state_reason`` says so);
 #: ``ready``                — a provider is selected, its key situation is complete
 #:                            and the configuration validates;
 #: ``invalid``              — a provider is selected but the saved configuration
@@ -168,10 +214,10 @@ def _setup_state(config, store: ai_keys.KeyStore) -> dict:
         return {"state": "unconfigured", "saved_key_providers": [],
                 "suggested_provider": None, "state_reason": None}
     found = ai_presets.preset(config.provider)
-    requires = bool(found.requires_key) if found else False
-    if requires and not store.get(config.provider):
+    if _key_problem(config, store):
         return {"state": "provider_without_key", "saved_key_providers": saved,
-                "suggested_provider": config.provider, "state_reason": None}
+                "suggested_provider": config.provider,
+                "state_reason": store.refusal(config.provider, config.url())}
     if found is None:
         return {"state": "invalid", "saved_key_providers": saved,
                 "suggested_provider": config.provider,
@@ -204,6 +250,8 @@ def _public_config(config, store: ai_keys.KeyStore) -> dict:
     data["requires_key"] = config.requires_key()
     data["preset"] = config.preset().as_dict() if config.preset() else None
     data["keys"] = {name: store.masked(name) for name in ai_presets.PRESETS}
+    # Set when a key exists but is not sent to the address in use, and why.
+    data["key_notice"] = store.refusal(config.provider, config.url())
     data["provider_labels"] = dict(ai_presets.PROVIDER_LABELS)
     data["defaults"] = {"base_urls": dict(ai_config.DEFAULT_BASE_URLS),
                         "models": {pid: preset.default_model
@@ -266,7 +314,7 @@ async def get_config():
 
 @router.put("/ai/config", summary="Patch the AI configuration (secrets go elsewhere)")
 async def put_config(request: Request, body: AIConfigPatch):
-    store = _keystore()
+    _keystore()  # an unreadable file is reported before anything is changed
     effective = _load_config()
     # `exclude_unset` distinguishes "field omitted" from "explicit null": a null
     # on provider/model/base_url clears the field (so a reset is possible).
@@ -287,24 +335,23 @@ async def put_config(request: Request, body: AIConfigPatch):
                 patch["model"] = preset.default_model or ""
             if "base_url" not in patch:
                 patch["base_url"] = preset.default_base_url or None
+    elif "provider" in patch and not new_provider:
+        # Without a provider, its address must not wait for the next one.
+        patch = {"model": "", "base_url": None, **patch}
     try:
         # Validate the *effective* view (file + environment): that is what a chat
         # would use, and the environment may satisfy a field the file leaves empty.
         updated = effective.patch(patch).validate()
     except (ValueError, TypeError) as exc:
         raise errors.validation(str(exc)) from exc
-    try:
-        # Persist the patch onto the *file-only* config: an environment override in
-        # effect for this process must never be copied into the file by an
-        # unrelated save.
-        _persisted_config().patch(patch).save()
-    except ai_keys.KeyStoreError as exc:
-        raise errors.ApiError("key_store", "validation", str(exc), http_status=400) from exc
+    # Persist the patch onto the *file-only* config: an environment override in
+    # effect for this process must never be copied into the file by an unrelated save.
+    _persisted_config().patch(patch).save()
     # A model list belongs to one provider + endpoint; if either moved, the cached
     # list is no longer about the configuration being used.
     if "provider" in patch or "base_url" in patch:
         ai_models.clear(effective.provider or updated.provider)
-    return _public_config(_load_config(), store)
+    return _public_config(_load_config(), _keystore())
 
 
 def _persisted_config() -> ai_config.AIConfig:
@@ -341,7 +388,7 @@ def _needs_base_url(config, preset) -> bool:
             and not (config.base_url or "").strip())
 
 
-def _select_provider_for_key(provider: str) -> dict:
+def _select_provider_for_key(provider: str, typed_url: str | None = None) -> dict:
     """Make a freshly saved key usable, without ever switching a chosen provider.
 
     Saving a key for a provider must be enough to *use* that provider: when no
@@ -369,6 +416,8 @@ def _select_provider_for_key(provider: str) -> dict:
         # the file already holds.
         return {"selected": True, "reason": None}
     candidate = saved if saved.provider else saved.patch({"provider": provider})
+    if typed_url and not candidate.base_url:
+        candidate = candidate.patch({"base_url": typed_url})
     candidate = _fill_preset_defaults(candidate, preset)
     if _needs_base_url(candidate, preset):
         return {"selected": False, "reason": "a base URL is required for this provider"}
@@ -420,31 +469,39 @@ async def select_provider(body: AISelectRequest):
         updated = candidate.validate()
     except (ValueError, TypeError) as exc:
         raise errors.validation(_safe_reason(exc)) from exc
-    try:
-        updated.save()
-    except ai_keys.KeyStoreError as exc:
-        raise errors.ApiError("key_store", "validation", _safe_reason(exc),
-                              http_status=400) from exc
+    updated.save()
     if saved.provider != updated.provider or saved.base_url != updated.base_url:
         ai_models.clear(updated.provider)
     return _public_config(_load_config(), _keystore())
 
 
+def _address_for_key(provider: str, typed: str | None) -> str:
+    """The endpoint a new key is for: the one typed with it, else the one in use."""
+    if typed and typed.strip():
+        try:
+            return ai_config.AIConfig(provider=provider, model="-", base_url=typed
+                                      ).validate().url() or ""
+        except ValueError as exc:
+            raise errors.validation(str(exc)) from exc
+    config = _load_config()
+    if config.provider in (None, provider) and config.base_url:
+        return config.base_url
+    return ai_presets.default_base_url(provider)
+
+
 @router.post("/ai/keys", summary="Set a provider key (write-only; returns a hint)")
-async def set_key(body: AIKeyRequest):
+async def set_key(body: AIKeyWithAddress):
     provider = body.provider.strip()
     if provider not in ai_presets.PRESETS:
         raise errors.validation(f"unknown provider: {provider!r}")
     store = _keystore()
-    try:
-        store.set(provider, body.key)
-        # A fresh key must be masked by the log filter immediately, not at the
-        # next restart.
-        store.refresh_logging_literals()
-        ai_models.clear(provider)
-    except ai_keys.KeyStoreError as exc:
-        raise errors.ApiError("key_store", "validation", str(exc), http_status=400) from exc
-    selection = _select_provider_for_key(provider)
+    endpoint = _address_for_key(provider, body.base_url)
+    store.set(provider, body.key, endpoint)
+    # A fresh key must be masked by the log filter immediately, not at the next restart.
+    store.refresh_logging_literals()
+    ai_models.clear(provider)
+    selection = _select_provider_for_key(
+        provider, endpoint if (body.base_url or "").strip() else None)
     # Never echo the key back; a masked hint only. `selected`/`reason` are additive
     # (the response keeps `provider` and `key`), so an older client still works and
     # a newer one can offer "Use <label> instead" when the switch was refused.
@@ -474,7 +531,7 @@ async def test_connection(body: AITestRequest):
     spends more than a handful of tokens: the probe lists models, or — when the
     endpoint has no model list — sends a single ``max_tokens=1`` ping.
     """
-    base = _load_config()
+    saved = base = _load_config()
     overrides = body.model_dump(exclude_unset=True, exclude={"probe"})
     overrides = {key: value for key, value in overrides.items()
                  if value is not None or key in ("provider", "model", "base_url")}
@@ -484,6 +541,10 @@ async def test_connection(body: AITestRequest):
         checks.append({"name": name, "ok": bool(ok), "detail": detail, **extra})
         return bool(ok)
 
+    chosen = overrides.get("provider") or base.provider
+    if chosen != base.provider:
+        # The saved model and address belong to the saved provider.
+        base = base.patch({"model": "", "base_url": None})
     try:
         config = base.patch(overrides).validate()
     except (ValueError, TypeError) as exc:
@@ -493,33 +554,9 @@ async def test_connection(body: AITestRequest):
     found = config.preset()
     store = _keystore()
 
-    # A stored key must never be sent to an endpoint the user has not saved. The
-    # test is "would this send my key?" — so an unsaved base URL is refused rather
-    # than probed, and the UI is told to save the change first. Without this the
-    # endpoint is a credential-exfiltration primitive: the caller chooses the URL
-    # and the server attaches the key (adversarial review, highest-risk finding).
-    if config.provider and store.get(config.provider) and base.url() != config.url():
-        # Scrub before building the response: the caller-supplied URL can carry a
-        # credential in a query string, and this path used to echo it verbatim
-        # (the redactor was not created until further down).
-        redact_early = store.redactor()
-        return {
-            "ok": False,
-            "checks": checks + [{
-                "name": "endpoint", "ok": False,
-                "detail": "the base URL differs from the saved one and a key is "
-                          "stored; save it before testing so the key is only sent "
-                          "to the endpoint you configured",
-            }],
-            "models": [],
-            "provider": config.provider,
-            "base_url": redact_early(config.url()),
-            "error": {"code": "endpoint_not_saved",
-                      "message": "save the base URL before testing with a stored key"},
-        }
-
     redact = store.redactor()
-    key = store.get(config.provider) if config.provider else None
+    key = store.key_for(config.provider, config.url())
+    refusal = store.refusal(config.provider, config.url())
     result = {
         "ok": True,
         "provider": config.provider,
@@ -536,6 +573,22 @@ async def test_connection(body: AITestRequest):
         "error": None,
     }
 
+    def fail(check_name: str, code: str, message: str) -> None:
+        check(check_name, False, message, code=code)
+        result["ok"] = False
+        result["error"] = {"code": code, "message": message}
+
+    # A stored key only goes to the address it was saved for. For an address that is
+    # not saved, say so and stop, rather than trying it without the key: the answer
+    # would be about something the user did not ask. Without this the test is a way to
+    # have a key sent anywhere, since the caller chooses the URL.
+    if refusal and not (config.provider == saved.provider
+                        and ai_keys.same_endpoint(config.url(), saved.url())):
+        fail("endpoint", "endpoint_not_saved",
+             "save the base URL before testing, then enter the key for it: a stored key is "
+             "only sent to the address it was saved for")
+        return result
+
     if not config.provider:
         check("configuration", False, "no provider is selected")
         result["ok"] = False
@@ -543,26 +596,21 @@ async def test_connection(body: AITestRequest):
     check("configuration", True,
           f"{found.label} · {config.format()} · {'local' if config.is_local() else 'remote'}")
 
-    if config.requires_key() and not key:
-        check("key", False, f"no API key is configured for {found.label}")
-        result["ok"] = False
+    problem = _key_problem(config, store)
+    if problem:
+        fail("key", *problem)
         return result
     if key:
         masked = store.masked(config.provider)
         check("key", True, f"configured ({masked.get('source')}, {masked.get('hint')})")
     else:
-        check("key", True, "not required for this provider")
+        check("key", True, refusal or "not required for this provider")
 
     if not body.probe:
         return result
 
-    def fail(check_name: str, code: str, message: str) -> None:
-        check(check_name, False, message, code=code)
-        result["ok"] = False
-        result["error"] = {"code": code, "message": message}
-
     try:
-        provider = build_provider(config, key=key)
+        provider = _build(config, store)
     except ProviderError as exc:
         fail("provider", exc.code, exc.message)
         return result
@@ -593,8 +641,7 @@ async def test_connection(body: AITestRequest):
                                     for info in models],
                             supported=True)
         else:
-            # No model-discovery API (e.g. Anthropic native): a 1-token ping is the
-            # only honest proof of reachability.
+            # No model-discovery API: a 1-token ping is the only honest proof of reachability.
             ai_models.store(config.provider, config.url(), models=[],
                             supported=False,
                             reason="this provider has no model-listing endpoint")
@@ -646,7 +693,8 @@ async def _ping(provider, model: str) -> None:
         if isinstance(event, ProviderError):
             raise event
         if isinstance(event, Done):
-            if event.reason in ("error", "cancelled", "budget", "rate_limit"):
+            # A cut-off answer is what one token gives; a broken-off stream is not.
+            if event.reason in ("error", "cancelled", "budget", "rate_limit", "incomplete"):
                 raise ProviderError("unavailable",
                                     "the provider did not complete the probe")
             return
@@ -678,7 +726,7 @@ async def list_models(provider: str | None = None, base_url: str | None = None,
     payload = {
         "provider": wanted_provider,
         "label": preset.label if preset else None,
-        "base_url": wanted_url,
+        "base_url": store.redactor()(wanted_url) if wanted_url else wanted_url,
         "suggested": list(preset.example_models) if preset else [],
         "discovered": [],
         "supported": None,
@@ -698,12 +746,10 @@ async def list_models(provider: str | None = None, base_url: str | None = None,
             raise errors.validation(
                 "refresh the list for the configured provider, or save the change first"
             )
-        key = store.get(config.provider)
-        if preset is not None and preset.requires_key and not key:
-            raise errors.ApiError("no_key", "validation",
-                                 f"no API key is configured for {preset.label}",
-                                 http_status=400)
-        models, supported, reason = await _discover_models(config)
+        problem = _key_problem(config, store)
+        if problem:
+            raise errors.ApiError(problem[0], "validation", problem[1], http_status=400)
+        models, supported, reason = await _discover_models(config, store)
         entry = ai_models.store(
             config.provider, config.url(),
             models=[{"id": info.id, "name": getattr(info, "name", None)}
@@ -725,15 +771,14 @@ async def list_models(provider: str | None = None, base_url: str | None = None,
     return payload
 
 
-async def _discover_models(config) -> tuple[list | None, bool, str | None]:
+async def _discover_models(config, store) -> tuple[list | None, bool, str | None]:
     """One bounded model listing. Returns ``(models, supported, reason)``.
 
     Never raises for a provider-side failure: the caller wants to say *why* there
     is no list, not to fail the request.
     """
-    key = _keystore().get(config.provider)
     try:
-        provider = build_provider(config, key=key)
+        provider = _build(config, store)
     except ProviderError as exc:
         return None, False, exc.message
     try:
@@ -759,12 +804,19 @@ async def _discover_models(config) -> tuple[list | None, bool, str | None]:
 
 @router.get("/ai/conversations", summary="Stored conversations (opt-in)")
 async def conversations(limit: int = 50):
+    scrub = _scrubber(_load_config(), _keystore())
+
     def load():
         store = Store()
         try:
             if not store.available:
                 return {"available": False, "conversations": []}
-            return {"available": True, "conversations": store.ai_list_conversations(limit)}
+            ai_backend.register_stored_vins(store)
+            # Scrubbed again on the way out: the text may be older than a setting or a
+            # key that now has to be hidden.
+            return {"available": True, "conversations": [
+                {**row, "title": scrub(row["title"])}
+                for row in store.ai_list_conversations(limit)]}
         finally:
             store.close()
 
@@ -773,6 +825,8 @@ async def conversations(limit: int = 50):
 
 @router.get("/ai/conversations/{conversation_id}", summary="One stored conversation")
 async def conversation(conversation_id: str):
+    scrub = _scrubber(_load_config(), _keystore())
+
     def load():
         store = Store()
         try:
@@ -783,59 +837,21 @@ async def conversation(conversation_id: str):
             if found is None:
                 raise errors.not_found(f"no conversation {conversation_id}",
                                        code="conversation_not_found")
-            return found
+            ai_backend.register_stored_vins(store)
+            return {"conversation": {**found["conversation"],
+                                     "title": scrub(found["conversation"]["title"])},
+                    "messages": [{**row, "content": scrub(row["content"])}
+                                 for row in found["messages"]]}
         finally:
             store.close()
 
     return await asyncio.to_thread(load)
 
 
-# --------------------------------------------------------------------------- #
-# "what will be sent"
-# --------------------------------------------------------------------------- #
-def _preview(config, message: str) -> dict:
-    redacted, _ = _prepare_user_message(config, message, None)
-    redact = ai_keys.KeyStore().redactor()
-    system = ai_prompts.SYSTEM_PROMPT
-    return {
-        # A provider id is normally a known token, but a key can be pasted into
-        # any free-text field; scrub it like the model and URL below.
-        "provider": redact(config.provider) if config.provider else config.provider,
-        "provider_label": ai_presets.preset_label(config.provider),
-        "model": redact(effective_model(config)),
-        "base_url": redact(config.url()) if config.url() and not config.is_local() else None,
-        "local": config.is_local(),
-        "redact_vin": config.redact_vin,
-        "send_bus_data_to_remote": config.send_bus_data_to_remote,
-        "system": system,
-        "user": redacted,
-        "tools": ai_tools.tools_json(),
-        "note": "tool results are fetched later and are fenced as untrusted vehicle data",
-    }
-
-
-@router.get("/ai/what-will-be-sent", summary="Exactly what egresses on the next request")
-async def what_will_be_sent(request: Request, message: str = "", task: str | None = None):
-    config = _load_config()
-    preview = _preview(config, message)
-    allow_bus = config.is_local() or config.send_bus_data_to_remote
-    pack = None
-    if task and task in TASKS and allow_bus:
-        worker = deps.get_worker(request)
-        cache = ai_backend.CacheToolBackend(config, worker=worker)
-        envelope = _Envelope(None, None, None, None)
-        try:
-            pack, _ids, _meta = await asyncio.to_thread(_gather_context, cache, task,
-                                                        envelope, engine_nonce())
-        except Exception:  # noqa: BLE001 - a preview must never fail hard
-            pack = None
-    preview["context_pack"] = pack
-    preview["context_withheld"] = bool(task) and not allow_bus
-    return preview
-
-
 @router.delete("/ai/conversations", summary="Delete all stored conversations")
-async def delete_conversations():
+async def delete_conversations(request: Request):
+    _memory(request).clear()
+
     def clear():
         store = Store()
         try:
@@ -849,190 +865,192 @@ async def delete_conversations():
 
 
 # --------------------------------------------------------------------------- #
+# one turn: what is asked, what goes with it
+# --------------------------------------------------------------------------- #
+@dataclass
+class _Question:
+    """A chat message or a task, as the two routes and the preview receive it."""
+
+    message: str
+    task: str | None = None
+    tools: bool = False
+    conversation_id: str | None = None
+    selection: object = None
+    session_id: int | None = None
+    a: int | None = None
+    b: int | None = None
+    checks: dict | None = None
+
+
+@dataclass
+class _Turn:
+    """Everything decided before a provider is contacted."""
+
+    engine: ChatEngine
+    conversation: Conversation
+    messages: list[Message]
+    question: str
+    allow_bus: bool
+    evidence: ai_evidence.Evidence | None = None
+    pack: str | None = None
+    ids: tuple = ()
+    reset: bool = False      # the conversation asked for is gone; this is a new one
+    withheld: bool = False   # earlier turns exist, but may not go to this provider
+
+
+def _may_send_vehicle_data(config) -> bool:
+    return config.is_local() or bool(config.send_bus_data_to_remote)
+
+
+async def _prepare(request: Request, config, store: ai_keys.KeyStore, asked: _Question,
+                   provider=None, limiter=None) -> _Turn:
+    """Load the conversation, gather the evidence and build the engine for one turn."""
+    worker, run = _runner(request)
+    allow_bus = _may_send_vehicle_data(config)
+    known = _memory(request).get(asked.conversation_id)
+
+    def load():
+        with ai_backend.open_store() as db:
+            ai_backend.register_stored_vins(db)
+            found = known
+            if found is None and asked.conversation_id and config.persist_conversations:
+                stored = db.ai_get_conversation(asked.conversation_id)
+                if stored:
+                    found = ConversationMemory.from_stored(asked.conversation_id,
+                                                           stored["messages"])
+            found = found or Conversation()
+            pack = None
+            if allow_bus:
+                cache = ai_backend.CacheToolBackend(config, worker=worker)
+                pack = ai_evidence.gather(
+                    cache, db, asked.task, selection=asked.selection, a=asked.a, b=asked.b,
+                    session_id=asked.session_id or found.session_id, checks=asked.checks)
+            return found, pack
+
+    conversation, evidence = await asyncio.to_thread(load)
+    scope = evidence.scope if evidence else None
+    # The tool backend is only wired when bus data is allowed; with consent off it is
+    # None, so the engine cannot dispatch even if asked. It is pinned to the session
+    # of the evidence so a tool call cannot widen the scope.
+    backend = ai_backend.WebToolBackend(
+        worker, config, runner=run,
+        session_id=scope["session_id"] if scope else None) if allow_bus else None
+    engine = ChatEngine(provider, config=config, backend=backend, tools_enabled=asked.tools,
+                        rate_limiter=limiter, live_reads=config.max_live_reads_per_turn,
+                        prior_tokens=conversation.tokens,
+                        verdict=evidence.verdict if evidence else None,
+                        flags=evidence.flags if evidence else ())
+    question = _scrubber(config, store)(asked.message)
+    # Earlier answers may repeat vehicle data, so they need the same permission.
+    withheld = conversation.vehicle_data and not allow_bus and bool(conversation.messages)
+    history = [] if withheld else conversation.window()
+    turn = _Turn(engine=engine, conversation=conversation, question=question, evidence=evidence,
+                 messages=[*history, Message(role="user", content=question)],
+                 allow_bus=allow_bus, withheld=withheld,
+                 reset=bool(asked.conversation_id) and conversation.id != asked.conversation_id)
+    if evidence:
+        turn.pack, ids = _render(evidence, config, store, engine.fence.nonce)
+        turn.ids = tuple(ids)
+    return turn
+
+
+def _render(evidence, config, store: ai_keys.KeyStore, nonce: str) -> tuple[str, list[str]]:
+    keys, vins = store.literals(), bool(config.redact_vin)
+    text, ids = ai_prompts.render_evidence(
+        evidence.items, nonce=nonce,
+        scrubber=lambda value: ai_redact.scrub_obj(value, keys=keys, enabled=vins))
+    if evidence.flags:
+        text = "SAFETY FLAGS (computed in code; do not change):\n" + "\n".join(
+            f"- {flag}" for flag in evidence.flags) + "\n\n" + text
+    return text, ids
+
+
+# --------------------------------------------------------------------------- #
+# "what will be sent"
+# --------------------------------------------------------------------------- #
+@router.get("/ai/what-will-be-sent", summary="Exactly what egresses on the next request")
+async def what_will_be_sent(request: Request, message: str = "", task: str | None = None,
+                            tools: bool = False, conversation_id: str | None = None,
+                            session_id: int | None = None, a: int | None = None,
+                            b: int | None = None):
+    config, store = _load_config(), _keystore()
+    redact = store.redactor()
+    asked = _Question(message=message or ai_prompts.TASK_PROMPTS.get(task or "", ""),
+                      task=task if task in TASKS else None, tools=tools,
+                      conversation_id=conversation_id, session_id=session_id, a=a, b=b)
+    problem = None
+    try:
+        turn = await _prepare(request, config, store, asked)
+    except errors.ApiError as exc:
+        # Sending would fail the same way; the rest of the preview is still right.
+        problem = exc.message
+        turn = await _prepare(request, config, store,
+                              _Question(message=asked.message, tools=tools,
+                                        conversation_id=conversation_id))
+    local = config.is_local()
+    return {
+        # A provider id is normally a known token, but a key can be pasted into
+        # any free-text field; scrub it like the model and URL below.
+        "provider": redact(config.provider) if config.provider else config.provider,
+        "provider_label": ai_presets.preset_label(config.provider),
+        "model": redact(effective_model(config)),
+        "base_url": redact(config.url()) if config.url() and not local else None,
+        "local": local,
+        "redact_vin": config.redact_vin,
+        "send_bus_data_to_remote": config.send_bus_data_to_remote,
+        "system": ai_prompts.SYSTEM_PROMPT,
+        "user": turn.question,
+        "messages": [{"role": item.role, "content": item.content}
+                     for item in turn.engine.outgoing(turn.messages, turn.pack)],
+        "history_messages": len(turn.messages) - 1,
+        "history_withheld": turn.withheld,
+        "context_pack": turn.pack,
+        "context_withheld": not turn.allow_bus,
+        "evidence": turn.evidence.scope if turn.evidence else None,
+        "tools": ai_tools.tools_json() if turn.engine.tools_enabled else [],
+        "problem": problem,
+        "note": ("the assistant may also look up stored data while it answers; the results are "
+                 "sent too, marked as untrusted vehicle data"
+                 if turn.engine.tools_enabled else "nothing else is sent"),
+    }
+
+
+# --------------------------------------------------------------------------- #
 # chat + tasks (SSE)
 # --------------------------------------------------------------------------- #
-def _prepare_user_message(config, message: str, vin: str | None):
-    from pacifica_obd.web.ai.keys import KeyStore
-
-    redactor = KeyStore().redactor()
-    redacted = redactor(redact_vin_text(message, enabled=bool(config.redact_vin)))
-    return redacted, vin
-
-
-def _gather_context(cache, task: str | None, body,
-                    nonce: str | None = None) -> tuple[str, list[str], dict]:
-    """Gather a deterministic evidence pack (code, not model).
-
-    Every stored read is scoped to **one** session so unrelated historical scans
-    (or another vehicle) cannot be presented as facts about the car in question.
-    The scope defaults to the most recent session; a task may name one.
-    """
-    items: list[dict] = []
-    meta: dict = {}
-
-    def add(eid, label, tool, data, source=None):
-        spec = ai_tools.TOOLS.get(tool)
-        items.append({"id": eid, "label": label, "tool": tool, "data": data,
-                      "source": source or (spec.source if spec else "local-db")})
-
-    sessions = cache.call("list_sessions", {"limit": 1})
-    rows = list(sessions.get("sessions") or [])
-    requested = getattr(body, "session_id", None)
-    scope_id = requested or (rows[0].get("id") if rows else None)
-    scope = {"session_id": int(scope_id)} if scope_id else {}
-    meta["session_id"] = scope.get("session_id")
-    # Pin the cache backend to this session so every tool it serves (including
-    # vehicle context and discovery) stays in scope.
-    cache.session_id = scope.get("session_id")
-
-    add("E1", "Adapter/connection status", "get_adapter_status",
-        cache.call("get_adapter_status", {}))
-    add("E2", "Vehicle context", "get_vehicle_context",
-        cache.call("get_vehicle_context", {}))
-    if scope_id:
-        known = next((row for row in rows if row.get("id") == scope_id), None)
-        payload = {"session_id": int(scope_id),
-                   "note": "the stored reads below are scoped to this session only"}
-        if known is not None:
-            payload["row"] = known
-        else:
-            payload["requested"] = True
-        add("E3", "Evidence scope (one stored session)", "list_sessions", payload)
-    else:
-        add("E3", "Evidence scope", "list_sessions",
-            {"note": "no stored session found; vehicle reads below are absent"})
-
-    context = getattr(body, "context", None) or {}
-    selected = context.get("selection") if isinstance(context, dict) else None
-    if selected:
-        add("E4", "User-selected item", "explain_selection", selected, source="local-db")
-
-    needs_vehicle = task in ("diagnose", "report", "pretrip", "compare", None)
-    dtcs: list[dict] = []
-    if needs_vehicle or task == "explain":
-        generic = cache.call("read_generic_dtcs", dict(scope))
-        dtcs = list(generic.get("dtcs") or [])
-        add("E5", "Generic DTCs (scoped)", "read_generic_dtcs", generic)
-
-    if task in ("diagnose", "pretrip"):
-        add("E6", "Per-module DTCs (scoped)", "read_module_dtcs",
-            cache.call("read_module_dtcs", dict(scope)))
-        add("E7", "Readiness (stored, may be absent)", "read_readiness",
-            cache.call("read_readiness", {}))
-
-    if task == "report":
-        # The UI's "write a report" start sends no explicit session, so use the
-        # scoped one (the newest, unless the caller chose). Without this the report
-        # was written with no session evidence at all.
-        report_session = getattr(body, "session_id", None) or scope.get("session_id")
-        if report_session:
-            add("E8", "Session", "get_session",
-                cache.call("get_session", {"session_id": int(report_session)}))
-    if task == "compare" and getattr(body, "a", None) and getattr(body, "b", None):
-        add("E6", "Session diff", "compare_sessions",
-            cache.call("compare_sessions", {"a": int(body.a), "b": int(body.b)}))
-
-    if task == "pretrip":
-        coverage = cache.session_coverage(scope.get("session_id"))
-        meta["coverage"] = coverage
-        verdict = _pretrip_verdict(dtcs, coverage=coverage)
-        meta["verdict"] = verdict
-        add("E9", "Deterministic pre-trip verdict", "pretrip_verdict", verdict,
-            source="local-db")
-
-    flags = ai_prompts.safety_flags(dtcs)
-    meta["safety_flags"] = flags
-    if flags:
-        add("E10", "Deterministic safety flags", "safety_flags", {"flags": flags},
-            source="local-db")
-
-    store = _keystore()
-    keys = store.literals()
-    try:
-        redact_vin = bool(_load_config().redact_vin)
-    except Exception:  # noqa: BLE001 - scrubbing is the safe default
-        redact_vin = True
-
-    def scrub_structured(value):
-        from pacifica_obd.web.ai import redact as ai_redact
-
-        return ai_redact.scrub_obj(value, keys=keys, enabled=redact_vin)
-
-    text, ids = ai_prompts.render_evidence(items, nonce=nonce, scrubber=scrub_structured)
-    if flags:
-        text = "SAFETY FLAGS (computed in code; do not change):\n" + "\n".join(
-            f"- {flag}" for flag in flags) + "\n\n" + text
-    return text, ids, meta
-
-
-def _pretrip_verdict(dtcs, *, coverage: dict | None = None) -> dict:
-    flags = ai_prompts.safety_flags(dtcs)
-    codes = [str(dtc.get("code") or "") for dtc in dtcs or []]
-    hard = [flag for flag in flags if flag.startswith(("High-voltage", "Fault in the hybrid"))
-            or ": restraint" in flag or ": brake" in flag]
-    # A session id alone is not a scan: the session has to have recorded some
-    # diagnostic data (DTCs, discovery or DID/identification reads) before a
-    # "READY" is honest. A bare command session (e.g. `ports`) is not coverage.
-    has_scan = bool(coverage and coverage.get("diagnostic"))
-    if not has_scan:
-        return {"verdict": "INSUFFICIENT DATA", "dtc_count": len(codes), "codes": codes,
-                "reasons": ["no diagnostic read is recorded in the scoped session; "
-                            "run a scan before a pre-trip check"],
-                "coverage": coverage or {},
-                "computed_by": "deterministic rule table"}
-    if hard:
-        verdict = "DO NOT DRIVE"
-    elif codes:
-        verdict = "ATTENTION"
-    else:
-        verdict = "READY"
-    return {"verdict": verdict, "dtc_count": len(codes), "codes": codes,
-            "reasons": hard or ([f"{len(codes)} stored code(s)"] if codes
-                                else ["no stored codes in the scoped evidence pack"]),
-            "coverage": coverage or {},
-            "computed_by": "deterministic rule table"}
-
-
 @router.post("/ai/chat", summary="Stream an assistant turn (SSE; no write capability)")
 async def chat(request: Request, body: AIChatRequest, collect: int = Query(default=0)):
-    return await _chat_stream(request, message=body.message, tools=body.tools,
-                              task=body.task, context=body.context,
-                              conversation_id=body.conversation_id, session_id=None,
-                              a=None, b=None, collect=bool(collect))
+    if body.task and body.task not in TASKS:
+        raise errors.not_found(f"unknown task: {body.task}", code="unknown_task")
+    return await _chat_stream(request, _Question(
+        message=body.message, tools=body.tools, task=body.task,
+        selection=(body.context or {}).get("selection"),
+        conversation_id=body.conversation_id), collect=bool(collect))
 
 
 @router.post("/ai/tasks/{name}", summary="Run a task prompt (SSE)")
-async def task(request: Request, name: str, body: AITaskRequest,
+async def task(request: Request, name: str, body: AITaskWithChecks,
                collect: int = Query(default=0)):
     if name not in TASKS:
         raise errors.not_found(f"unknown task: {name}", code="unknown_task")
-    message = body.message or ai_prompts.TASK_PROMPTS.get(name, "")
-    return await _chat_stream(request, message=message, tools=body.tools, task=name,
-                              context=None, conversation_id=body.conversation_id,
-                              session_id=body.session_id, a=body.a, b=body.b,
-                              collect=bool(collect))
+    return await _chat_stream(request, _Question(
+        message=body.message or ai_prompts.TASK_PROMPTS[name], tools=body.tools, task=name,
+        conversation_id=body.conversation_id, session_id=body.session_id, a=body.a, b=body.b,
+        checks=body.checks), collect=bool(collect))
 
 
-class _Envelope:
-    def __init__(self, context, session_id, a, b):
-        self.context = context
-        self.session_id = session_id
-        self.a = a
-        self.b = b
-
-
-async def _chat_stream(request: Request, *, message, tools, task, context,
-                       conversation_id, session_id, a, b, collect: bool = False):
+async def _chat_stream(request: Request, asked: _Question, *, collect: bool = False):
+    store = _keystore()
     config = _validated_config()
+    _require_provider(config)
     if config.force_local_only and not config.is_local():
         raise errors.ApiError("local_only", "refused",
                               "local-only mode is on: a remote provider cannot be used",
                               http_status=403)
-    allow_bus = config.is_local() or config.send_bus_data_to_remote
     # Bus-data consent gates *everything*, including tool-calling: a cache-first
     # tool still returns stored vehicle data, so with a remote provider and consent
     # off the tool loop must be refused, not merely stripped of its evidence pack.
-    if (task or context or tools) and not allow_bus:
+    if (asked.task or asked.selection or asked.tools) and not _may_send_vehicle_data(config):
         raise errors.ApiError(
             "remote_context_not_allowed", "refused",
             "this request needs the vehicle's data, and sending bus data to a remote "
@@ -1040,88 +1058,23 @@ async def _chat_stream(request: Request, *, message, tools, task, context,
             http_status=403,
             detail={"hint": "enable it in Settings → AI, or use a local model"},
         )
-    store = _keystore()
-    redactor = store.redactor()
     provider = _provider_or_400(config, store)
-    limiter = _rate_limiter(request, config)
-    worker, run = _runner(request)
-
-    user_text = redactor(redact_vin_text(message, enabled=bool(config.redact_vin)))
-    messages = [Message(role="user", content=user_text)]
-    cancel = asyncio.Event()
-    conversation = conversation_id or uuid.uuid4().hex
-    prior_tokens = int(getattr(request.app.state, "ai_tokens", {}).get(conversation, 0))
-
-    async def turn():
-        pack, ids = None, []
-        try:
-            scope_id = None
-            if allow_bus:
-                cache = ai_backend.CacheToolBackend(config, worker=worker)
-                envelope = _Envelope(context, session_id, a, b)
-                pack, ids, _meta = await asyncio.to_thread(
-                    _gather_context, cache, task, envelope, engine_nonce())
-                scope_id = _meta.get("session_id")
-            # The tool backend is only wired when bus data is allowed; with consent
-            # off it is None, so the engine cannot dispatch even if asked. It is
-            # pinned to the task's session so a tool call cannot widen the scope.
-            backend = (ai_backend.WebToolBackend(worker, config, runner=run,
-                                                 session_id=scope_id)
-                       if allow_bus else None)
-            engine = ChatEngine(provider, config=config, backend=backend,
-                                tools_enabled=bool(tools) and allow_bus,
-                                rate_limiter=limiter,
-                                live_reads=config.max_live_reads_per_turn,
-                                prior_tokens=prior_tokens)
-            yield "meta", {"provider": provider.id, "model": redactor(effective_model(config)),
-                           "local": config.is_local(),
-                           "context": "included" if pack else "withheld",
-                           "tools": bool(tools) and allow_bus,
-                           "task": task,
-                           "conversation_id": conversation,
-                           "redact_vin": bool(config.redact_vin),
-                           "cost_estimate": True}
-            answer = []
-            async for event in engine.stream(
-                    messages=messages, context_pack=pack, evidence_ids=ids, cancel=cancel,
-                    max_output_tokens=config.max_output_tokens_per_request):
-                if await request.is_disconnected():
-                    cancel.set()
-                if event["event"] == "token":
-                    answer.append(event["data"].get("text", ""))
-                if event["event"] == "done":
-                    event["data"]["conversation_id"] = conversation
-                    event["data"]["invalid_citations"] = []
-                yield event["event"], event["data"]
-            snapshot = engine.meter.snapshot()
-            request.app.state.ai_tokens = getattr(request.app.state, "ai_tokens", {})
-            request.app.state.ai_tokens[conversation] = snapshot["total_tokens"]
-            await asyncio.to_thread(_record, config, provider.id, snapshot, conversation,
-                                    user_text, redactor("".join(answer)),
-                                    redactor(effective_model(config)))
-        except asyncio.CancelledError:
-            cancel.set()
-            raise
-        except ProviderError as exc:
-            yield "error", {**exc.as_dict(), "message": redactor(exc.message)}
-            yield "done", {"reason": "error", "conversation_id": conversation}
-        except Exception as exc:  # noqa: BLE001 - never leak a raw traceback
-            yield "error", {"code": "internal", "message": redactor(str(exc))[:300],
-                            "retry_after_s": None}
-            yield "done", {"reason": "error", "conversation_id": conversation}
-        finally:
-            await provider.aclose()
+    # Before the stream starts, so that "no such session" is an ordinary error.
+    turn = await _prepare(request, config, store, asked, provider,
+                          _rate_limiter(request, config))
+    events = _run_turn(request, config, store, asked, turn)
 
     if collect:
-        events = [{"event": event, "data": data} async for event, data in turn()]
-        text = "".join(item["data"].get("text", "") for item in events
+        collected = [{"event": event, "data": data} async for event, data in events]
+        text = "".join(item["data"].get("text", "") for item in collected
                        if item["event"] == "token")
-        return JSONResponse({"events": events, "answer": text,
-                             "conversation_id": conversation})
+        return JSONResponse({"events": collected, "answer": text,
+                             "conversation_id": turn.conversation.id})
 
     async def sse():
-        async for event, data in turn():
-            yield _sse(event, data)
+        async with aclosing(events):
+            async for event, data in events:
+                yield _sse(event, data)
 
     return StreamingResponse(sse(), media_type="text/event-stream", headers={
         "Cache-Control": "no-cache",
@@ -1130,19 +1083,79 @@ async def _chat_stream(request: Request, *, message, tools, task, context,
     })
 
 
-def engine_nonce() -> str:
-    import secrets
+async def _run_turn(request: Request, config, store: ai_keys.KeyStore, asked: _Question,
+                    turn: _Turn):
+    """Yield ``(event, data)`` for one answer; the first is ``meta``, the last ``done``."""
+    engine, conversation = turn.engine, turn.conversation
+    scrub = _scrubber(config, store)
+    evidence = turn.evidence
+    cancel = asyncio.Event()
+    answer: list[str] = []
+    finished = False
+    try:
+        yield "meta", {"provider": engine.provider.id, "model": scrub(effective_model(config)),
+                       "local": config.is_local(),
+                       "context": "included" if turn.pack else "withheld",
+                       "tools": engine.tools_enabled,
+                       "task": asked.task,
+                       "conversation_id": conversation.id,
+                       "conversation_reset": turn.reset,
+                       "history_messages": len(turn.messages) - 1,
+                       "history_withheld": turn.withheld,
+                       "evidence": evidence.scope if evidence else None,
+                       "verdict": evidence.verdict if evidence else None,
+                       "safety_flags": evidence.flags if evidence else [],
+                       "key_notice": store.refusal(config.provider, config.url()),
+                       "redact_vin": bool(config.redact_vin),
+                       "cost_estimate": True}
+        stream = engine.stream(
+            messages=turn.messages, context_pack=turn.pack, evidence_ids=turn.ids,
+            cancel=cancel, max_output_tokens=config.max_output_tokens_per_request)
+        # Closed explicitly: a turn that is stopped has to be counted before it is
+        # recorded below, not whenever the generator is collected.
+        async with aclosing(stream):
+            async for event in stream:
+                if await request.is_disconnected():
+                    cancel.set()
+                if event["event"] == "token":
+                    answer.append(event["data"]["text"])
+                if event["event"] == "done":
+                    event["data"]["conversation_id"] = conversation.id
+                    # Kept before the client hears that it is done: it may ask again at once.
+                    _remember(request, turn, asked, "".join(answer))
+                    finished = True
+                    await asyncio.to_thread(_record, config, engine, conversation, scrub)
+                yield event["event"], event["data"]
+    except Exception as exc:  # noqa: BLE001 - never leak a raw traceback
+        yield "error", {"code": "internal", "message": scrub(str(exc))[:300],
+                        "retry_after_s": None}
+        yield "done", {"reason": "error", "finish_reason": "error", "truncated": True,
+                       "conversation_id": conversation.id}
+    finally:
+        if not finished:
+            # The user pressed Stop or left. It was still paid for, and a follow-up
+            # refers to what was on the screen. Nothing may be awaited here first.
+            _remember(request, turn, asked, "".join(answer))
+            _record(config, engine, conversation, scrub)
+        await engine.provider.aclose()
 
-    return secrets.token_hex(6)
+
+def _remember(request: Request, turn: _Turn, asked: _Question, answer: str) -> None:
+    conversation = turn.conversation
+    conversation.tokens = turn.engine.meter.conversation_tokens
+    # A failed request is not a turn: the user will ask the same again.
+    if turn.engine.answered and answer.strip():
+        conversation.add_turn(turn.question, answer)
+        conversation.vehicle_data |= turn.pack is not None
+        conversation.session_id = asked.session_id or conversation.session_id
+    _memory(request).keep(conversation)
 
 
-def _record(config, provider_id: str, usage: dict, conversation_id: str,
-            user_text: str, answer: str, model: str | None = None) -> None:
-    """Best-effort usage + opt-in conversation persistence; never raises.
-
-    ``model`` is pre-redacted by the caller so a credential pasted into the model
-    field is never written to the diagnostic store.
-    """
+def _record(config, engine: ChatEngine, conversation: Conversation, scrub) -> None:
+    """Best-effort usage + opt-in conversation persistence; never raises."""
+    usage = engine.meter
+    if not usage.total_tokens:
+        return
     try:
         store = Store()
     except Exception:  # noqa: BLE001
@@ -1150,15 +1163,11 @@ def _record(config, provider_id: str, usage: dict, conversation_id: str,
     try:
         if not store.available:
             return
-        store.ai_record_usage(provider_id, model if model is not None else config.model,
-                              usage.get("input_tokens", 0),
-                              usage.get("output_tokens", 0),
-                              usage.get("usd_estimate", 0.0))
-        if config.persist_conversations:
-            store.ai_save_conversation(conversation_id, [
-                {"role": "user", "content": user_text},
-                {"role": "assistant", "content": answer},
-            ], title=user_text[:60])
+        store.ai_record_usage(engine.provider.id, scrub(effective_model(config)),
+                              usage.input_tokens, usage.output_tokens, usage.usd_estimate)
+        if config.persist_conversations and conversation.messages:
+            store.ai_save_conversation(conversation.id, conversation.messages,
+                                       title=conversation.messages[0]["content"][:60])
     except Exception:  # noqa: BLE001
         pass
     finally:

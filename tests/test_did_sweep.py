@@ -361,6 +361,7 @@ def test_a_sweep_reports_progress_and_stops_when_cancelled():
 # --------------------------------------------------------------------------- #
 def _fake_cli_run(argv):
     """Run cmd_did_sweep with the adapter faked; return (exit_code, adapter)."""
+    from contextlib import nullcontext
     from unittest import mock
 
     from pacifica_obd import cli
@@ -368,7 +369,7 @@ def _fake_cli_run(argv):
     args = cli.build_parser().parse_args(argv)
     adapter = FakeAdapter(dids={"7E7": {0xF20C: CELLS_FRAME, 0xF20D: PACK_FRAME}})
     code = 0
-    with mock.patch.object(cli, "open_elm", return_value=adapter):
+    with mock.patch.object(cli, "open_elm", return_value=nullcontext(adapter)):
         try:
             cli.cmd_did_sweep(args)
         except SystemExit as exc:
@@ -447,7 +448,8 @@ def test_the_route_validates_and_returns_candidates():
             assert response.json()["error"]["kind"] == "validation", request
 
     async def run():
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8765",
+                               headers={"X-Pacifica-Request": "1"}) as client:
             try:
                 await body(client)
             finally:
@@ -473,7 +475,8 @@ def test_the_route_reports_progress_and_cancels():
     app.state.worker = worker
 
     async def run():
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8765",
+                               headers={"X-Pacifica-Request": "1"}) as client:
             task = asyncio.create_task(client.post("/api/battery/sweep", json={
                 "module": "7E7", "start": "F200", "end": "F217", "timeout_ms": 100}))
             # Wait for progress to appear on the job table, then cancel it.

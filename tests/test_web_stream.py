@@ -63,7 +63,7 @@ def test_sse_watch_lifecycle():
     app = create_app(Settings(demo=True))
     server, thread, base = start_server(app)
     try:
-        with httpx.Client(timeout=15) as client:
+        with httpx.Client(timeout=15, headers={"X-Pacifica-Request": "1"}) as client:
             started = client.post(f"{base}/api/live/watch/start",
                                   json={"source": "pid", "values": ["RPM", "SPEED"], "interval_ms": 100})
             assert started.status_code == 200, started.text
@@ -139,12 +139,49 @@ def test_sse_unknown_stream_is_a_404_envelope():
     app = create_app(Settings(demo=True))
     server, thread, base = start_server(app)
     try:
-        with httpx.Client(timeout=10) as client:
+        with httpx.Client(timeout=10, headers={"X-Pacifica-Request": "1"}) as client:
             response = client.get(f"{base}/api/live/watch/stream/deadbeef")
             assert response.status_code == 404
             assert response.json()["error"]["code"] == "stream_not_found"
     finally:
         stop_server(server, thread, app)
+
+
+def test_ctrl_c_ends_the_server_while_a_stream_is_open():
+    """uvicorn waits for open connections, and a stream stays open until it is told."""
+    import signal
+    import subprocess
+
+    port = free_port()
+    env = {**os.environ, "PYTHONPATH": "src"}
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    process = subprocess.Popen(
+        [sys.executable, "-m", "pacifica_obd.web", "--demo", "--port", str(port)],
+        cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with httpx.Client(timeout=10, headers={"X-Pacifica-Request": "1"}) as client:
+            deadline = time.time() + 20
+            while True:
+                try:
+                    assert client.get(f"{base}/api/health").json()["demo"] is True
+                    break
+                except httpx.TransportError:
+                    assert time.time() < deadline and process.poll() is None, "never started"
+                    time.sleep(0.1)
+            stream_id = client.post(f"{base}/api/live/watch/start", json={
+                "source": "pid", "values": ["RPM"], "interval_ms": 60000}).json()["stream_id"]
+            with client.stream("GET", f"{base}/api/live/watch/stream/{stream_id}") as response:
+                assert response.status_code == 200
+                next(response.iter_lines())
+                began = time.monotonic()
+                process.send_signal(signal.SIGINT)
+                process.wait(timeout=15)
+                assert time.monotonic() - began < 4.5, "it only ended at the forced timeout"
+        assert "nothing is kept" in process.stdout.read()
+    finally:
+        if process.poll() is None:
+            process.kill()
 
 
 if __name__ == "__main__":

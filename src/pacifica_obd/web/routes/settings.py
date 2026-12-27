@@ -15,11 +15,12 @@ from __future__ import annotations
 from fastapi import APIRouter, Request
 from pydantic import BaseModel
 
+from pacifica_obd.diag_session import HOLD_LIMIT_S, UNLOCK_NOTICE
 from pacifica_obd.web import deps, errors
 
 router = APIRouter()
 
-VALID_BUSES = ("can-c", "can-ihs")
+VALID_BUSES = ("can-c", "can-ihs", "both")
 
 
 class RuntimeSettingsPatch(BaseModel):
@@ -39,8 +40,9 @@ async def get_settings(request: Request):
             "read_only_default": True,
             "enabled_by": "--allow-writes (server flag only)",
             "sgw": "The Security Gateway usually blocks writes on 2018+ vehicles.",
-            "seed_policy": ("held seed under a 30 s lease; no second seed request "
-                            "unless strict seed re-read is enabled"),
+            "seed_policy": (f"held seed for up to {HOLD_LIMIT_S:.0f} s; no second seed "
+                            "request unless strict seed re-read is enabled"),
+            "unlock_notice": UNLOCK_NOTICE,
         },
     }
 

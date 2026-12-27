@@ -121,6 +121,7 @@ def from_exception(exc: BaseException) -> ApiError:
     """Map a domain exception onto the envelope."""
     from pacifica_obd.adapter import AdapterError
     from pacifica_obd.elm import Elm327Error
+    from pacifica_obd.obd_generic import VehicleNotAnswering
     from pacifica_obd.web.bus import BusBusy, JobCancelled
     from pacifica_obd.web.service import OperationCancelled
 
@@ -130,6 +131,8 @@ def from_exception(exc: BaseException) -> ApiError:
         return busy(str(exc))
     if isinstance(exc, (JobCancelled, OperationCancelled)):
         return ApiError("cancelled", "bus", str(exc) or "cancelled")
+    if isinstance(exc, VehicleNotAnswering):
+        return adapter(str(exc), code="vehicle_not_answering")
     if isinstance(exc, AdapterError):
         return adapter(str(exc), code="adapter")
     if isinstance(exc, Elm327Error):

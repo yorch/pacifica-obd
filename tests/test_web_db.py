@@ -26,6 +26,7 @@ from pacifica_obd.web.downsample import downsample, lttb, min_max_avg  # noqa: E
 from pacifica_obd.web.settings import Settings  # noqa: E402
 
 BASE = "http://127.0.0.1:8765"
+HEADERS = {"X-Pacifica-Request": "1"}  # what the bundled front end sends
 VIN = "2C4RC1BG7MR00000X"  # obviously fake (test VIN)
 
 
@@ -53,13 +54,14 @@ def seed() -> str:
                       category="did")
     # 1000 samples at 1 s with a spike, so the downsampler has something to chew on.
     start = datetime.now(timezone.utc) - timedelta(seconds=1000)
+    samples = []
     for index in range(1000):
         ts = (start + timedelta(seconds=index)).isoformat(timespec="milliseconds")
-        value = 100.0 + index * 0.1
-        if index == 500:
-            value = 5000.0  # the extreme the downsampler must not lose
-        store.add_sample(session, VIN, "can-c", "7E0", "F40D", "pack", value, str(value), "V", "ok",
-                         None, ts=ts)
+        # The one extreme the downsampler must not lose.
+        value = 5000.0 if index == 500 else 100.0 + index * 0.1
+        samples.append({"bus": "can-c", "module": "7E0", "did": "F40D", "name": "pack",
+                        "value_num": value, "value_text": str(value), "unit": "V", "ts": ts})
+    store.add_samples(session, VIN, samples)
     store.close()
     return home
 
@@ -67,7 +69,7 @@ def seed() -> str:
 def run_async(app, fn):
     async def wrapper():
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url=BASE) as client:
+        async with AsyncClient(transport=transport, base_url=BASE, headers=HEADERS) as client:
             try:
                 return await fn(client)
             finally:
@@ -229,6 +231,46 @@ def test_missing_database_degrades_instead_of_crashing():
         assert csv.json()["error"]["code"] == "db_unavailable"
         # The rest of the API keeps working with no database at all.
         assert (await client.get("/api/health")).status_code == 200
+
+    run_async(app, body)
+
+
+def test_csv_has_every_row_of_a_long_recording():
+    home = seed()
+    store = Store()
+    session = store.start_session("watch", {})
+    store.add_samples(session, VIN, [
+        {"bus": "can-c", "module": "PCM", "did": "0C", "name": "RPM", "value_num": index}
+        for index in range(2500)], log=False)
+    store.close()
+    assert home
+    app = create_app(Settings())
+
+    async def body(client):
+        for direction in ("asc", "desc"):
+            text = (await client.get(
+                f"/api/db/csv?table=samples&session_id={session}&dir={direction}")).text
+            values = [float(line.split(",")[8]) for line in text.strip().splitlines()[1:]]
+            assert len(values) == 2500, len(values)
+            assert values == sorted(values, reverse=direction == "desc")
+
+    run_async(app, body)
+
+
+def test_every_real_column_filters_and_sorts_and_no_other():
+    seed()
+    app = create_app(Settings())
+
+    async def body(client):
+        # `id` is not a column of vehicles: it used to fail inside SQL and show no rows.
+        vehicles = (await client.get("/api/db/vehicles?order=id")).json()
+        assert len(vehicles["rows"]) == vehicles["total"] == 2
+        assert (await client.get("/api/db/dtcs?session_id=99999")).json()["total"] == 0
+        unknown = await client.get("/api/db/dtcs?colour=red")
+        assert unknown.status_code == 400
+        assert unknown.json()["error"]["code"] == "unknown_filter"
+        session = (await client.get("/api/db/sessions")).json()["rows"][0]
+        assert session["read_codes"] is True and session["sample_count"] == 1000
 
     run_async(app, body)
 

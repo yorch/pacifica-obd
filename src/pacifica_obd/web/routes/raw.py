@@ -32,6 +32,9 @@ Two bypasses were closed after adversarial review (see ``tests/test_web_raw.py``
 
 from __future__ import annotations
 
+import asyncio
+from typing import Callable
+
 from fastapi import APIRouter, Request
 
 from pacifica_obd import raw_guard
@@ -72,6 +75,10 @@ def _acknowledged(lines) -> bool:
     return all(text in {"OK", "OK."} for text in seen)
 
 
+def _stale(exc: ConfirmError) -> errors.ApiError:
+    return errors.ApiError("confirm_stale", "confirm", str(exc), status=exc.status)
+
+
 def _refused(decision: raw_guard.Decision) -> errors.ApiError:
     return errors.ApiError(
         "raw_refused", "refused", decision.reason, http_status=403,
@@ -81,29 +88,33 @@ def _refused(decision: raw_guard.Decision) -> errors.ApiError:
     )
 
 
-def _audit_refusal(request: Request, decision: raw_guard.Decision,
-                   *, outcome: str) -> dict:
+async def _audit_refusal(request: Request, decision: raw_guard.Decision, outcome: str) -> None:
     """Record a refused raw command, so the trail covers attempts, not just sends.
 
-    Best-effort like every other audit path (a store failure must never change the
-    response), and it never touches the adapter: this is for the commands that are
-    refused *before* a job is submitted.
+    Best-effort like every other audit path, and it never touches the adapter: this
+    is for the commands that are refused *before* a job is submitted. The worker's own
+    store belongs to the worker thread, so this opens one of its own and closes it.
     """
-    try:
-        worker = getattr(request.app.state, "worker", None)
-        factory = getattr(worker, "store_factory", None)
-        store = factory() if callable(factory) else None
+    factory = deps.get_worker(request).store_factory
+
+    def write() -> None:
+        store = factory() if factory else None
         if store is None:
-            return {"stored": False}
-        session_id = store.start_session("raw-refused", {"command": decision.command})
-        result = audit.record(store, session_id, "raw-refused", decision.command,
-                             {"command": decision.command, "tier": decision.tier,
-                              "service": decision.service, "sent": False,
-                              "outcome": outcome, "reason": decision.reason[:200]})
-        store.finish_session(session_id, "refused")
-        return result
+            return
+        try:
+            session_id = store.start_session("raw-refused", {"command": decision.command})
+            audit.record(store, session_id, "raw-refused", decision.command,
+                         {"command": decision.command, "tier": decision.tier,
+                          "service": decision.service, "sent": False,
+                          "outcome": outcome, "reason": decision.reason[:200]})
+            store.finish_session(session_id, "refused")
+        finally:
+            store.close()
+
+    try:
+        await asyncio.to_thread(write)
     except Exception:  # noqa: BLE001 - auditing must never break a refusal path
-        return {"stored": False}
+        pass
 
 
 def _parse_lines(lines) -> tuple[str | None, str | None, list[dict]]:
@@ -118,21 +129,16 @@ def _parse_lines(lines) -> tuple[str | None, str | None, list[dict]]:
     return response_id, uds_hex, frames
 
 
-def _result(decision: raw_guard.Decision, lines, *, sent: bool) -> dict:
+def _result(decision: raw_guard.Decision, lines) -> dict:
     response_id, uds_hex, frames = _parse_lines(lines)
     return {
-        "tier": decision.tier,
-        "command": decision.command,
-        "kind": decision.kind,
-        "service": decision.service,
-        "reason": decision.reason,
-        "note": decision.note,
-        "pointer": decision.pointer,
+        **{key: getattr(decision, key) for key in (
+            "tier", "command", "kind", "service", "reason", "note", "pointer")},
         "lines": [str(line) for line in lines],
         "response_id": response_id,
         "uds": uds_hex,
         "frames": frames,
-        "sent": sent,
+        "sent": True,
     }
 
 
@@ -152,6 +158,40 @@ def _send(adapter, decision: raw_guard.Decision, timeout_ms: int, cancel=None) -
         if cancel is not None and cancel.is_set():
             raise AdapterError("cancelled before the request was sent")
     return list(adapter.cmd(decision.command, wait=service.read_wait(timeout_ms)))
+
+
+async def _transmit(request: Request, decision: raw_guard.Decision, timeout_ms: int,
+                    gate: Callable | None = None) -> dict:
+    """Send one classified command and record it. ``gate(ctx)`` is the token check."""
+
+    def job(ctx):
+        args = {"command": decision.command, "tier": decision.tier}
+        with ctx.session("raw", args) as record:
+            def note(**detail) -> dict:
+                return audit.record(ctx.store, record.id, "raw-send", decision.command,
+                                    {**args, **detail})
+            try:
+                adapter = ctx.uds()  # acquisition can change the generation: do it first
+                if gate is not None:
+                    gate(ctx)
+                service.ensure_live(ctx.cancel)
+                lines = _send(adapter, decision, timeout_ms, ctx.cancel)
+            except ConfirmError as exc:
+                record.status = exc.status
+                note(sent=False, outcome=exc.status)
+                raise _stale(exc) from exc
+            except service.OperationCancelled:
+                raise
+            except Exception as exc:  # audit, never claim transmission
+                note(sent=None, outcome="error", error=str(exc)[:200])
+                raise
+            result = _result(decision, lines)
+            result["audit"] = note(sent=True, outcome="ok", lines=result["lines"][:16],
+                                   response_id=result["response_id"])
+            return result
+
+    return await deps.run_job(deps.get_worker(request), "raw", job, exclusive=True,
+                              timeout_s=30.0)
 
 
 # --------------------------------------------------------------------------- #
@@ -174,10 +214,10 @@ async def raw_send(request: Request, body: RawCommandRequest):
     worker = deps.get_worker(request)
     decision = raw_guard.classify(body.command)
     if decision.kind == "invalid":
-        _audit_refusal(request, decision, outcome="invalid")
+        await _audit_refusal(request, decision, "invalid")
         raise errors.validation(decision.reason, code="raw_invalid")
     if decision.tier == raw_guard.DENY:
-        _audit_refusal(request, decision, outcome="denied")
+        await _audit_refusal(request, decision, "denied")
         raise _refused(decision)
 
     timeout_ms = deps.parse_timeout_ms(body.timeout_ms)
@@ -200,11 +240,10 @@ async def raw_send(request: Request, body: RawCommandRequest):
                         "generation": _generation(ctx)},
                 ttl_s=120.0,
             )
-            session_id = ctx.open_session("raw-preview", {"command": decision.command})
-            audit.record(ctx.store, session_id, "raw-preview", decision.command,
-                         {"command": decision.command, "tier": raw_guard.CONFIRM,
-                          "sent": False, "outcome": "previewed"})
-            ctx.close_session(session_id, "ok")
+            with ctx.session("raw-preview", {"command": decision.command}) as record:
+                audit.record(ctx.store, record.id, "raw-preview", decision.command,
+                             {"command": decision.command, "tier": raw_guard.CONFIRM,
+                              "sent": False, "outcome": "previewed"})
             return {"token": entry.token, "ack": entry.ack, "ttl_s": entry.ttl_s}
 
         prepared = await deps.run_job(worker, "raw-preview", preview_job,
@@ -223,34 +262,7 @@ async def raw_send(request: Request, body: RawCommandRequest):
             "warning": RAW_WARNING,
         }
 
-    def job(ctx):
-        session_id = ctx.open_session("raw", {"command": decision.command,
-                                              "tier": raw_guard.READ})
-        try:
-            adapter = ctx.uds()
-            # Checked after acquisition, immediately before the transmit.
-            if ctx.cancelled():
-                raise service.OperationCancelled("cancelled before transmit")
-            lines = _send(adapter, decision, timeout_ms, ctx.cancel)
-        except service.OperationCancelled:
-            ctx.close_session(session_id, "cancelled")
-            raise
-        except Exception as exc:  # noqa: BLE001 - audit, never claim transmission
-            audit.record(ctx.store, session_id, "raw-send", decision.command,
-                         {"command": decision.command, "tier": raw_guard.READ,
-                          "sent": None, "outcome": "error", "error": str(exc)[:200]})
-            ctx.close_session(session_id, "error")
-            raise
-        result = _result(decision, lines, sent=True)
-        result["audit"] = audit.record(
-            ctx.store, session_id, "raw-send", decision.command,
-            {"command": decision.command, "tier": raw_guard.READ, "sent": True,
-             "outcome": "ok", "lines": result["lines"][:16],
-             "response_id": result["response_id"]})
-        ctx.close_session(session_id, "ok")
-        return result
-
-    return await deps.run_job(worker, "raw", job, exclusive=True, timeout_s=30.0)
+    return await _transmit(request, decision, timeout_ms)
 
 
 # --------------------------------------------------------------------------- #
@@ -258,13 +270,11 @@ async def raw_send(request: Request, body: RawCommandRequest):
 # --------------------------------------------------------------------------- #
 @router.post("/raw/confirm", summary="Send a reviewed confirm-tier raw command")
 async def raw_confirm(request: Request, body: RawConfirmRequest):
-    worker = deps.get_worker(request)
     try:
         entry = _store(request).consume(body.confirm_token, kind="raw",
                                         acknowledgement=body.acknowledgement)
     except ConfirmError as exc:
-        raise errors.ApiError("confirm_stale", "confirm", str(exc),
-                              status=exc.status) from exc
+        raise _stale(exc) from exc
 
     params = dict(entry.params)
     decision = raw_guard.classify(params.get("command"))
@@ -275,56 +285,9 @@ async def raw_confirm(request: Request, body: RawConfirmRequest):
         raise errors.ApiError("confirm_stale", "confirm",
                               "this token does not name a confirm-tier command",
                               status="tier_mismatch")
-    timeout_ms = int(params.get("timeout_ms", 100))
 
-    def job(ctx):
-        session_id = ctx.open_session("raw", {"command": decision.command,
-                                              "tier": raw_guard.CONFIRM})
-        try:
-            adapter = ctx.uds()   # acquisition can bump the generation: do it first
-            if params.get("generation") != _generation(ctx):
-                audit.record(ctx.store, session_id, "raw-send", decision.command,
-                             {"command": decision.command, "tier": raw_guard.CONFIRM,
-                              "sent": False, "outcome": "generation_mismatch"})
-                ctx.close_session(session_id, "generation_mismatch")
-                raise errors.ApiError(
-                    "confirm_stale", "confirm",
-                    "the adapter connection changed since the preview; submit again",
-                    status="generation_mismatch")
-            # Final gate: the token's TTL can lapse while the adapter is acquired
-            # and the session configured, so re-authorise at the last instant —
-            # and burn the authorisation so one token cannot send twice.
-            try:
-                _store(request).authorize(body.confirm_token, kind="raw",
-                                          generation=_generation(ctx))
-            except ConfirmError as exc:
-                audit.record(ctx.store, session_id, "raw-send", decision.command,
-                             {"command": decision.command, "tier": raw_guard.CONFIRM,
-                              "sent": False, "outcome": exc.status})
-                ctx.close_session(session_id, exc.status)
-                raise errors.ApiError("confirm_stale", "confirm", str(exc),
-                                      status=exc.status) from exc
-            if ctx.cancelled():
-                raise service.OperationCancelled("cancelled before transmit")
-            lines = _send(adapter, decision, timeout_ms, ctx.cancel)
-        except service.OperationCancelled:
-            ctx.close_session(session_id, "cancelled")
-            raise
-        except errors.ApiError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - audit, never claim transmission
-            audit.record(ctx.store, session_id, "raw-send", decision.command,
-                         {"command": decision.command, "tier": raw_guard.CONFIRM,
-                          "sent": None, "outcome": "error", "error": str(exc)[:200]})
-            ctx.close_session(session_id, "error")
-            raise
-        result = _result(decision, lines, sent=True)
-        result["audit"] = audit.record(
-            ctx.store, session_id, "raw-send", decision.command,
-            {"command": decision.command, "tier": raw_guard.CONFIRM, "sent": True,
-             "outcome": "ok", "lines": result["lines"][:16],
-             "response_id": result["response_id"]})
-        ctx.close_session(session_id, "ok")
-        return result
+    def gate(ctx) -> None:
+        # The token's TTL can lapse, or the connection change, after the click.
+        _store(request).authorize(body.confirm_token, kind="raw", generation=_generation(ctx))
 
-    return await deps.run_job(worker, "raw", job, exclusive=True, timeout_s=30.0)
+    return await _transmit(request, decision, params["timeout_ms"], gate)

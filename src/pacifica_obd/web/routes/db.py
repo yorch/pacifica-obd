@@ -1,9 +1,10 @@
 """Database browser routes (design §3.10, §4.3 "Persistence / DB browser").
 
 Strictly read-only: every connection is opened with ``Store(readonly=True)``
-(SQLite ``mode=ro``), table names come from a fixed allowlist, order columns are
-whitelisted, and every user value is a bound parameter — so there is no path
-where a crafted ``table``/``order``/``vin`` can escape into SQL.
+(SQLite ``mode=ro``), table names come from a fixed allowlist, filter and order
+columns must be real columns of that table, and every user value is a bound
+parameter — so there is no path where a crafted ``table``/``order``/``vin`` can
+escape into SQL.
 """
 
 from __future__ import annotations
@@ -12,9 +13,10 @@ import asyncio
 import csv
 import io
 from datetime import datetime, timezone
+from typing import Iterator
 
 from fastapi import APIRouter, Query, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import StreamingResponse
 
 from pacifica_obd.store import Store, db_path
 from pacifica_obd.web import errors
@@ -22,40 +24,23 @@ from pacifica_obd.web.downsample import downsample
 
 router = APIRouter()
 
-# table -> (filterable columns, free-text columns, default order, timestamp column)
+# table -> free-text columns, default order, timestamp column
 TABLES: dict[str, dict] = {
-    "vehicles": {
-        "columns": ["vin", "make", "model", "year", "profile_id", "powertrain", "nickname"],
-        "search": ["vin", "make", "model", "nickname"], "order": "last_seen", "ts": "last_seen",
-    },
-    "sessions": {
-        "columns": ["vin", "command", "status", "port"],
-        "search": ["command", "status"], "order": "id", "ts": "started_at",
-    },
-    "events": {
-        "columns": ["session_id", "kind", "name"],
-        "search": ["kind", "name", "detail"], "order": "id", "ts": "ts",
-    },
-    "modules": {
-        "columns": ["vin", "bus", "request_id", "response_id", "kind"],
-        "search": ["request_id", "response_id"], "order": "id", "ts": "ts",
-    },
-    "dtcs": {
-        "columns": ["vin", "bus", "module", "code", "failure_type", "status"],
-        "search": ["code", "flags"], "order": "id", "ts": "ts",
-    },
-    "readings": {
-        "columns": ["vin", "bus", "module", "did", "name", "category", "status"],
-        "search": ["did", "name", "value_ascii"], "order": "id", "ts": "ts",
-    },
-    "samples": {
-        "columns": ["vin", "bus", "module", "did", "name", "status", "session_id"],
-        "search": ["did", "name", "value_text"], "order": "id", "ts": "ts",
-    },
+    "vehicles": {"search": ["vin", "make", "model", "nickname"], "order": "last_seen",
+                 "ts": "last_seen"},
+    "sessions": {"search": ["command", "status"], "order": "id", "ts": "started_at"},
+    "events": {"search": ["kind", "name", "detail"], "order": "id", "ts": "ts"},
+    "modules": {"search": ["request_id", "response_id"], "order": "id", "ts": "ts"},
+    "dtcs": {"search": ["code", "flags"], "order": "id", "ts": "ts"},
+    "readings": {"search": ["did", "name", "value_ascii"], "order": "id", "ts": "ts"},
+    "samples": {"search": ["did", "name", "value_text"], "order": "id", "ts": "ts"},
 }
+#: Query parameters that are not column filters.
+_CONTROLS = {"table", "limit", "offset", "order", "dir", "q", "from", "to", "max_points"}
 
 MAX_LIMIT = 1000
 DEFAULT_LIMIT = 50
+MAX_SERIES_ROWS = 200_000
 
 
 def _table(name: str) -> dict:
@@ -69,38 +54,45 @@ def _open() -> Store:
     return Store(readonly=True)
 
 
-def _where(meta: dict, params: dict) -> tuple[str, list]:
+def _unavailable() -> errors.ApiError:
+    return errors.ApiError("db_unavailable", "adapter", "no local database found",
+                           http_status=503, detail={"path": str(db_path())})
+
+
+def _where(meta: dict, columns: list[str], params: dict) -> tuple[str, list]:
+    """``(clause, values)``. A filter that is not a column is an error: dropping it
+    would answer a different question with every row in the table."""
     clauses: list[str] = []
     values: list = []
-    for column in meta["columns"]:
-        value = params.get(column)
-        if value not in (None, ""):
-            clauses.append(f"{column} = ?")
-            values.append(value)
-    ts = meta["ts"]
-    if params.get("from"):
-        clauses.append(f"{ts} >= ?")
-        values.append(params["from"])
-    if params.get("to"):
-        clauses.append(f"{ts} <= ?")
-        values.append(params["to"])
-    query = params.get("q")
-    if query:
-        like = f"%{query}%"
-        ors = " OR ".join(f"{column} LIKE ?" for column in meta["search"])
-        if ors:
-            clauses.append(f"({ors})")
-            values.extend([like] * len(meta["search"]))
+    for name, value in params.items():
+        if name in _CONTROLS or value in (None, ""):
+            continue
+        if name not in columns:
+            raise errors.validation(f"unknown filter: {name!r}", code="unknown_filter")
+        clauses.append(f"{name} = ?")
+        values.append(value)
+    for name, sign in (("from", ">="), ("to", "<=")):
+        if params.get(name):
+            clauses.append(f"{meta['ts']} {sign} ?")
+            values.append(params[name])
+    if params.get("q"):
+        clauses.append("(" + " OR ".join(f"{column} LIKE ?" for column in meta["search"]) + ")")
+        values.extend([f"%{params['q']}%"] * len(meta["search"]))
     return (" WHERE " + " AND ".join(clauses)) if clauses else "", values
 
 
-def _order(meta: dict, params: dict) -> str:
+def _direction(params: dict) -> str:
+    return "ASC" if str(params.get("dir", "desc")).lower() == "asc" else "DESC"
+
+
+def _order(meta: dict, columns: list[str], params: dict) -> str:
     column = params.get("order") or meta["order"]
-    allowed = set(meta["columns"]) | {meta["order"], meta["ts"], "id", "ts", "started_at"}
-    if column not in allowed:
+    column = meta["ts"] if column == "ts" else column
+    if column not in columns:
         column = meta["order"]
-    direction = "ASC" if str(params.get("dir", "desc")).lower() == "asc" else "DESC"
-    return f" ORDER BY {column} {direction}"
+    direction = _direction(params)
+    # Rows often share a time; without a second key a page could repeat or skip some.
+    return f" ORDER BY {column} {direction}, rowid {direction}"
 
 
 def _limit(params: dict) -> tuple[int, int]:
@@ -126,26 +118,29 @@ def _query_table(name: str, params: dict) -> dict:
         if not store.available:
             return {"available": False, "table": name, "rows": [], "total": 0,
                     "db_path": str(db_path()), "columns": []}
-        where, values = _where(meta, params)
-        order = _order(meta, params)
+        columns = store.columns(name)
+        where, values = _where(meta, columns, params)
         limit, offset = _limit(params)
-        total_rows = store._query(f"SELECT COUNT(*) AS n FROM {name}{where}", tuple(values))
-        total = total_rows[0]["n"] if total_rows else 0
-        rows = store._query(
-            f"SELECT * FROM {name}{where}{order} LIMIT ? OFFSET ?",
-            tuple(values) + (limit, offset),
-        )
-        columns = list(rows[0].keys()) if rows else _columns(store, name)
-        return {"available": True, "table": name, "rows": rows, "total": total,
-                "columns": columns, "limit": limit, "offset": offset,
-                "db_path": str(db_path())}
+        rows = store.query(
+            f"SELECT * FROM {name}{where}{_order(meta, columns, params)} LIMIT ? OFFSET ?",
+            (*values, limit, offset))
+        if name == "sessions":
+            rows = [{**row, **_session_facts(store, row["id"])} for row in rows]
+        return {"available": True, "table": name, "rows": rows,
+                "total": _count(store, name, where, values), "columns": columns,
+                "limit": limit, "offset": offset, "db_path": str(db_path())}
     finally:
         store.close()
 
 
-def _columns(store: Store, name: str) -> list[str]:
-    rows = store._query(f"PRAGMA table_info({name})")
-    return [row["name"] for row in rows]
+def _count(store: Store, table: str, where: str = "", values=()) -> int:
+    rows = store.query(f"SELECT COUNT(*) AS n FROM {table}{where}", values)
+    return rows[0]["n"] if rows else 0
+
+
+def _session_facts(store: Store, session_id: int) -> dict:
+    session = store.session(session_id) or {}
+    return {key: session.get(key) for key in ("read_codes", "sample_count")}
 
 
 def _schema() -> dict:
@@ -155,14 +150,9 @@ def _schema() -> dict:
             return {"available": False, "db_path": str(db_path()), "tables": []}
         tables = []
         for name, meta in TABLES.items():
-            count_rows = store._query(f"SELECT COUNT(*) AS n FROM {name}")
-            tables.append({
-                "name": name,
-                "columns": _columns(store, name),
-                "filterable": meta["columns"],
-                "order": meta["order"],
-                "rows": count_rows[0]["n"] if count_rows else 0,
-            })
+            columns = store.columns(name)
+            tables.append({"name": name, "columns": columns, "filterable": columns,
+                           "order": meta["order"], "rows": _count(store, name)})
         return {"available": True, "db_path": str(db_path()), "tables": tables}
     finally:
         store.close()
@@ -173,19 +163,43 @@ async def schema(request: Request):
     return await asyncio.to_thread(_schema)
 
 
-@router.get("/db/csv", summary="CSV export of a filtered table")
+def _csv_lines(table: str, params: dict) -> Iterator[str]:
+    """Every matching row, read in pages so a long recording does not fill memory."""
+    store = _open()
+    try:
+        columns = store.columns(table)
+        where, values = _where(TABLES[table], columns, params)
+        direction = _direction(params)
+        after = " AND " if where else " WHERE "
+        after += "rowid %s ?" % (">" if direction == "ASC" else "<")
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(columns)
+        last: int | None = None
+        while True:
+            rows = store.query(
+                f"SELECT rowid AS _row, * FROM {table}{where}{after if last is not None else ''}"
+                f" ORDER BY rowid {direction} LIMIT ?",
+                (*values, *([last] if last is not None else []), MAX_LIMIT))
+            writer.writerows(["" if row[c] is None else row[c] for c in columns] for row in rows)
+            yield buffer.getvalue()
+            buffer.seek(0)
+            buffer.truncate()
+            if len(rows) < MAX_LIMIT:
+                return
+            last = rows[-1]["_row"]
+    finally:
+        store.close()
+
+
+@router.get("/db/csv", summary="CSV export of every matching row")
 async def csv_export(request: Request, table: str = Query(...)):
-    data = await asyncio.to_thread(_query_table, table, {**_params(request), "limit": MAX_LIMIT})
-    if not data["available"]:
-        raise errors.ApiError("db_unavailable", "adapter", "no local database found",
-                              http_status=503, detail={"path": data.get("db_path")})
-    buffer = io.StringIO()
-    columns = data["columns"] or (list(data["rows"][0].keys()) if data["rows"] else [])
-    writer = csv.writer(buffer)
-    writer.writerow(columns)
-    for row in data["rows"]:
-        writer.writerow(["" if row.get(column) is None else row.get(column) for column in columns])
-    return PlainTextResponse(buffer.getvalue(), media_type="text/csv", headers={
+    params = _params(request)
+    # The checks run first: once the download has started it cannot become an error.
+    checked = await asyncio.to_thread(_query_table, table, {**params, "limit": 1})
+    if not checked["available"]:
+        raise _unavailable()
+    return StreamingResponse(_csv_lines(table, params), media_type="text/csv", headers={
         "Content-Disposition": f'attachment; filename="pacifica-{table}.csv"',
     })
 
@@ -195,25 +209,10 @@ def _series(params: dict) -> dict:
     try:
         if not store.available:
             return {"available": False, "series": [], "db_path": str(db_path())}
-        limit = 200000
-        clauses: list[str] = []
-        values: list = []
-        for column in ("vin", "module", "did", "name", "bus", "session_id", "status"):
-            if params.get(column):
-                clauses.append(f"{column} = ?")
-                values.append(params[column])
-        if params.get("from"):
-            clauses.append("ts >= ?")
-            values.append(params["from"])
-        if params.get("to"):
-            clauses.append("ts <= ?")
-            values.append(params["to"])
-        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        rows = store._query(
+        where, values = _where(TABLES["samples"], store.columns("samples"), params)
+        rows = store.query(
             f"SELECT module, did, name, unit, ts, value_num, value_text, status "
-            f"FROM samples{where} ORDER BY ts ASC LIMIT ?",
-            tuple(values) + (limit,),
-        )
+            f"FROM samples{where} ORDER BY ts, id LIMIT ?", (*values, MAX_SERIES_ROWS))
         try:
             max_points = max(10, min(5000, int(params.get("max_points") or 2000)))
         except (TypeError, ValueError):
@@ -251,7 +250,8 @@ def _series(params: dict) -> dict:
             })
         series.sort(key=lambda item: (item["module"] or "", item["did"] or ""))
         return {"available": True, "series": series, "max_points": max_points,
-                "db_path": str(db_path()), "rows": len(rows)}
+                "db_path": str(db_path()), "rows": len(rows),
+                "truncated": len(rows) == MAX_SERIES_ROWS}
     finally:
         store.close()
 
@@ -273,21 +273,16 @@ def _session_detail(session_id: int, sample_limit: int = 200) -> dict:
     store = _open()
     try:
         if not store.available:
-            raise errors.ApiError("db_unavailable", "adapter", "no local database found",
-                                  http_status=503)
-        rows = store._query("SELECT * FROM sessions WHERE id = ?", (session_id,))
-        if not rows:
+            raise _unavailable()
+        session = store.session(session_id)
+        if session is None:
             raise errors.not_found(f"no session {session_id}", code="session_not_found")
-        session = rows[0]
-        children = {}
-        for name in ("events", "modules", "dtcs", "readings"):
-            children[name] = store._query(
-                f"SELECT * FROM {name} WHERE session_id = ? ORDER BY id LIMIT 500", (session_id,)
-            )
-        children["samples"] = store._query(
-            "SELECT * FROM samples WHERE session_id = ? ORDER BY id LIMIT ?",
-            (session_id, sample_limit),
-        )
+        children = {name: store.session_rows(session_id, name)[:500]
+                    for name in ("modules", "dtcs", "dtc_reads", "readings")}
+        for name, limit in (("events", 500), ("samples", sample_limit)):
+            children[name] = store.query(
+                f"SELECT * FROM {name} WHERE session_id = ? ORDER BY id LIMIT ?",
+                (session_id, limit))
         return {"session": session, "children": children}
     finally:
         store.close()
@@ -297,17 +292,12 @@ def _vehicle_summary(vin: str) -> dict:
     store = _open()
     try:
         if not store.available:
-            raise errors.ApiError("db_unavailable", "adapter", "no local database found",
-                                  http_status=503)
-        vehicle_rows = store._query("SELECT * FROM vehicles WHERE vin = ?", (vin,))
-        summary = {"vin": vin, "vehicle": vehicle_rows[0] if vehicle_rows else None,
-                   "counts": {}, "dtcs": [], "modules": [], "readings": [], "samples": []}
+            raise _unavailable()
+        summary = {"vin": vin, "vehicle": store.vehicle(vin), "counts": {}}
         for name in ("dtcs", "modules", "readings", "samples"):
-            summary[name] = store._query(
-                f"SELECT * FROM {name} WHERE vin = ? ORDER BY ts DESC LIMIT 100", (vin,)
-            )
-            counts = store._query(f"SELECT COUNT(*) AS n FROM {name} WHERE vin = ?", (vin,))
-            summary["counts"][name] = counts[0]["n"] if counts else 0
+            summary[name] = store.query(
+                f"SELECT * FROM {name} WHERE vin = ? ORDER BY ts DESC, id DESC LIMIT 100", (vin,))
+            summary["counts"][name] = _count(store, name, " WHERE vin = ?", (vin,))
         return summary
     finally:
         store.close()

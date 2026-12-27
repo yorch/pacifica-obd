@@ -1,19 +1,12 @@
-"""Command-line interface for pacifica-obd.
+"""Command-line interface for pacifica-obd: argparse wiring and rendering.
 
-Subcommands
------------
-ports     list candidate serial ports (finds the vLinker FS)
-info      adapter identity + vehicle/protocol info
-vin       read the VIN (mode 09 02)
-dtc       read (optionally clear) stored/pending/permanent trouble codes
-live      dump the current value of every PID the car reports as supported
-watch     live-poll a set of PIDs and redraw a dashboard (CSV / JSONL logging)
-readiness readiness / I-M monitors (pre-emissions-test)
-freeze    freeze-frame snapshot behind a DTC (mode 02)
-scan      one-shot: VIN + DTCs + supported-PID count
+`pacifica-obd --help` lists the commands and exit codes; docs/usage.md describes each
+one. Nothing here speaks a protocol: reads come from :mod:`obd_generic` and
+:mod:`capture`, writes go through :class:`diag_session.SessionKeeper`.
 
-Every read-only command supports --json for machine-readable output.
-`watch --json` emits one JSON object per line (JSONL) instead.
+Two rules hold for every command. With ``--json``, stdout carries only JSON and all
+messages go to stderr. A read that failed is shown as "not read", never as "none",
+and does not exit 0.
 """
 
 from __future__ import annotations
@@ -23,66 +16,60 @@ import csv
 import json
 import os
 import re
+import signal
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import partial
+from pathlib import Path
 
 import obd
 from rich.console import Console
 from rich.live import Live
+from rich.markup import escape
 from rich.table import Table
 
+from pacifica_obd import capture, fca_keys, obd_generic, pacifica_data, private_files, raw_guard
 from pacifica_obd.adapter import (
     AdapterError,
     ElmAdapter,
+    address_module,
     configure_bus,
-    configure_flow_control,
-    current_protocol,
-    find_port,
     must_ok,
-    reset_flow_control,
-    restore_protocol,
 )
-from pacifica_obd.elm import Elm327, Elm327Error
-from pacifica_obd.obd_guard import is_read_only_command
-from pacifica_obd import raw_guard
 from pacifica_obd.database import EcuDatabase
-from pacifica_obd.profiles import (
-    DEFAULT_PROFILE,
-    addresses as module_addresses,
-    detect_powertrain,
-    looks_like_vin,
-    normalize_vin,
-    resolve as resolve_profile,
-    response_id as module_response_id,
-    year_from_vin,
+from pacifica_obd.diag_session import (
+    HOLD_LIMIT_S,
+    UNLOCK_NOTICE,
+    SessionKeeper,
+    confirm_unlock,
+    prepare_unlock,
 )
-from pacifica_obd.report import write_dump
+from pacifica_obd.elm import Elm327Error
+from pacifica_obd.profiles import looks_like_vin, normalize_vin, year_from_vin
+from pacifica_obd.report import check_formats, write_dump
+from pacifica_obd.security import SecurityLeaseStore
 from pacifica_obd.seedkey import (
     SeedKeyError,
     find_secrets,
     load_algorithm,
     load_provider,
     parse_pairs,
-    recover_secret,
 )
 from pacifica_obd.store import Store, data_dir, logging_enabled
 from pacifica_obd.uds import (
-    BUS_PROTOCOL as _BUS_PROTOCOL,
-    INFO_DIDS as _INFO_DIDS,
-    ascii_payload as _ascii_payload,
-    classify_dtc_response as _classify_dtc_response,
-    did_ascii as _did_ascii,
-    did_value as _did_value,
-    enter_session as _enter_session,
-    parse_dtcs as _parse_dtcs,
-    parse_uds_frame as _parse_uds_frame,
-    probe_ids as _probe_ids,
-    probe_ids_multi as _probe_ids_multi,
-    read_did as _read_did,
-    routine_control as _routine_control,
-    security_access as _security_access,
-    write_did as _write_did,
+    BUS_PROTOCOL,
+    DEFAULT_PROBES,
+    did_ascii,
+    did_value,
+    is_counted,
+    read_did,
+    read_wait,
+    routine_control,
+    security_access,
+    write_did,
 )
 
 console = Console()
@@ -104,24 +91,29 @@ DEFAULT_WATCH = [
     "ELM_VOLTAGE",
 ]
 
+EXIT_NOTHING = 1
+EXIT_FAILED = 2
+EXIT_INCOMPLETE = 3
+EXIT_INTERRUPTED = 130
+
+EXIT_CODES = """\
+exit codes:
+  0    done; an empty result (no trouble codes) is also a success
+  1    nothing there: no module answered, no local database, no records for that VIN
+  2    could not run: bad arguments, no adapter, the car is not answering, or a
+       confirmation is missing
+  3    ran, but not (fully) successful: a read was refused or got no answer, a write
+       or unlock was not accepted, or the scan stopped part-way. A scan of many modules
+       still exits 0 when only some refused: it lists them (`incomplete` in --json)
+  130  stopped with Ctrl-C (`watch` and `monitor` end this way normally and exit 0)
+"""
+
 
 # --------------------------------------------------------------------------- #
 # output helpers
 # --------------------------------------------------------------------------- #
-def to_jsonable(value):
-    """Fallback for json.dumps: pint Quantities become {value, unit}."""
-    if hasattr(value, "magnitude") and hasattr(value, "units"):
-        try:
-            return {"value": float(value.magnitude), "unit": str(value.units)}
-        except (TypeError, ValueError):
-            return str(value)
-    if isinstance(value, (bytes, bytearray)):
-        return value.decode(errors="replace")
-    return str(value)
-
-
 def jdump(obj) -> None:
-    print(json.dumps(obj, indent=2, default=to_jsonable))
+    print(json.dumps(obj, indent=2, default=obd_generic.jsonable))
 
 
 def diag(args: argparse.Namespace):
@@ -129,11 +121,40 @@ def diag(args: argparse.Namespace):
     return err_console if getattr(args, "json", False) else console
 
 
-def cmd_text(cmd) -> str:
-    code = cmd.command
-    return code.decode() if isinstance(code, (bytes, bytearray)) else str(code)
+def fail(message: str, code: int = EXIT_FAILED):
+    """Print an error (always on stderr) and exit."""
+    err_console.print(f"[red]{escape(message)}[/red]")
+    sys.exit(code)
 
 
+def _cell(value) -> str:
+    """Any stored value as table text; old databases may hold a VIN as raw bytes."""
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode(errors="replace")
+    return "" if value is None else escape(str(value))
+
+
+def _table(title: str, columns, rows) -> None:
+    table = Table(title=title)
+    for column in columns:
+        table.add_column(column)
+    for row in rows:
+        table.add_row(*(_cell(value) for value in row))
+    console.print(table)
+
+
+#: Why a read has no result, in words.
+_NOT_READ_TEXT = {
+    "no_response": "no answer",
+    "negative": "the car refused",
+    "not_supported": "not supported by this car",
+    "not_read": "not asked",
+}
+
+
+# --------------------------------------------------------------------------- #
+# the run's store, session and VIN
+# --------------------------------------------------------------------------- #
 def _store(args: argparse.Namespace) -> Store | None:
     return getattr(args, "store", None)
 
@@ -143,94 +164,122 @@ def _session(args: argparse.Namespace):
 
 
 def _vin(args: argparse.Namespace):
-    """VIN discovered during this run (NOT the --vin argument)."""
+    """The VIN this run's rows are stored under: --vin, or one the car reported."""
     return getattr(args, "discovered_vin", None)
 
 
 def _open_store(args: argparse.Namespace) -> Store:
-    """Read-only store for history/show; never creates files."""
-    return Store(db_file=getattr(args, "db", None) or None, readonly=True)
+    """Read-only store for history/show/vehicles; exits 1 when there is none."""
+    store = Store(db_file=getattr(args, "db", None) or None, readonly=True)
+    if not store.available:
+        err_console.print(f"[yellow]No local database found at {escape(str(store.db_file))}."
+                          "[/yellow]")
+        sys.exit(EXIT_NOTHING)
+    return store
 
 
-def _codes(conn, cmd) -> list[dict]:
-    resp = conn.query(cmd)
-    if resp.is_null() or not resp.value:
-        return []
-    return [{"code": str(c), "description": str(d)} for c, d in resp.value]
+def _vin_conflict(args: argparse.Namespace, reported: str | None) -> bool:
+    typed = normalize_vin(getattr(args, "vin", None))
+    return bool(typed and reported and reported != typed
+                and not getattr(args, "allow_vin_mismatch", False))
+
+
+def _refuse_vin(args: argparse.Namespace, reported: str):
+    args.discovered_vin = None  # which car this is, is the open question
+    fail(f"The car reports VIN {reported}, not the --vin you entered. Stopped so two cars' "
+         "records are not mixed up. Fix --vin or leave it out; --allow-vin-mismatch keeps "
+         "yours anyway.")
+
+
+def _settle_vin(args: argparse.Namespace, reported: str | None) -> None:
+    """Take the VIN the car reported, or stop if it contradicts the typed one."""
+    if _vin_conflict(args, reported):
+        _refuse_vin(args, reported)
+    if reported and not normalize_vin(getattr(args, "vin", None)):
+        args.discovered_vin = reported
+
+
+def _store_readings(args: argparse.Namespace, records: list[dict], category: str) -> None:
+    store = _store(args)
+    if store:
+        for record in records:
+            store.add_reading(
+                _session(args), _vin(args), record["bus"], record["module"], record["did"],
+                record.get("name"), record.get("hex"), record.get("ascii"),
+                record["status"], record.get("raw"), category=category)
 
 
 # --------------------------------------------------------------------------- #
-# connection helpers
+# connections and scans
 # --------------------------------------------------------------------------- #
-def find_port(explicit: str | None) -> str | None:
-    """Return a serial port, preferring the USB-serial adapter."""
-    if explicit:
-        return explicit
-    ports = obd.scan_serial()
-    if not ports:
-        return None
-    for p in ports:
-        low = p.lower()
-        if "usbserial" in low or "vlinker" in low or "ftdi" in low:
-            return p
-    return ports[0]
+def connect(args: argparse.Namespace) -> obd.OBD:
+    """The python-OBD connection for the generic commands (raises AdapterError)."""
+    diag(args).print("[dim]Connecting to the adapter…[/dim]")
+    obd.logger.setLevel("CRITICAL")  # it repeats, less clearly, what is reported here
+    return obd_generic.open_connection(args.port, baudrate=args.baud, timeout=args.timeout,
+                                       check_voltage=args.check_voltage)
 
 
-def connect(args: argparse.Namespace, *, exit_on_error: bool = True) -> obd.OBD:
-    out = diag(args)
-    port = find_port(args.port)
-    if not port:
-        if not exit_on_error:
-            raise AdapterError("no serial port found (is the vLinker FS plugged in?)")
-        out.print("[bold red]No serial port found.[/bold red]")
-        out.print("Plug in the vLinker FS and check `ls /dev/cu.usb*`.")
-        sys.exit(2)
+def open_elm(args: argparse.Namespace) -> ElmAdapter:
+    """The raw adapter for the module commands (raises AdapterError)."""
+    return ElmAdapter(port=args.port, baudrate=args.baud, timeout=args.timeout)
 
-    out.print(f"[dim]Opening {port} @ {args.baud} baud…[/dim]")
+
+@contextmanager
+def _generic(args: argparse.Namespace):
+    conn = connect(args)
     try:
-        conn = obd.OBD(
-            portstr=port,
-            baudrate=args.baud,
-            fast=True,
-            timeout=args.timeout,
-            check_voltage=args.check_voltage,
-        )
-    except Exception as exc:  # noqa: BLE001 - surface any driver error clearly
-        if not exit_on_error:
-            raise AdapterError(f"could not open {port}: {exc}") from exc
-        out.print(f"[bold red]Could not open the port:[/bold red] {exc}")
-        out.print("Is another app (FORScan, screen, …) holding it open?")
-        sys.exit(2)
-
-    if not conn.is_connected():
-        out.print(
-            f"[yellow]Adapter is up but no vehicle bus was found "
-            f"(status: {conn.status()}).[/yellow]"
-        )
-        out.print(
-            "[yellow]Turn the ignition to ON (or start the engine) and try again.[/yellow]"
-        )
-    return conn
+        yield conn
+    finally:
+        conn.close()
 
 
-# --------------------------------------------------------------------------- #
-# raw-ELM (UDS) helpers
-# --------------------------------------------------------------------------- #
-def open_elm(args: argparse.Namespace, *, exit_on_error: bool = True) -> ElmAdapter:
-    """Open the adapter via the device layer (protocol snapshot/restore on close).
+@contextmanager
+def _scanning(args: argparse.Namespace, label: str):
+    """Yield ``(cancel, progress)`` for a long scan.
 
-    With ``exit_on_error=False`` the failure is raised as ``AdapterError`` so a
-    caller (e.g. the resumable ``dump``) can record it instead of exiting.
+    The first Ctrl-C asks the scan to stop, so what was read is still shown and saved;
+    a second one ends the program at once.
     """
+    cancel = threading.Event()
+
+    def stop(_signum, _frame) -> None:
+        if cancel.is_set():
+            raise KeyboardInterrupt
+        cancel.set()
+        # Not print(): a signal can arrive in the middle of another write.
+        os.write(2, b"\nStopping... press Ctrl-C again to quit at once.\n")
+
+    main_thread = threading.current_thread() is threading.main_thread()
+    previous = signal.signal(signal.SIGINT, stop) if main_thread else None
     try:
-        return ElmAdapter(port=args.port, baudrate=args.baud, timeout=args.timeout)
-    except AdapterError as exc:
-        if not exit_on_error:
-            raise
-        err_console.print(f"[red]{exc}[/red]")
-        sys.exit(2)
+        with diag(args).status(label) as status:
+            def progress(event: dict) -> None:
+                where = event.get("request_id") or event.get("did") or event.get("bus") or ""
+                status.update(f"{label} [dim]{where}[/dim]")
+
+            yield cancel, progress
+    finally:
+        if main_thread:
+            signal.signal(signal.SIGINT, previous)
 
 
+def _finish(*, cancelled: bool = False, answered: bool = True, complete: bool = True) -> None:
+    """Exit with the documented code for a scan whose results are already shown."""
+    if cancelled:
+        err_console.print("[yellow]Stopped early; this result is partial.[/yellow]")
+        sys.exit(EXIT_INTERRUPTED)
+    if not answered:
+        err_console.print("[yellow]No module answered. Check that the ignition is ON, and "
+                          "the bus and ID range.[/yellow]")
+        sys.exit(EXIT_NOTHING)
+    if not complete:
+        sys.exit(EXIT_INCOMPLETE)
+
+
+# --------------------------------------------------------------------------- #
+# argument types
+# --------------------------------------------------------------------------- #
 def _can_id(text) -> int:
     try:
         value = int(str(text), 16)
@@ -248,14 +297,56 @@ def _hex_request(text) -> str:
     return value
 
 
-def _timeout_ms(text) -> int:
+def _hex_data(text) -> str:
+    value = str(text).upper()
+    if len(value) % 2 or not re.fullmatch(r"[0-9A-F]*", value):
+        raise argparse.ArgumentTypeError(f"not whole hex bytes: {text!r}")
+    return value
+
+
+def _integer(text, low: int, high: int | None, what: str) -> int:
     try:
         value = int(str(text))
     except ValueError:
         raise argparse.ArgumentTypeError(f"not an integer: {text!r}")
-    if not 1 <= value <= 65535:
-        raise argparse.ArgumentTypeError("timeout must be 1..65535 ms")
+    if value < low or (high is not None and value > high):
+        raise argparse.ArgumentTypeError(what)
     return value
+
+
+def _timeout_ms(text) -> int:
+    return _integer(text, 1, 65535, "timeout must be 1..65535 ms")
+
+
+def _width(text) -> int:
+    return _integer(text, 1, 4, "width must be 1..4 bytes")
+
+
+def _tcp_port(text) -> int:
+    return _integer(text, 0, 65535, "TCP port must be 0..65535")
+
+
+def _positive_int(text) -> int:
+    return _integer(text, 1, None, "must be 1 or more")
+
+
+def _number(text) -> int:
+    """A non-negative integer, decimal or 0x-prefixed."""
+    value = str(text).strip().lower()
+    try:
+        number = int(value, 16) if value.startswith("0x") else int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}")
+    if number < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return number
+
+
+def _level(text) -> int:
+    level = _number(text)
+    if level % 2 == 0 or level > 0x7D:
+        raise argparse.ArgumentTypeError("security level must be an odd number, 1..125 (0x7D)")
+    return level
 
 
 def _positive_interval(text) -> float:
@@ -263,18 +354,8 @@ def _positive_interval(text) -> float:
         value = float(str(text))
     except ValueError:
         raise argparse.ArgumentTypeError(f"not a number: {text!r}")
-    if not (value > 0) or value != value or value in (float("inf"), float("-inf")):
-        raise argparse.ArgumentTypeError("interval must be a finite positive number")
-    return value
-
-
-def _width(text) -> int:
-    try:
-        value = int(str(text))
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"not an integer: {text!r}")
-    if not 1 <= value <= 4:
-        raise argparse.ArgumentTypeError("width must be 1..4 bytes")
+    if not 0 < value < float("inf"):
+        raise argparse.ArgumentTypeError("must be a finite positive number")
     return value
 
 
@@ -292,475 +373,297 @@ def _vin_arg(text) -> str:
     return value
 
 
+def _checked(check):
+    """An argparse type from a shared validator that raises ValueError."""
+    def parse(text):
+        try:
+            return check(text)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc))
+    return parse
+
+
 # --------------------------------------------------------------------------- #
-# subcommands
+# generic OBD-II commands
 # --------------------------------------------------------------------------- #
 def cmd_ports(args: argparse.Namespace) -> None:
     ports = obd.scan_serial()
     if args.json:
         jdump({"ports": ports})
-        return
-    if not ports:
+    elif ports:
+        _table("Candidate serial ports", ("#", "Device"), enumerate(ports, 1))
+    else:
         console.print("[yellow]No candidate serial ports found.[/yellow]")
-        return
-    table = Table(title="Candidate serial ports")
-    table.add_column("#", justify="right")
-    table.add_column("Device")
-    for i, port in enumerate(ports, 1):
-        table.add_row(str(i), port)
-    console.print(table)
+        console.print("[dim]Plug in the adapter, then run this again. If your system uses an "
+                      "unusual name for it, pass --port PATH.[/dim]")
 
 
 def cmd_info(args: argparse.Namespace) -> None:
-    conn = connect(args)
-    data = {
-        "port": conn.port_name(),
-        "status": str(conn.status()),
-        "protocol": conn.protocol_name(),
-        "adapter": None if conn.query(obd.commands.ELM_VERSION).is_null()
-        else conn.query(obd.commands.ELM_VERSION).value,
-        "voltage": None if conn.query(obd.commands.ELM_VOLTAGE).is_null()
-        else conn.query(obd.commands.ELM_VOLTAGE).value,
-        "vin": None if conn.query(obd.commands.VIN).is_null() else conn.query(obd.commands.VIN).value,
-    }
+    """Adapter and link summary; works with the ignition off, and says so."""
+    with _generic(args) as conn:
+        data = obd_generic.connection_info(conn)
     if args.json:
         jdump(data)
-        conn.close()
         return
-
-    table = Table(title="Connection info")
-    table.add_column("Item")
-    table.add_column("Value")
-    for label, key in (
-        ("Port", "port"),
-        ("Status", "status"),
-        ("Protocol", "protocol"),
-        ("Adapter (ATI)", "adapter"),
-        ("Voltage (ATRV)", "voltage"),
-        ("VIN", "vin"),
-    ):
-        value = data[key]
-        table.add_row(label, "—" if value is None else str(value))
-    console.print(table)
-    conn.close()
-
-
-def _read_uds_vin(args: argparse.Namespace) -> str | None:
-    """Read the VIN over UDS F190 from the bundled module list (best effort).
-
-    Some vehicles — e.g. the Pacifica Hybrid — do not serve mode 09 02 at all,
-    but return the VIN from F190 on their powertrain/body modules.
-    """
-    from pacifica_obd import pacifica_data
-
-    timeout_ms = getattr(args, "timeout_ms", 100)
-    wait = max(0.25, timeout_ms / 1000 + 0.15)
-    try:
-        elm = open_elm(args)
-    except SystemExit:
-        return None
-    try:
-        for bus in ("can-c", "can-ihs"):
-            rows = [row for row in pacifica_data.modules() if (row.get("bus") or "") == bus]
-            if not rows:
-                continue
-            configure_bus(elm, bus, timeout_ms)
-            for row in rows:
-                try:
-                    request = int(str(row.get("request")), 16)
-                except (TypeError, ValueError):
-                    continue
-                rid = "%03X" % request
-                elm.cmd("ATSH " + rid)
-                try:
-                    elm.cmd("ATCRA %03X" % int(str(row.get("response")), 16))
-                except (TypeError, ValueError):
-                    pass
-                expect = _enter_session(elm, rid, wait)
-                record = _read_did(elm, 0xF190, wait, expect_header=expect)
-                if record["status"] == "ok" and looks_like_vin(record.get("ascii")):
-                    return record["ascii"]
-    except (AdapterError, Elm327Error):
-        return None
-    finally:
-        elm.close()
-    return None
+    car = {"car": "answering", "adapter": "not answering (is the ignition ON?)"}
+    _table("Connection info", ("Item", "Value"), [
+        ("Port", data["port"]),
+        ("Car", car.get(data["link"], "connection lost")),
+        ("Protocol", data["protocol"] or "—"),
+        ("Adapter (ATI)", data["adapter"] or "—"),
+        ("Voltage (ATRV)", obd_generic.value_text(data["voltage"]) or "—"),
+        ("VIN", data["vin"] or "not read (try the `vin` command)"),
+    ])
 
 
 def cmd_vin(args: argparse.Namespace) -> None:
-    conn = connect(args)
-    resp = conn.query(obd.commands.VIN)
-    vin = None if resp.is_null() else resp.value
-    conn.close()
-    if not looks_like_vin(vin):
-        vin = _read_uds_vin(args) or vin  # fall back to UDS F190
-    if vin and _store(args):
-        _store(args).upsert_vehicle(vin)
-        args.discovered_vin = vin
+    """Mode 09 first, then DID F190 from each known module (many hybrids need it)."""
+    with _generic(args) as conn:
+        vin = obd_generic.read_vin(conn)
+        link = None if vin else obd_generic.link_state(conn)
+    if vin is None:
+        diag(args).print("[dim]Mode 09 gave no VIN; asking the modules (UDS F190)…[/dim]")
+        with open_elm(args) as elm, _scanning(args, "Asking modules for the VIN") as (cancel, _):
+            vin = capture.read_uds_vin(elm, cancel=cancel)
+            cancelled = cancel.is_set()
+        if vin is None and cancelled:
+            sys.exit(EXIT_INTERRUPTED)
+        if vin is None and link != "car":
+            fail("The car is not answering. Turn the ignition to ON (or start the engine) and "
+                 "try again.")
+    args.discovered_vin = vin
     if args.json:
         jdump({"vin": vin})
-    elif vin is None:
-        console.print("[yellow]No VIN returned (mode 09 02 unserved and no UDS F190 reply).[/yellow]")
-    else:
+    elif vin:
         console.print(f"[bold green]VIN:[/bold green] {vin}")
+    else:
+        console.print("[yellow]The car answers, but no module returned a VIN.[/yellow]")
+    if vin is None:
+        sys.exit(EXIT_INCOMPLETE)
+
+
+def _render_codes(codes: dict, kind: str, label: str) -> None:
+    items, status = codes[kind], codes["read"][kind]
+    if items is None:
+        console.print(f"[yellow]{label}: not read ({_NOT_READ_TEXT.get(status, status)})"
+                      "[/yellow]")
+    elif not items:
+        console.print(f"[green]{label}: none[/green]")
+    else:
+        _table(label, ("Code", "Description"),
+               [(item["code"], item["description"]) for item in items])
+
+
+def _render_all_codes(codes: dict) -> None:
+    _render_codes(codes, "stored", "Stored codes (mode 03)")
+    _render_codes(codes, "pending", "Pending codes (mode 07)")
+    _render_codes(codes, "permanent", "Permanent codes (mode 0A)")
+
+
+def _codes_read(codes: dict) -> bool:
+    """True unless a list that this car should have could not be read."""
+    read = codes["read"]
+    return read["stored"] == "ok" and all(
+        status in ("ok", "not_supported") for status in read.values())
 
 
 def cmd_dtc(args: argparse.Namespace) -> None:
     if args.clear and args.json and not args.force:
-        err_console.print("[red]--json --clear requires --force (no prompt in JSON mode).[/red]")
-        sys.exit(2)
-
-    conn = connect(args)
-    data = {
-        "stored": _codes(conn, obd.commands.GET_DTC),
-        "pending": _codes(conn, obd.commands.GET_CURRENT_DTC)
-        if hasattr(obd.commands, "GET_CURRENT_DTC")
-        else [],
-        "permanent": _codes(conn, obd.commands.GET_PERMANENT_DTC)
-        if hasattr(obd.commands, "GET_PERMANENT_DTC")
-        else [],
-        "cleared": False,
-    }
-
-    if not args.json:
-        _render_codes(data["stored"], "Stored codes (mode 03)")
-        _render_codes(data["pending"], "Pending codes (mode 07)")
-        _render_codes(data["permanent"], "Permanent codes (mode 0A)")
-
-    total = len(data["stored"]) + len(data["pending"]) + len(data["permanent"])
-    if args.clear:
-        if total == 0 and not args.force:
-            if not args.json:
-                console.print("[yellow]Nothing to clear.[/yellow]")
-        else:
-            if args.force:
-                proceed = True
-            else:
-                console.print(
-                    "\n[bold red]About to CLEAR codes.[/bold red] "
-                    "This erases freeze-frame data and resets readiness monitors."
-                )
-                proceed = input("Type 'yes' to confirm: ").strip().lower() == "yes"
-            if proceed:
-                conn.query(obd.commands.CLEAR_DTC)
-                data["cleared"] = True
-                if not args.json:
-                    console.print("[green]Clear command sent.[/green]")
-            elif not args.json:
-                console.print("[yellow]Aborted.[/yellow]")
-
+        fail("--json --clear requires --force (no prompt in JSON mode).")
+    with _generic(args) as conn:
+        codes = obd_generic.read_codes(conn)
+        if _store(args):
+            _store(args).add_generic_codes(_session(args), _vin(args), codes)
+        if not args.json:
+            _render_all_codes(codes)
+        cleared = _clear_codes(args, conn, codes) if args.clear else None
     if args.json:
+        data = {**codes, "cleared": bool(cleared and cleared["cleared"])}
+        if cleared:
+            data["clear"] = cleared
         jdump(data)
-    conn.close()
+    if (cleared and not cleared["cleared"]) or (not cleared and not _codes_read(codes)):
+        sys.exit(EXIT_INCOMPLETE)
 
 
-def _render_codes(codes: list[dict], label: str) -> None:
-    if not codes:
-        console.print(f"[green]{label}: none[/green]")
-        return
-    table = Table(title=label)
-    table.add_column("Code", style="bold red")
-    table.add_column("Description")
-    for item in codes:
-        table.add_row(item["code"], item["description"])
-    console.print(table)
+def _clear_codes(args: argparse.Namespace, conn, codes: dict) -> dict | None:
+    """Confirm, clear once, and report what the car said (None = nothing to clear)."""
+    if not args.force:
+        if codes["total"] == 0 and _codes_read(codes):
+            console.print("[yellow]Nothing to clear.[/yellow]")
+            return None
+        console.print("\n[bold red]About to CLEAR codes.[/bold red] This erases freeze-frame "
+                      "data and resets readiness monitors.")
+        if not _typed("Type 'yes' to confirm: ", "yes"):
+            fail("Not confirmed; nothing was cleared.")
+    result = obd_generic.clear_codes(conn)
+    if args.json:
+        return result
+    if result["cleared"]:
+        console.print("[green]The car confirmed that it cleared its codes.[/green]")
+        console.print("[bold]Read again after clearing:[/bold]")
+        _render_all_codes(result["after"])
+    else:
+        err_console.print(f"[red]Not cleared.[/red] {escape(result['reason'])}")
+    return result
+
+
+def _typed(prompt: str, expected: str) -> bool:
+    try:
+        return input(prompt).strip().lower() == expected.lower()
+    except EOFError:  # stdin is closed: nobody confirmed
+        return False
 
 
 def cmd_live(args: argparse.Namespace) -> None:
-    conn = connect(args)
-    rows = []
-    # Only mode 01 is a read. ``supported_commands`` also holds CLEAR_DTC (mode
-    # 04) and the mode 03/06/09 requests, so querying everything would clear the
-    # codes we are here to read (see pacifica_obd.obd_guard).
-    for cmd in sorted((c for c in conn.supported_commands if is_read_only_command(c)),
-                      key=lambda c: c.name):
-        resp = conn.query(cmd)
-        rows.append(
-            {
-                "name": cmd.name,
-                "command": cmd_text(cmd),
-                "value": None if resp.is_null() else resp.value,
-            }
-        )
-
+    with _generic(args) as conn:
+        obd_generic.require_link(conn)
+        # supported_pids leaves out CLEAR_DTC, which python-OBD lists as "supported".
+        rows = obd_generic.read_live(conn, obd_generic.supported_pids(conn))
     if args.json:
         jdump({"pids": rows})
-        conn.close()
         return
-
-    table = Table(title="Current values — supported PIDs")
-    table.add_column("PID")
-    table.add_column("Command")
-    table.add_column("Value")
-    for row in rows:
-        table.add_row(
-            row["name"],
-            row["command"],
-            "—" if row["value"] is None else str(row["value"]),
-        )
-    console.print(table)
-    conn.close()
+    _table("Current values — supported PIDs", ("PID", "Command", "Value"),
+           [(row["name"], row["command"], obd_generic.value_text(row["value"]) or "—")
+            for row in rows])
 
 
 def cmd_watch(args: argparse.Namespace) -> None:
-    conn = connect(args)
-    names = [n.strip() for n in args.pids.split(",")] if args.pids else DEFAULT_WATCH
-    requested = [n for n in names if hasattr(obd.commands, n)]
-    # Only mode 01 is a read. `obd.commands` also holds CLEAR_DTC (mode 04) and the
-    # mode 03/06/09 requests, so `watch --pids CLEAR_DTC` would erase the codes this
-    # command exists to watch (see pacifica_obd.obd_guard). Same rule as `live`.
-    cmds = [getattr(obd.commands, n) for n in requested
-            if is_read_only_command(getattr(obd.commands, n))]
-    refused = [n for n in requested if n not in {c.name for c in cmds}]
-    if refused:
-        diag(args).print(
-            f"[red]Not a read-only PID: {', '.join(sorted(set(refused)))}[/red] — "
-            "only mode 01 (current data) can be polled."
-        )
-    if not cmds:
-        diag(args).print("[red]None of those PIDs are known.[/red]")
-        sys.exit(2)
-    if refused and args.json:
-        # keep the JSON stream machine-readable: a refusal must not look like data
-        diag(args).print(f"[dim]Skipping {len(set(refused))} non-read PID(s).[/dim]")
+    commands, rejected = obd_generic.select_live(
+        args.pids.split(",") if args.pids else DEFAULT_WATCH)
+    if rejected:
+        diag(args).print(f"[red]Skipping {escape(', '.join(rejected))}[/red]: unknown, or not a "
+                         "live value. Run `pacifica-obd live` to see the names this car has.")
+    if not commands:
+        fail("None of those PIDs can be watched.")
+    path = Path(args.csv).expanduser() if args.csv else None
+    if path and not path.parent.is_dir():
+        fail(f"Cannot write {path}: the folder does not exist.")
 
-    csv_file = None
-    writer = None
-    if args.csv:
-        path = os.path.expanduser(args.csv)
-        csv_file = open(path, "w", newline="")
-        writer = csv.writer(csv_file)
-        writer.writerow(["timestamp", *[c.name for c in cmds]])
-        csv_file.flush()
-        diag(args).print(f"[dim]Logging CSV to {path}[/dim]")
-
-    if not args.json:
-        diag(args).print(
-            f"[dim]Polling {', '.join(c.name for c in cmds)} every {args.interval}s — Ctrl-C to stop.[/dim]"
-        )
-    else:
-        diag(args).print("[dim]Streaming JSONL — Ctrl-C to stop.[/dim]", end="\n")
-
-    live = None if args.json else Live(refresh_per_second=2, console=console)
-    if live:
-        live.start()
-    try:
-        while True:
-            stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-            values: dict[str, object] = {}
-            for cmd in cmds:
-                resp = conn.query(cmd)
-                values[cmd.name] = None if resp.is_null() else resp.value
-
-            if args.json:
-                print(json.dumps({"timestamp": stamp, "values": values}, default=to_jsonable), flush=True)
-            else:
-                table = Table(title="Live data")
-                table.add_column("PID")
-                table.add_column("Value", justify="right")
-                for cmd in cmds:
-                    value = values[cmd.name]
-                    table.add_row(cmd.name, "—" if value is None else str(value))
-                live.update(table)
-
-            if writer:
-                writer.writerow(
-                    [stamp, *["" if values[c.name] is None else str(values[c.name]) for c in cmds]]
-                )
-                csv_file.flush()
-            time.sleep(args.interval)
-    except KeyboardInterrupt:
-        diag(args).print("[dim]Stopped.[/dim]")
-    finally:
-        if live:
-            live.stop()
-        conn.close()
-        if csv_file:
-            csv_file.close()
-            diag(args).print(f"[dim]Saved {args.csv}[/dim]")
+    csv_file = writer = live = None
+    with _generic(args) as conn:
+        obd_generic.require_link(conn)
+        try:
+            if path:  # opened only now, so a failed connection cannot empty an old log
+                csv_file = open(path, "w", newline="", encoding="utf-8")
+                writer = csv.writer(csv_file)
+                writer.writerow(["timestamp", *[c.name for c in commands]])
+                diag(args).print(f"[dim]Logging CSV to {escape(str(path))}[/dim]")
+            diag(args).print(f"[dim]Polling {', '.join(c.name for c in commands)} every "
+                             f"{args.interval}s — Ctrl-C to stop.[/dim]")
+            if not args.json:
+                live = Live(refresh_per_second=2, console=console)
+                live.start()
+            while True:
+                stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+                values = {row["name"]: row["value"]
+                          for row in obd_generic.read_live(conn, commands)}
+                texts = {name: obd_generic.value_text(value) for name, value in values.items()}
+                if args.json:
+                    print(json.dumps({"timestamp": stamp, "values": values}), flush=True)
+                else:
+                    table = Table(title="Live data")
+                    table.add_column("PID")
+                    table.add_column("Value", justify="right")
+                    for name, text in texts.items():
+                        table.add_row(name, text or "—")
+                    live.update(table)
+                if writer:
+                    writer.writerow([stamp, *[text or "" for text in texts.values()]])
+                    csv_file.flush()
+                time.sleep(args.interval)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if live:
+                live.stop()
+            if csv_file:
+                csv_file.close()
+                diag(args).print(f"[dim]Saved {escape(str(path))}[/dim]")
+    diag(args).print("[dim]Stopped.[/dim]")
 
 
 def cmd_readiness(args: argparse.Namespace) -> None:
     """Readiness / I-M monitors (mode 01 PID 01) — useful before an emissions test."""
-    conn = connect(args)
-    resp = conn.query(obd.commands.STATUS)
-    if resp.is_null():
-        if args.json:
-            jdump({"available": False, "reason": "no readiness data"})
-        else:
-            console.print("[yellow]No readiness data (vehicle off or unsupported).[/yellow]")
-        conn.close()
-        return
-
-    status = resp.value
-    available = [
-        (name, value)
-        for name, value in status.__dict__.items()
-        if hasattr(value, "available") and hasattr(value, "complete") and value.available
-    ]
-    mil = bool(status.MIL)
-    dtc_count = status.DTC_count
-    incomplete = [name for name, value in available if not value.complete]
-    ready = (not mil) and dtc_count == 0 and not incomplete
-
-    data = {
-        "ignition_type": status.ignition_type,
-        "mil": mil,
-        "dtc_count": dtc_count,
-        "ready": ready,
-        "monitors": [
-            {"name": name, "complete": bool(value.complete)} for name, value in available
-        ],
-    }
-
+    with _generic(args) as conn:
+        data = obd_generic.read_readiness(conn)
     if args.json:
         jdump(data)
-        conn.close()
-        return
-
-    console.print(f"[bold]Ignition type:[/bold] {data['ignition_type']}")
-    console.print(f"[bold]MIL (check-engine):[/bold] {'[red]ON[/red]' if mil else '[green]off[/green]'}")
-    console.print(f"[bold]Stored DTCs:[/bold] {dtc_count}")
-    if ready:
-        console.print("[bold green]READY — monitors complete, no MIL, no codes.[/bold green]")
+    elif not data["available"]:
+        reason = _NOT_READ_TEXT.get(data["status"], data["reason"])
+        console.print(f"[yellow]Readiness: not read ({reason})[/yellow]")
     else:
-        console.print("[bold yellow]NOT READY[/bold yellow]")
-
-    if available:
-        table = Table(title="Readiness monitors")
-        table.add_column("Monitor")
-        table.add_column("Status")
-        for name, value in available:
-            mark = "[green]complete[/green]" if value.complete else "[red]incomplete[/red]"
-            table.add_row(name.replace("_", " ").title(), mark)
-        console.print(table)
-    else:
-        console.print("[dim]No monitors reported as available.[/dim]")
-    conn.close()
-
-
-# --------------------------------------------------------------------------- #
-# freeze frame (mode 02)
-# --------------------------------------------------------------------------- #
-# (pid, label, unit, decoder). The decoder receives the payload *after* the
-# frame-number byte and returns a number.
-_FREEZE_PIDS = [
-    (0x04, "Engine load", "%", lambda b: b[0] * 100 / 255),
-    (0x05, "Coolant temp", "°C", lambda b: b[0] - 40),
-    (0x0B, "Intake pressure", "kPa", lambda b: b[0]),
-    (0x0C, "Engine RPM", "rpm", lambda b: ((b[0] << 8) | b[1]) / 4),
-    (0x0D, "Vehicle speed", "km/h", lambda b: b[0]),
-    (0x0E, "Timing advance", "°", lambda b: b[0] / 2 - 64),
-    (0x0F, "Intake temp", "°C", lambda b: b[0] - 40),
-    (0x10, "MAF", "g/s", lambda b: ((b[0] << 8) | b[1]) / 100),
-    (0x11, "Throttle", "%", lambda b: b[0] * 100 / 255),
-    (0x06, "Short fuel trim", "%", lambda b: b[0] / 1.28 - 100),
-    (0x07, "Long fuel trim", "%", lambda b: b[0] / 1.28 - 100),
-    (0x1F, "Run time", "s", lambda b: (b[0] << 8) | b[1]),
-    (0x2F, "Fuel level", "%", lambda b: b[0] * 100 / 255),
-    (0x42, "Module voltage", "V", lambda b: ((b[0] << 8) | b[1]) / 1000),
-    (0x5C, "Oil temp", "°C", lambda b: b[0] - 40),
-    (0x33, "Barometric pressure", "kPa", lambda b: b[0]),
-]
-
-
-def _query_freeze(conn: obd.OBD, pid: int) -> bytes | None:
-    """Raw mode-02 request; returns the payload after the frame-number byte."""
-    try:
-        messages = conn.interface.send_and_parse("02%02X00" % pid)
-    except Exception:  # noqa: BLE001 - a bad/no response is not fatal
-        return None
-    if not messages:
-        return None
-    for msg in messages:
-        data = bytes(msg.data)
-        if len(data) >= 3 and data[0] == 0x42 and data[1] == pid:
-            return data[3:]
-    return None
+        mil = "[red]ON[/red]" if data["mil"] else "[green]off[/green]"
+        console.print(f"[bold]Ignition type:[/bold] {data['ignition_type']}")
+        console.print(f"[bold]MIL (check-engine):[/bold] {mil}")
+        console.print(f"[bold]Stored DTCs:[/bold] {data['dtc_count']}")
+        if data["ready"]:
+            console.print("[bold green]READY — monitors complete, no MIL, no codes.[/bold green]")
+        else:
+            console.print("[bold yellow]NOT READY[/bold yellow]")
+        if data["monitors"]:
+            _table("Readiness monitors", ("Monitor", "Status"),
+                   [(m["name"].replace("_", " ").title(),
+                     "complete" if m["complete"] else "incomplete") for m in data["monitors"]])
+        else:
+            console.print("[dim]No monitors reported as available.[/dim]")
+    if not data["available"]:
+        sys.exit(EXIT_INCOMPLETE)
 
 
 def cmd_freeze(args: argparse.Namespace) -> None:
-    conn = connect(args)
-    resp = conn.query(obd.commands.FREEZE_DTC)
-    raw = None if resp.is_null() else resp.value
-
-    frame_dtc = None
-    if isinstance(raw, (list, tuple)) and raw:
-        first = raw[0]
-        frame_dtc = first[0] if isinstance(first, (list, tuple)) else first
-    elif raw:
-        frame_dtc = str(raw)
-
-    if not frame_dtc:
-        if args.json:
-            jdump({"dtc": None, "params": [], "reason": "no freeze-frame data stored"})
-        else:
-            console.print("[yellow]No freeze-frame data stored.[/yellow]")
-            console.print("[dim]A snapshot is only captured when an emissions fault sets.[/dim]")
-        conn.close()
-        return
-
-    params = []
-    for pid, label, unit, decoder in _FREEZE_PIDS:
-        payload = _query_freeze(conn, pid)
-        if payload is None:
-            continue
-        try:
-            value = decoder(payload)
-        except (IndexError, TypeError):
-            continue
-        params.append({"pid": "0x%02X" % pid, "name": label, "value": value, "unit": unit})
-
+    """The snapshot stored with a trouble code (mode 02)."""
+    with _generic(args) as conn:
+        data = obd_generic.read_freeze(conn)
     if args.json:
-        jdump({"dtc": str(frame_dtc), "params": params})
-        conn.close()
-        return
-
-    console.print(f"[bold]Freeze-frame DTC:[/bold] [red]{frame_dtc}[/red]")
-    if not params:
-        console.print("[dim]No decodable freeze-frame PIDs returned.[/dim]")
-        conn.close()
-        return
-    table = Table(title="Freeze-frame snapshot (mode 02, frame 0)")
-    table.add_column("PID")
-    table.add_column("Parameter")
-    table.add_column("Value", justify="right")
-    for item in params:
-        table.add_row(item["pid"], item["name"], f"{item['value']:g} {item['unit']}")
-    console.print(table)
-    conn.close()
+        jdump(data)
+    elif data["dtc"] is None:
+        console.print(f"[yellow]{data['reason'].capitalize()}.[/yellow]")
+        if data["status"] == "ok":
+            console.print("[dim]A snapshot is only captured when an emissions fault sets.[/dim]")
+    else:
+        console.print(f"[bold]Freeze-frame DTC:[/bold] [red]{data['dtc']}[/red]")
+        if data["params"]:
+            _table("Freeze-frame snapshot (mode 02, frame 0)", ("PID", "Parameter", "Value"),
+                   [(p["pid"], p["name"], f"{p['value']:g} {p['unit']}") for p in data["params"]])
+        else:
+            console.print(f"[yellow]{data['reason'].capitalize()}.[/yellow]")
+    if data["status"] != "ok" or (data["dtc"] and not data["params"]):
+        sys.exit(EXIT_INCOMPLETE)
 
 
 def cmd_scan(args: argparse.Namespace) -> None:
-    conn = connect(args)
-    n_pids = len([c for c in conn.supported_commands if is_read_only_command(c)])
-    data = {
-        "status": str(conn.status()),
-        "protocol": conn.protocol_name(),
-        "vin": None if conn.query(obd.commands.VIN).is_null() else conn.query(obd.commands.VIN).value,
-        "stored_dtcs": _codes(conn, obd.commands.GET_DTC),
-        "supported_pids": n_pids,
-    }
-
-    if _store(args) and data["vin"]:
-        _store(args).upsert_vehicle(data["vin"])
-        args.discovered_vin = data["vin"]
+    with _generic(args) as conn:
+        codes = obd_generic.read_codes(conn)
+        data = {
+            "status": str(conn.status()),
+            "protocol": conn.protocol_name(),
+            "vin": obd_generic.read_vin(conn),
+            "stored_dtcs": codes["stored"],
+            "pending_dtcs": codes["pending"],
+            "permanent_dtcs": codes["permanent"],
+            "read": codes["read"],
+            "total_dtcs": codes["total"],
+            "supported_pids": len(obd_generic.supported_pids(conn)),
+        }
+    args.discovered_vin = data["vin"]
     if _store(args):
-        _store(args).add_dtcs(_session(args), _vin(args), "obd", "PCM", data["stored_dtcs"], None)
-
+        _store(args).add_generic_codes(_session(args), data["vin"], codes)
     if args.json:
         jdump(data)
-        conn.close()
-        return
+    else:
+        console.print(f"[bold]Status:[/bold] {data['status']}")
+        console.print(f"[bold]Protocol:[/bold] {data['protocol'] or '—'}")
+        console.print(f"[bold]VIN:[/bold] {data['vin'] or 'not read (try the `vin` command)'}")
+        _render_all_codes(codes)
+        console.print(f"[bold]Supported OBD-II PIDs:[/bold] {data['supported_pids']}")
+    if not _codes_read(codes):
+        sys.exit(EXIT_INCOMPLETE)
 
-    console.print(f"[bold]Status:[/bold] {data['status']}")
-    console.print(f"[bold]Protocol:[/bold] {data['protocol'] or '—'}")
-    console.print(f"[bold]VIN:[/bold] {data['vin'] or '—'}")
-    _render_codes(data["stored_dtcs"], "Stored codes (mode 03)")
-    console.print(f"[bold]Supported OBD-II PIDs:[/bold] {data['supported_pids']}")
-    conn.close()
 
-
+# --------------------------------------------------------------------------- #
+# raw commands
+# --------------------------------------------------------------------------- #
 def cmd_raw(args: argparse.Namespace) -> None:
     """Send arbitrary AT/ST/OBD/UDS commands straight to the adapter.
 
@@ -770,340 +673,263 @@ def cmd_raw(args: argparse.Namespace) -> None:
     a dangerous command is never sent by accident. Classification happens before
     the port is opened, so a refused command cannot touch the adapter.
     """
-    forced = bool(getattr(args, "force", False))
-    confirmed = bool(getattr(args, "confirm", False))
-
     decisions = [(command, raw_guard.classify(command)) for command in args.commands]
-    if not forced:
-        blocked = []
-        for command, decision in decisions:
-            if decision.tier == raw_guard.DENY:
-                blocked.append((command, decision, "denied"))
-            elif decision.tier == raw_guard.CONFIRM and not confirmed:
-                blocked.append((command, decision, "needs --confirm"))
-        if blocked:
-            for command, decision, why in blocked:
-                err_console.print(f"[red]refusing {command!r} ({why}):[/red] {decision.reason}")
-                if decision.note:
-                    err_console.print(f"  [dim]{decision.note}[/dim]")
-            err_console.print(
-                "[yellow]Read-tier commands run as-is; confirm-tier needs --confirm; "
-                "the deny tier needs --force (it can change a module).[/yellow]"
-            )
-            sys.exit(2)
-        # These flags put the adapter into a mode the guard refuses by name.
-        if args.no_auto_format:
-            err_console.print(
-                "[red]--no-auto-format sends ATCAF0: with framing off the first data "
-                "byte is the ISO-TP PCI, so a classified read can deliver any "
-                "service. Add --force if that is genuinely what you want.[/red]"
-            )
-            sys.exit(2)
-        if args.no_flow_control:
-            err_console.print(
-                "[red]--no-flow-control sends ATCFC0: without flow control a "
-                "multi-frame reply cannot complete, so reads look like 'no "
-                "response'. Add --force to override.[/red]"
-            )
-            sys.exit(2)
-
-    if forced:
+    if args.force:
         denied = [command for command, decision in decisions
                   if decision.tier == raw_guard.DENY]
         if denied or args.no_auto_format or args.no_flow_control:
             err_console.print(
-                f"[bold yellow]--force: sending {', '.join(denied) or 'adapter state'} "
+                f"[bold yellow]--force: sending {escape(', '.join(denied)) or 'adapter state'} "
                 "past the guard. A wrong write can lock or damage a module; the "
                 "SGW may refuse, and this tool cannot undo a change.[/bold yellow]"
             )
+    else:
+        _refuse_guarded(args, decisions)
 
-    port = find_port(args.port)
-    if not port:
-        err_console.print("[bold red]No serial port found.[/bold red]")
-        sys.exit(2)
-    try:
-        elm = Elm327(port, args.baud, timeout=args.timeout)
-    except (AdapterError, Elm327Error) as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        sys.exit(2)
-
-    results = []
-    try:
-        if args.header:
-            elm.cmd("ATSH " + args.header)
+    results: list[dict] = []
+    error = None
+    with open_elm(args) as elm:
         if args.protocol:
-            elm.cmd("ATTP" + args.protocol)  # try protocol (non-saving, no EEPROM write)
-        if args.headers:
-            elm.cmd("ATH1")
-        if args.no_auto_format:
-            elm.cmd("ATCAF0")
-        if args.no_flow_control:
-            elm.cmd("ATCFC0")
-        if args.allow_long:
-            elm.cmd("ATAL")
-        for command in args.commands:
-            response = elm.cmd(command, wait=args.timeout)
+            must_ok(elm, "ATTP" + args.protocol)  # try protocol (non-saving, no EEPROM write)
+        if args.header:
+            if len(args.header) == 3:
+                address_module(elm, args.header)  # also lets the module's replies through
+            else:
+                must_ok(elm, "ATSH " + args.header)
+        for wanted, command in ((args.headers, "ATH1"), (args.no_auto_format, "ATCAF0"),
+                                (args.no_flow_control, "ATCFC0"), (args.allow_long, "ATAL")):
+            if wanted:
+                must_ok(elm, command)
+        for command, decision in decisions:
+            # The classified form, so what is sent is exactly what was judged. Only
+            # --force gets here with text the guard could not parse.
+            text = decision.command or command
+            try:
+                response = elm.cmd(text, wait=args.timeout)
+            except (Elm327Error, ValueError) as exc:
+                error = str(exc)
+                break
             results.append({"command": command, "response": response})
             if not args.json:
-                console.print(f"[bold]{command}[/bold] -> {response}")
-    finally:
-        elm.close()
+                console.print(f"[bold]{escape(command)}[/bold] -> {escape(str(response))}")
+        port = elm.port
+    if args.json and results:
+        jdump({"port": port, "results": results, "error": error})
+    if error:
+        fail(error, EXIT_INCOMPLETE if results else EXIT_FAILED)
 
-    if args.json:
-        jdump({"port": port, "results": results})
+
+def _refuse_guarded(args: argparse.Namespace, decisions) -> None:
+    """Exit 2 if anything here needs --confirm or --force that was not given."""
+    blocked = False
+    for command, decision in decisions:
+        if decision.tier == raw_guard.DENY:
+            why = "denied"
+        elif decision.tier == raw_guard.CONFIRM and not args.confirm:
+            why = "needs --confirm"
+        else:
+            continue
+        blocked = True
+        err_console.print(f"[red]refusing {escape(repr(command))} ({why}):[/red] "
+                          f"{escape(decision.reason)}")
+        if decision.note:
+            err_console.print(f"  [dim]{escape(decision.note)}[/dim]")
+    if blocked:
+        err_console.print(
+            "[yellow]Read-tier commands run as-is; confirm-tier needs --confirm; "
+            "the deny tier needs --force (it can change a module).[/yellow]"
+        )
+        sys.exit(EXIT_FAILED)
+    # These flags put the adapter into a mode the guard refuses by name.
+    if args.no_auto_format:
+        fail("--no-auto-format sends ATCAF0: with framing off the first data byte is the "
+             "ISO-TP PCI, so a classified read can deliver any service. Add --force if that "
+             "is genuinely what you want.")
+    if args.no_flow_control:
+        fail("--no-flow-control sends ATCFC0: without flow control a multi-frame reply cannot "
+             "complete, so reads look like 'no response'. Add --force to override.")
 
 
 # --------------------------------------------------------------------------- #
-# module discovery (UDS, CAN-C / CAN-IHS)
+# whole-car module reads (UDS, CAN-C / CAN-IHS)
 # --------------------------------------------------------------------------- #
+def _check_range(args: argparse.Namespace) -> None:
+    if args.end < args.start:
+        fail("--end must be >= --start.")
+
+
+def _module_label(request_id: str) -> str:
+    row = pacifica_data.module_row(request_id) or {}
+    return f"{request_id} {row.get('name') or ''}".strip()
+
+
 def cmd_modules(args: argparse.Namespace) -> None:
     """Probe a CAN bus for UDS-responding modules."""
-    start, end = args.start, args.end  # validated 11-bit ints (see _can_id)
-    if end < start:
-        err_console.print("[red]--end must be >= --start.[/red]")
-        sys.exit(2)
+    _check_range(args)
+    decision = raw_guard.classify(args.session)
+    if decision.tier != raw_guard.READ:
+        # Every ID in the range gets this request, so only harmless reads qualify.
+        fail(f"--session {args.session} is refused: a scan only sends reads to a whole range "
+             f"of modules ({decision.reason}).")
 
-    protocol = _BUS_PROTOCOL[args.bus]
-    service = int(args.session[:2], 16)
-    if service not in (0x10, 0x22, 0x19, 0x3E) and not getattr(args, "confirm", False):
-        err_console.print(
-            f"[red]Refusing to send service 0x{service:02X} to a range without --confirm.[/red]"
-        )
-        sys.exit(2)
-    diag(args).print(f"[dim]Scanning {args.bus} (STP {protocol}) {start:03X}–{end:03X}…[/dim]")
+    vins = []
+    with open_elm(args) as elm, \
+            _scanning(args, f"Scanning {args.bus} for modules") as (cancel, progress):
+        result = capture.discover(
+            elm, bus=args.bus, start=args.start, end=args.end, timeout_ms=args.timeout_ms,
+            probes=(args.session, *DEFAULT_PROBES[1:]), cancel=cancel, progress=progress)
+        found = result["modules"]
+        if args.identify:
+            wait = read_wait(args.timeout_ms)
+            for entry in found:
+                if cancel.is_set():
+                    break
+                expected = capture.open_module(elm, entry["request_id"], wait=wait)
+                for did, key in ((0xF190, "vin"), (0xF187, "part_number")):
+                    record = read_did(elm, did, wait, expect_header=expected)
+                    if record["status"] == "ok" and record.get("ascii"):
+                        entry[key] = record["ascii"]
+                vins += [entry["vin"]] if looks_like_vin(entry.get("vin")) else []
+        cancelled = cancel.is_set()
 
-    elm = open_elm(args)
-    wait = max(0.25, args.timeout_ms / 1000 + 0.15)
-    found: list[dict] = []
-    try:
-        configure_bus(elm, args.bus, args.timeout_ms)
-
-        for entry in _probe_ids_multi(elm, start, end, (args.session, "22F100", "22F190"), wait, receive_id=module_response_id):
-            if args.identify:
-                elm.cmd("ATSH " + entry["request_id"])
-                _, vin_uds = _parse_uds_frame(elm.cmd("22F190", wait=wait))
-                if vin_uds:
-                    vin = _ascii_payload(vin_uds, "62F190")
-                    if vin:
-                        entry["vin"] = vin
-                _, part_uds = _parse_uds_frame(elm.cmd("22F187", wait=wait))
-                if part_uds:
-                    part = _ascii_payload(part_uds, "62F187")
-                    if part:
-                        entry["part_number"] = part
-            found.append(entry)
-    except (AdapterError, Elm327Error) as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        sys.exit(2)
-    finally:
-        elm.close()
-
-    args.discovered_powertrain = detect_powertrain({entry["request_id"] for entry in found})
+    args.discovered_powertrain = result["powertrain"]
+    _settle_vin(args, vins[0] if vins else None)
     if _store(args):
         for entry in found:
             _store(args).add_module(_session(args), _vin(args), args.bus, entry)
 
+    protocol = BUS_PROTOCOL[args.bus]
     if args.json:
-        jdump(
-            {
-                "bus": args.bus,
-                "protocol": protocol,
-                "range": ["%03X" % start, "%03X" % end],
-                "modules": found,
-            }
-        )
-        return
-
-    if not found:
-        console.print("[yellow]No modules responded.[/yellow]")
-        return
-    table = Table(title=f"Modules on {args.bus} (STP {protocol})")
-    table.add_column("Request")
-    table.add_column("Response")
-    table.add_column("Type")
-    table.add_column("VIN / Part")
-    for entry in found:
-        extra = entry.get("vin") or entry.get("part_number") or ""
-        table.add_row(entry["request_id"], entry["response_id"], entry["kind"], extra)
-    console.print(table)
-    console.print(f"[dim]{len(found)} module(s) responded.[/dim]")
+        jdump({
+            "bus": args.bus,
+            "protocol": protocol,
+            "range": ["%03X" % args.start, "%03X" % args.end],
+            "modules": found,
+            "cancelled": cancelled,
+        })
+    elif found:
+        _table(f"Modules on {args.bus} (STP {protocol})",
+               ("Request", "Response", "Type", "VIN / Part"),
+               [(_module_label(entry["request_id"]), entry["response_id"], entry["kind"],
+                 entry.get("vin") or entry.get("part_number")) for entry in found])
+        console.print(f"[dim]{len(found)} module(s) responded.[/dim]")
+    _finish(cancelled=cancelled, answered=bool(found))
 
 
-# --------------------------------------------------------------------------- #
-# all-module DTC read (UDS 0x19 0x02)
-# --------------------------------------------------------------------------- #
-def _dtc_description(code: str | None) -> str | None:
-    """Short description for a decoded DTC (e.g. 'P0AA1') from the bundled dataset."""
-    if not code or len(code) < 2 or code[0].upper() not in "PCBU":
-        return None
-    try:
-        from pacifica_obd import pacifica_data
-
-        return pacifica_data.dtc_text(code)
-    except Exception:  # noqa: BLE001
-        return None
+_STATE_ORDER = {"active": 0, "pending": 1, "stored": 2, "history": 3, "not_tested": 4}
 
 
-def _enrich_dtcs(dtcs: list[dict]) -> list[dict]:
-    for dtc in dtcs:
-        if dtc.get("description") is None:
-            dtc["description"] = _dtc_description(dtc.get("code"))
-    return dtcs
+def _dtc_rows(record: dict, dtcs: list[dict]) -> list[tuple]:
+    ordered = sorted(dtcs, key=lambda dtc: _STATE_ORDER.get(dtc["state"], 9))
+    return [(record["bus"], _module_label(record["request_id"]),
+             f"{dtc['code']}-{dtc['failure_type']}", dtc["state"].replace("_", " "),
+             dtc.get("description"), ", ".join(dtc["flags"])) for dtc in ordered]
 
 
 def cmd_dtc_all(args: argparse.Namespace) -> None:
     """Read DTCs (UDS 0x19) from every responding module on one or both buses."""
-    start, end = args.start, args.end
-    if end < start:
-        err_console.print("[red]--end must be >= --start.[/red]")
-        sys.exit(2)
+    _check_range(args)
+    with open_elm(args) as elm, _scanning(args, "Reading codes") as (cancel, progress):
+        result = capture.scan_codes(
+            elm, bus=args.bus, module=args.module, start=args.start, end=args.end,
+            timeout_ms=args.timeout_ms, cancel=cancel, progress=progress)
 
-    module = "%03X" % args.module if args.module is not None else None
-    buses = ["can-c", "can-ihs"] if args.bus == "both" else [args.bus]
-    wait = max(0.25, args.timeout_ms / 1000 + 0.15)
-
-    elm = open_elm(args)
-
-    results: list[dict] = []
-    try:
-        for bus in buses:
-            diag(args).print(f"[dim]Reading DTCs on {bus} (STP {_BUS_PROTOCOL[bus]})…[/dim]")
-            configure_bus(elm, bus, args.timeout_ms)
-
-            if module:
-                targets = [{"request_id": module}]
-            else:
-                targets = list(_probe_ids_multi(elm, start, end, ("1003", "22F100", "22F190"), wait, receive_id=module_response_id))
-
-            for target in targets:
-                rid = target["request_id"]
-                elm.cmd("ATSH " + rid)
-                elm.cmd("1003", wait=wait)  # enter extended session
-                header, uds = _parse_uds_frame(elm.cmd("1902FF", wait=wait))
-                if header is None:
-                    record = {
-                        "bus": bus, "request_id": rid, "response_id": None,
-                        "status": "no_response", "raw": None, "dtcs": [],
-                    }
-                else:
-                    classification = _classify_dtc_response(uds)
-                    record = {
-                        "bus": bus, "request_id": rid, "response_id": header,
-                        "status": classification, "raw": uds,
-                        "dtcs": _enrich_dtcs(_parse_dtcs(uds)) if classification == "ok" else [],
-                    }
-                results.append(record)  # keep every target in the report
-                if _store(args):
-                    _store(args).add_dtcs(
-                        _session(args), _vin(args), bus, rid, record["dtcs"], record["raw"]
-                    )
-                    _store(args).event(
-                        _session(args), "dtc-read", rid,
-                        {"status": record["status"], "count": len(record["dtcs"])},
-                    )
-    except (AdapterError, Elm327Error) as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        sys.exit(2)
-    finally:
-        elm.close()
-
-    total = sum(len(record["dtcs"]) for record in results)
-
+    records = result["modules"]
+    if _store(args):
+        for record in records:
+            _store(args).add_dtcs(_session(args), _vin(args), record["bus"],
+                                  record["request_id"], record["dtcs"], record["raw"],
+                                  read_status=record["status"])
     if args.json:
-        jdump(
-            {
-                "buses": buses,
-                "total_dtcs": total,
-                "incomplete": any(record["status"] != "ok" for record in results),
-                "modules": results,
-            }
-        )
-        return
-
-    if not results:
-        console.print("[yellow]No modules responded.[/yellow]")
-        return
-
-    table = Table(title="All-module DTCs (UDS 0x19)")
-    table.add_column("Bus")
-    table.add_column("Module")
-    table.add_column("Code", style="bold red")
-    table.add_column("Description")
-    table.add_column("Flags")
-    for record in results:
-        label = record["request_id"]
-        if record["dtcs"]:
-            for dtc in record["dtcs"]:
-                table.add_row(
-                    record["bus"],
-                    label,
-                    f"{dtc['code']}-{dtc['failure_type']}",
-                    dtc.get("description") or "",
-                    ", ".join(dtc["flags"]),
-                )
-                label = ""  # only label the first row of each module
-        else:
-            note = {
-                "negative": "negative response",
-                "pending": "still working; the codes never came",
-                "malformed": "malformed response",
-                "unexpected": "unexpected response",
-                "no_response": "no response",
-                "ok": "no DTCs",
-            }[record["status"]]
-            table.add_row(record["bus"], label, "—", note, "")
-    console.print(table)
-    console.print(f"[dim]{total} DTC(s) across {len(results)} module(s).[/dim]")
+        jdump(result)
+    elif records:
+        _render_module_codes(args, result)
+    _finish(cancelled=result["cancelled"],
+            answered=any(record["status"] in ("ok", "negative") for record in records),
+            # Some modules always refuse this request; that alone is a normal scan.
+            complete=result["total_dtcs"] is not None)
 
 
-# --------------------------------------------------------------------------- #
-# read data by identifier (UDS 0x22)
-# --------------------------------------------------------------------------- #
+def _render_module_codes(args: argparse.Namespace, result: dict) -> None:
+    rows, older, untested, unread = [], [], 0, 0
+    for record in result["modules"]:
+        if record["status"] != "ok":
+            unread += 1
+            rows.append((record["bus"], _module_label(record["request_id"]), "—", "not read",
+                         record["detail"], ""))
+            continue
+        counted = [dtc for dtc in record["dtcs"] if is_counted(dtc)]
+        rows += _dtc_rows(record, counted) or [
+            (record["bus"], _module_label(record["request_id"]), "—", "none", "no codes", "")]
+        rest = [dtc for dtc in record["dtcs"] if not is_counted(dtc)]
+        shown = [dtc for dtc in rest if args.all or dtc["state"] != "not_tested"]
+        older += _dtc_rows(record, shown)
+        untested += len(rest) - len(shown)
+    columns = ("Bus", "Module", "Code", "State", "Description", "Flags")
+    _table("All-module DTCs (UDS 0x19)", columns, rows)
+    if older:
+        _table("Not current, not counted", columns, older)
+    if untested:
+        console.print(f"[dim]{untested} code(s) the modules listed as never tested are not "
+                      "shown; --all lists them.[/dim]")
+    total = result["total_dtcs"]
+    modules = len(result["modules"])
+    if total is None:
+        console.print(f"[yellow]No codes could be read from {modules} module(s).[/yellow]")
+    else:
+        console.print(f"[dim]{total} DTC(s) across {modules - unread} module(s).[/dim]")
+        if unread:
+            console.print(f"[yellow]{unread} module(s) could not be read; they may hold codes."
+                          "[/yellow]")
+
+
 def cmd_read_did(args: argparse.Namespace) -> None:
     """Read Data Identifiers (UDS 0x22) from a single module."""
-    wait = max(0.25, args.timeout_ms / 1000 + 0.15)
-    elm = open_elm(args)
-    rid = "%03X" % args.module
-    results: list[dict] = []
-    try:
+    wait = read_wait(args.timeout_ms)
+    module = "%03X" % args.module
+    with open_elm(args) as elm:
         configure_bus(elm, args.bus, args.timeout_ms)
-        elm.cmd("ATSH " + rid)
-        try:
-            elm.cmd("ATCRA %03X" % module_response_id(args.module))
-        except ValueError:
-            pass
-        expect = _enter_session(elm, rid, wait)  # correlate replies to this ECU
-        for did in args.dids:
-            record = _read_did(elm, did, wait, expect_header=expect)
-            record["module"] = rid
-            record["bus"] = args.bus
-            results.append(record)
-            if did == 0xF190 and record["status"] == "ok" and looks_like_vin(record.get("ascii")):
-                args.discovered_vin = record["ascii"]
-            if _store(args):
-                _store(args).add_reading(
-                    _session(args), _vin(args), args.bus, rid, record["did"],
-                    record.get("name"), record.get("hex"), record.get("ascii"),
-                    record["status"], record.get("raw"), category="did",
-                )
-    except (AdapterError, Elm327Error) as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        sys.exit(2)
-    finally:
-        elm.close()
-
+        expected = capture.open_module(elm, args.module, wait=wait)
+        results = [{**read_did(elm, did, wait, expect_header=expected),
+                    "module": module, "bus": args.bus} for did in args.dids]
     if args.json:
-        jdump({"module": rid, "bus": args.bus, "dids": results})
-        return
+        jdump({"module": module, "bus": args.bus, "dids": results})
+    else:
+        _table(f"DIDs from module {module} ({args.bus})", ("DID", "Name", "Hex", "ASCII"),
+               [(r["did"], r.get("name"), did_value(r), did_ascii(r)) for r in results])
+    _settle_vin(args, capture.vin_of(results))
+    _store_readings(args, results, "did")
+    _finish(answered=any(r["status"] != "no_response" for r in results),
+            complete=all(r["status"] == "ok" for r in results))
 
-    table = Table(title=f"DIDs from module {rid} ({args.bus})")
-    table.add_column("DID")
-    table.add_column("Name")
-    table.add_column("Hex")
-    table.add_column("ASCII")
-    for record in results:
-        table.add_row(record["did"], record.get("name") or "", _did_value(record), _did_ascii(record))
-    console.print(table)
+
+def cmd_module_info(args: argparse.Namespace) -> None:
+    """Read a module's identification block (F186..F191) from one module or a scan."""
+    _check_range(args)
+    with open_elm(args) as elm, \
+            _scanning(args, "Reading identification") as (cancel, progress):
+        result = capture.scan_identification(
+            elm, bus=args.bus, module=args.module, start=args.start, end=args.end,
+            timeout_ms=args.timeout_ms, cancel=cancel, progress=progress)
+    records = result["modules"]
+    if args.json:
+        jdump(result)
+    elif records:
+        rows, last = [], None
+        for record in records:
+            key = (record["bus"], record["module"])
+            rows.append((*(("", "") if key == last
+                           else (record["bus"], _module_label(record["module"]))),
+                         record.get("name") or record["did"], did_value(record),
+                         did_ascii(record)))
+            last = key
+        _table("Module identification", ("Bus", "Module", "Item", "Hex", "ASCII"), rows)
+    _settle_vin(args, result["vin"])
+    _store_readings(args, records, "module-info")
+    _finish(cancelled=result["cancelled"],
+            answered=any(r["status"] != "no_response" for r in records),
+            # Few modules have every identifier; only reading none at all is a failure.
+            complete=any(r["status"] == "ok" for r in records))
 
 
 def cmd_did_sweep(args: argparse.Namespace) -> None:
@@ -1112,9 +938,7 @@ def cmd_did_sweep(args: argparse.Namespace) -> None:
     Sends ``10 03`` to open the session and ``22 <DID>`` per identifier — nothing
     else. The plan is bounded by :mod:`pacifica_obd.didsweep` and every command
     is checked against the Raw console's read/confirm/deny guard before the port
-    is opened, so a non-read service is refused rather than sent. All the logic
-    lives in ``didsweep`` and the shared service layer; this handler only wires
-    argparse and renders.
+    is opened, so a non-read service is refused rather than sent.
     """
     from pacifica_obd import didsweep
     from pacifica_obd.web import service
@@ -1123,498 +947,362 @@ def cmd_did_sweep(args: argparse.Namespace) -> None:
         sweep = didsweep.plan(args.start, args.end, step=args.step, max_reads=args.max_reads)
         didsweep.assert_read_only(didsweep.session_commands(sweep))
     except ValueError as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        sys.exit(2)
+        fail(str(exc))
+    preset_path = Path(args.save_preset).expanduser() if args.save_preset else None
+    if preset_path and not preset_path.parent.is_dir():
+        fail(f"Cannot write {preset_path}: the folder does not exist.")
 
-    rid = "%03X" % args.module
-    diag(args).print(
-        f"[dim]Sweeping {len(sweep.dids)} DID(s) on {rid} ({args.bus}) "
-        f"{args.start:04X}-{args.end:04X} step {args.step}…[/dim]"
-    )
-    elm = open_elm(args)
-    try:
+    label = f"Sweeping {len(sweep.dids)} DID(s) on {args.module:03X} ({args.bus})"
+    with open_elm(args) as elm, _scanning(args, label) as (cancel, progress):
         result = service.sweep_dids(
             elm, bus=args.bus, module=args.module, start=args.start, end=args.end,
             step=args.step, max_reads=args.max_reads, timeout_ms=args.timeout_ms,
+            cancel=cancel, progress=progress,
         )
-    except (AdapterError, Elm327Error, ValueError) as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        sys.exit(2)
-    finally:
-        elm.close()
 
-    saved = None
-    if getattr(args, "save_preset", None):
-        saved = _save_sweep_preset(args, result)
-
+    saved = _save_sweep_preset(args, preset_path, result) if preset_path else None
     if args.json:
-        payload = dict(result)
-        if saved is not None:
-            payload["saved_preset"] = saved
-        jdump(payload)
-        return
+        jdump({**result, **({"saved_preset": saved} if preset_path else {})})
+    else:
+        _render_sweep(result)
+    _finish(cancelled=bool(result.get("cancelled")),
+            answered=any(entry["status"] != "no_response" for entry in result["dids"]),
+            complete=not preset_path or saved is not None)
 
-    table = Table(title=f"DID sweep on {result['module']} ({result['bus']}, read-only)")
-    for column in ("DID", "Status", "Hex", "Inferred"):
-        table.add_column(column)
+
+def _render_sweep(result: dict) -> None:
+    rows = []
     for entry in result["dids"]:
         verdict = entry.get("verdict") or {}
         inferred = verdict.get("kind") or ""
         if verdict.get("confidence") and verdict["kind"] != "unknown":
             inferred = f"{inferred} · {verdict['confidence']}"
-        table.add_row(entry["did"], entry["status"] or "",
-                      entry.get("hex") or "", inferred)
-    console.print(table)
+        rows.append((entry["did"], entry["status"], entry.get("hex"), inferred))
+    _table(f"DID sweep on {result['module']} ({result['bus']}, read-only)",
+           ("DID", "Status", "Hex", "Inferred"), rows)
     console.print(f"[dim]{result['answered']} of {result['plan']['count']} DID(s) answered.[/dim]")
 
     best = (result.get("candidates") or {}).get("best") or {}
     if best:
-        summary = Table(title="Best candidates")
-        for column in ("Role", "DID", "Confidence", "Scale", "Count", "Why"):
-            summary.add_column(column)
-        for role in ("cell_voltages", "pack_voltage", "soc", "temperature"):
-            candidate = best.get(role)
-            if not candidate:
-                continue
-            summary.add_row(role, candidate["did"], candidate["confidence"],
-                            "" if candidate["scale"] is None else str(candidate["scale"]),
-                            "" if candidate["count"] is None else str(candidate["count"]),
-                            candidate["reason"])
-        console.print(summary)
+        _table("Best candidates", ("Role", "DID", "Confidence", "Scale", "Count", "Why"),
+               [(role, best[role]["did"], best[role]["confidence"], best[role]["scale"],
+                 best[role]["count"], best[role]["reason"])
+                for role in ("cell_voltages", "pack_voltage", "soc", "temperature")
+                if best.get(role)])
     else:
         console.print("[yellow]Nothing was classified — no candidate shape was found.[/yellow]")
-
-    suggestion = result.get("preset") or {}
-    for note in suggestion.get("notes", []):
-        console.print(f"[dim]note: {note}[/dim]")
+    for note in (result.get("preset") or {}).get("notes", []):
+        console.print(f"[dim]note: {escape(note)}[/dim]")
     console.print("[dim]Reads only: 10 03 then 22 <DID>; nothing was written to the bus.[/dim]")
 
 
-def _save_sweep_preset(args: argparse.Namespace, result: dict) -> str | None:
+def _save_sweep_preset(args: argparse.Namespace, path: Path, result: dict) -> str | None:
     """Write a battery preset JSON from the sweep's best candidates (or refuse)."""
     suggestion = result.get("preset") or {}
     if not suggestion.get("available") or not suggestion.get("preset"):
-        console.print("[yellow]Not saving a preset: nothing was confidently classified.[/yellow]")
+        err_console.print("[yellow]Not saving a preset: nothing was confidently classified."
+                          "[/yellow]")
         return None
-    path = os.path.expanduser(args.save_preset)
     try:
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(suggestion["preset"], handle, indent=2, sort_keys=True)
-            handle.write("\n")
+        path.write_text(json.dumps(suggestion["preset"], indent=2, sort_keys=True) + "\n",
+                        encoding="utf-8")
     except OSError as exc:
-        console.print(f"[red]Could not write {path}: {exc}[/red]")
+        err_console.print(f"[red]Could not write {escape(str(path))}: {escape(str(exc))}[/red]")
         return None
-    console.print(f"[green]wrote[/green] {path}")
-    return path
+    diag(args).print(f"[green]wrote[/green] {escape(str(path))}")
+    return str(path)
 
 
-def cmd_module_info(args: argparse.Namespace) -> None:
-    """Read a module's identification block (F186..F191) from one module or a scan."""
-    if args.end < args.start:
-        err_console.print("[red]--end must be >= --start.[/red]")
-        sys.exit(2)
-    wait = max(0.25, args.timeout_ms / 1000 + 0.15)
-    buses = ["can-c", "can-ihs"] if args.bus == "both" else [args.bus]
-    elm = open_elm(args)
-    results: list[dict] = []
-    try:
-        for bus in buses:
-            configure_bus(elm, bus, args.timeout_ms)
-            if args.module is not None:
-                request_ids = ["%03X" % args.module]
-            else:
-                request_ids = [
-                    target["request_id"]
-                    for target in _probe_ids_multi(elm, args.start, args.end, ("1003", "22F100", "22F190"), wait, receive_id=module_response_id)
-                ]
-            for rid in request_ids:
-                elm.cmd("ATSH " + rid)
-                try:
-                    elm.cmd("ATCRA %03X" % module_response_id(int(rid, 16)))
-                except (ValueError, TypeError):
-                    pass
-                expect = _enter_session(elm, rid, wait)
-                for did in _INFO_DIDS:
-                    record = _read_did(elm, did, wait, expect_header=expect)
-                    record["module"] = rid
-                    record["bus"] = bus
-                    results.append(record)
-                    if did == 0xF190 and record["status"] == "ok" and looks_like_vin(record.get("ascii")):
-                        args.discovered_vin = record["ascii"]
-                    if _store(args):
-                        _store(args).add_reading(
-                            _session(args), _vin(args), bus, rid, record["did"],
-                            record.get("name"), record.get("hex"), record.get("ascii"),
-                            record["status"], record.get("raw"), category="module-info",
-                        )
-    except (AdapterError, Elm327Error) as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        sys.exit(2)
-    finally:
-        elm.close()
+def cmd_monitor(args: argparse.Namespace) -> None:
+    """Poll UDS DIDs on one or many modules and store each sample."""
+    _check_range(args)
+    wait = read_wait(args.timeout_ms)
+    dids = list(dict.fromkeys(did for group in args.dids for did in group))
+    store = _store(args)
+    with open_elm(args) as elm:
+        if args.module is not None:
+            configure_bus(elm, args.bus, args.timeout_ms)
+            modules = ["%03X" % args.module]
+        else:
+            with _scanning(args, f"Scanning {args.bus} for modules") as (cancel, progress):
+                found = capture.discover(
+                    elm, bus=args.bus, start=args.start, end=args.end,
+                    timeout_ms=args.timeout_ms, cancel=cancel, progress=progress)
+            modules = [entry["request_id"] for entry in found["modules"]]
+            _finish(cancelled=found["cancelled"], answered=bool(modules))
+        diag(args).print(f"[dim]Monitoring {len(modules)} module(s) x {len(dids)} DID(s) every "
+                         f"{args.interval}s — Ctrl-C to stop.[/dim]")
+        try:
+            while True:
+                stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+                rows = []
+                for module in modules:
+                    # A fresh session each cycle, so it never expires.
+                    expected = capture.open_module(elm, module, wait=wait)
+                    rows += [_sample(module, read_did(elm, did, wait, expect_header=expected))
+                             for did in dids]
+                if store:
+                    store.add_samples(_session(args), _vin(args), [{
+                        "bus": args.bus, "module": row["module"], "did": row["did"],
+                        "name": row["name"], "value_num": row["num"],
+                        "value_text": row["ascii"] or row["hex"], "status": row["status"],
+                        "ts": stamp} for row in rows])
+                if args.json:
+                    print(json.dumps({"timestamp": stamp, "values": rows}), flush=True)
+                else:
+                    _table("Live UDS data", ("Module", "DID", "Name", "Hex", "ASCII"),
+                           [(r["module"], r["did"], r["name"], did_value(r), r["ascii"])
+                            for r in rows])
+                time.sleep(args.interval)
+        except KeyboardInterrupt:
+            diag(args).print("[dim]Stopped.[/dim]")
+    if store:
+        diag(args).print(f"[dim]Saved samples to {escape(str(store.db_file))}[/dim]")
 
-    if args.json:
-        jdump({"buses": buses, "modules": results})
-        return
 
-    if not results:
-        console.print("[yellow]No modules responded.[/yellow]")
-        return
-    table = Table(title="Module identification")
-    table.add_column("Bus")
-    table.add_column("Module")
-    table.add_column("Item")
-    table.add_column("Hex")
-    table.add_column("ASCII")
-    last = None
-    for record in results:
-        key = (record["bus"], record["module"])
-        fresh = key != last
-        last = key
-        table.add_row(
-            record["bus"] if fresh else "",
-            record["module"] if fresh else "",
-            record.get("name") or record["did"],
-            _did_value(record),
-            _did_ascii(record),
-        )
-    console.print(table)
+def _sample(module: str, record: dict) -> dict:
+    value = record.get("hex")
+    return {"module": module, "did": record["did"], "name": record.get("name"),
+            "status": record["status"], "hex": value, "ascii": record.get("ascii"),
+            "num": int(value, 16) if value and len(value) <= 4 else None}
 
 
 # --------------------------------------------------------------------------- #
-# full capture + local history
+# full capture and dump
 # --------------------------------------------------------------------------- #
+def _snapshot(args: argparse.Namespace, elm, cancel, progress, assumed_vin=None) -> dict:
+    snapshot = capture.capture_snapshot(
+        elm, bus=args.bus, start=args.start, end=args.end, timeout_ms=args.timeout_ms,
+        vin=args.vin, assumed_vin=assumed_vin, allow_vin_mismatch=args.allow_vin_mismatch,
+        store=_store(args), session_id=_session(args), cancel=cancel, progress=progress)
+    args.discovered_vin = snapshot["vin"]
+    args.discovered_powertrain = snapshot["powertrain"]
+    return snapshot
+
+
 def cmd_capture(args: argparse.Namespace) -> None:
     """Full snapshot: discover modules, read DTCs and the ID block, persist it all."""
-    if args.end < args.start:
-        err_console.print("[red]--end must be >= --start.[/red]")
-        sys.exit(2)
-    wait = max(0.25, args.timeout_ms / 1000 + 0.15)
-    buses = ["can-c", "can-ihs"] if args.bus == "both" else [args.bus]
-    elm = open_elm(args)
-    store = _store(args)
-    session = _session(args)
-    vin = normalize_vin(getattr(args, "vin", None))  # an explicit --vin wins
-    snapshot: dict = {"vin": None, "buses": buses, "modules": [], "dtcs": [], "readings": []}
-    try:
-        for bus in buses:
-            diag(args).print(f"[dim]Capturing {bus} (STP {_BUS_PROTOCOL[bus]})…[/dim]")
-            configure_bus(elm, bus, args.timeout_ms)
-            for target in _probe_ids_multi(elm, args.start, args.end, ("1003", "22F100", "22F190"), wait, receive_id=module_response_id):
-                rid = target["request_id"]
-                elm.cmd("ATSH " + rid)
-                expect = _enter_session(elm, rid, wait)
-
-                _, dtc_uds = _parse_uds_frame(elm.cmd("1902FF", wait=wait))
-                dtcs = (
-                    _parse_dtcs(dtc_uds)
-                    if dtc_uds and _classify_dtc_response(dtc_uds) == "ok"
-                    else []
-                )
-                snapshot["dtcs"].append({"bus": bus, "request_id": rid, "dtcs": dtcs, "raw": dtc_uds})
-                if store:
-                    store.add_dtcs(session, vin, bus, rid, dtcs, dtc_uds)
-                    store.event(
-                        session, "dtc-read", rid,
-                        {"status": _classify_dtc_response(dtc_uds) if dtc_uds else "no_response",
-                         "count": len(dtcs)},
-                    )
-
-                module_vin = None
-                part = None
-                for did in _INFO_DIDS:
-                    record = _read_did(elm, did, wait, expect_header=expect)
-                    record["module"] = rid
-                    record["bus"] = bus
-                    snapshot["readings"].append(record)
-                    if did == 0xF190 and record["status"] == "ok" and looks_like_vin(record.get("ascii")):
-                        module_vin = record["ascii"]
-                        if vin is None:
-                            vin = module_vin
-                            args.discovered_vin = vin  # record even if we stop early
-                            if store:
-                                store.upsert_vehicle(vin)
-                                store.backfill_vin(session, vin)
-                        elif module_vin != vin:
-                            err_console.print(
-                                f"[yellow]VIN mismatch: {rid} reports {module_vin}, keeping {vin}.[/yellow]"
-                            )
-                    if did == 0xF187 and record["status"] == "ok":
-                        part = record.get("ascii") or record.get("hex")
-                    if store:
-                        store.add_reading(
-                            session, vin, bus, rid, record["did"], record.get("name"),
-                            record.get("hex"), record.get("ascii"), record["status"],
-                            record.get("raw"), category="module-info",
-                        )
-
-                module = {
-                    "request_id": rid,
-                    "response_id": target.get("response_id"),
-                    "kind": target.get("kind"),
-                    "vin": module_vin,
-                    "part_number": part,
-                }
-                snapshot["modules"].append(module)
-                if store:
-                    store.add_module(session, vin, bus, module)
-    except (AdapterError, Elm327Error) as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        sys.exit(2)
-    finally:
-        elm.close()
-
-    if vin and store:
-        store.upsert_vehicle(vin, powertrain=detect_powertrain({m["request_id"] for m in snapshot["modules"]}))
-        args.discovered_vin = vin
-    args.discovered_powertrain = detect_powertrain({m["request_id"] for m in snapshot["modules"]})
-    snapshot["vin"] = vin
-
+    _check_range(args)
+    with open_elm(args) as elm, _scanning(args, "Capturing") as (cancel, progress):
+        snapshot = _snapshot(args, elm, cancel, progress)
     if args.json:
         jdump(snapshot)
-        return
+    else:
+        totals = capture.assemble_dump(snapshot=snapshot)["totals"]
+        console.print(f"[bold]VIN:[/bold] {snapshot['vin'] or '—'}")
+        console.print(f"[bold]Modules:[/bold] {totals['modules']}  "
+                      f"[bold]DTCs:[/bold] {_count(totals['dtcs'])}  "
+                      f"[bold]Readings:[/bold] {totals['readings']}")
+        _warn_unread(totals)
+        if _store(args):
+            console.print(f"[dim]Stored to {escape(str(_store(args).db_file))}[/dim]")
+        else:
+            console.print("[dim]Not stored (logging is off).[/dim]")
+    if snapshot["vin_mismatch"] and not args.allow_vin_mismatch:
+        _refuse_vin(args, snapshot["vin_mismatch"]["reported"])
+    if snapshot["aborted"] and not snapshot["cancelled"]:
+        fail(f"Stopped part-way: {snapshot['aborted']}",
+             EXIT_INCOMPLETE if snapshot["modules"] else EXIT_FAILED)
+    _finish(cancelled=snapshot["cancelled"], answered=bool(snapshot["modules"]))
 
-    n_dtcs = sum(len(item["dtcs"]) for item in snapshot["dtcs"])
-    console.print(f"[bold]VIN:[/bold] {vin or '—'}")
-    console.print(
-        f"[bold]Modules:[/bold] {len(snapshot['modules'])}  "
-        f"[bold]DTCs:[/bold] {n_dtcs}  "
-        f"[bold]Readings:[/bold] {len(snapshot['readings'])}"
-    )
+
+def _count(total: int | None) -> str:
+    return "not read" if total is None else str(total)
+
+
+def _warn_unread(totals: dict) -> None:
+    if totals["unread_modules"]:
+        err_console.print(f"[yellow]The codes of {totals['unread_modules']} module(s) could not "
+                          "be read; they may hold some.[/yellow]")
+
+
+def _dump_dir(args: argparse.Namespace) -> Path:
+    """The folder a dump goes to, created now: a bad --out must not cost a full scan."""
+    if args.out:
+        directory = Path(args.out).expanduser()
+    else:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        parent = private_files.make_dir(private_files.make_dir(data_dir()) / "dumps")
+        directory, suffix = parent / stamp, 1
+        while directory.exists():
+            directory, suffix = parent / f"{stamp}-{suffix}", suffix + 1
+    if not directory.exists():
+        private_files.make_dir(directory)
+    if not directory.is_dir() or not os.access(directory, os.W_OK):
+        fail(f"Cannot write to {directory}.")
+    return directory
+
+
+def build_vehicle_dump(args: argparse.Namespace, cancel=None, progress=None) -> dict:
+    """Collect everything readable from the vehicle into one dict (`assemble_dump`).
+
+    Adapter failures end up in ``aborted`` with everything read so far kept.
+    """
+    generic, adapter, snapshot, reported = None, {}, {}, None
+    problems: list[str] = []
+
+    if not args.no_generic:
+        conn = None
+        try:
+            conn = connect(args)
+            info = obd_generic.connection_info(conn)
+            adapter = {"port": info["port"], "protocol": info["protocol"],
+                       "status": info["status"], "identity": info["adapter"],
+                       "voltage": obd_generic.value_text(info["voltage"])}
+            reported = info["vin"]
+            if not _vin_conflict(args, reported):
+                generic = obd_generic.read_generic(conn, DEFAULT_WATCH)
+        except (AdapterError, Elm327Error) as exc:
+            problems.append(f"generic pass failed: {exc}")
+        finally:
+            if conn is not None:
+                conn.close()
+        time.sleep(0.3)  # let the adapter settle before the UDS pass reopens it
+
+    if not (args.no_uds or _vin_conflict(args, reported) or (cancel and cancel.is_set())):
+        try:
+            with open_elm(args) as elm:
+                snapshot = _snapshot(args, elm, cancel, progress, assumed_vin=reported)
+            if snapshot["aborted"] and not snapshot["cancelled"]:
+                problems.append(f"uds pass failed: {snapshot['aborted']}")
+        except (AdapterError, Elm327Error) as exc:
+            problems.append(f"uds pass failed: {exc}")
+    if cancel and cancel.is_set():
+        problems.append("cancelled")
+
+    if snapshot.get("vin_mismatch"):
+        reported = snapshot["vin_mismatch"]["reported"]
+    conflict = _vin_conflict(args, reported)
+    vin = None if conflict else snapshot.get("vin") or normalize_vin(args.vin) or reported
+    dump = capture.assemble_dump(snapshot=snapshot, generic=generic, adapter=adapter, vin=vin,
+                                 aborted="; ".join(problems) or None)
+    dump["vin_mismatch"] = {"entered": normalize_vin(args.vin), "reported": reported} \
+        if conflict else None
+    return dump
+
+
+def cmd_dump(args: argparse.Namespace) -> None:
+    """Dump everything readable and write it as JSON, XML and/or an HTML report."""
+    _check_range(args)
+    if args.no_generic and args.no_uds:
+        fail("--no-generic and --no-uds together leave nothing to read.")
+    out_dir = _dump_dir(args)
+    with _scanning(args, "Reading the car") as (cancel, progress):
+        dump = build_vehicle_dump(args, cancel, progress)
+    cancelled = cancel.is_set()
+
+    if dump["vin_mismatch"]:
+        _drop_empty_dump(args, out_dir)
+        _refuse_vin(args, dump["vin_mismatch"]["reported"])
+    if dump["aborted"] and not dump["modules"] and dump["generic"].get("live") is None:
+        # Nothing was read at all: an empty report would only look like a clean car.
+        _drop_empty_dump(args, out_dir)
+        if cancelled:
+            fail("Interrupted before anything was read.", EXIT_INTERRUPTED)
+        fail(f"Nothing could be read, so no report was written ({dump['aborted']}).")
+
+    paths = write_dump(dump, out_dir, args.formats)
+    vehicle, totals = dump["vehicle"], dump["totals"]
+    args.discovered_vin = vehicle["vin"]
+    store = _store(args)
     if store:
-        console.print(f"[dim]Stored to {store.db_file}[/dim]")
-    elif args.no_log:
-        console.print("[dim]Not stored (--no-log).[/dim]")
+        if vehicle["vin"]:
+            store.upsert_vehicle(vehicle["vin"], **{
+                key: vehicle[key] for key in ("make", "model", "year", "profile_id",
+                                              "powertrain")})
+        store.add_generic_codes(_session(args), vehicle["vin"], dump["generic"]["dtcs"])
+
+    if args.json:
+        jdump({
+            "formats": args.formats,
+            "files": [str(path) for path in paths],
+            "totals": totals,
+            "aborted": dump["aborted"],
+        })
+    else:
+        for path in paths:
+            console.print(f"[green]wrote[/green] {escape(str(path))}")
+        console.print(f"[dim]{totals['modules']} module(s), DTCs: {_count(totals['dtcs'])}, "
+                      f"{totals['readings']} reading(s)[/dim]")
+    _warn_unread(totals)
+    if dump["aborted"]:
+        # Artifacts were written, but the scan did not finish: signal it to scripts.
+        err_console.print("[yellow]Partial dump — the scan did not finish: "
+                          f"{escape(dump['aborted'])}[/yellow]")
+        sys.exit(EXIT_INTERRUPTED if cancelled else EXIT_INCOMPLETE)
 
 
+def _drop_empty_dump(args: argparse.Namespace, directory: Path) -> None:
+    if not args.out:  # a folder the user named is left alone
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# stored history
+# --------------------------------------------------------------------------- #
 def cmd_history(args: argparse.Namespace) -> None:
     """List stored vehicles and recent sessions."""
     store = _open_store(args)
-    if not store.available:
-        err_console.print("[yellow]No local database found.[/yellow]")
-        sys.exit(1)
-    vehicles = store.vehicles()
-    sessions = store.sessions(limit=args.limit)
+    vehicles, sessions = store.vehicles(), store.sessions(limit=args.limit)
     if args.json:
         jdump({"vehicles": vehicles, "sessions": sessions})
-        store.close()
-        return
-
-    if vehicles:
-        table = Table(title="Vehicles")
-        for column in ("vin", "make", "model", "year", "last_seen"):
-            table.add_column(column)
-        for vehicle in vehicles:
-            table.add_row(
-                vehicle.get("vin") or "", vehicle.get("make") or "", vehicle.get("model") or "",
-                str(vehicle.get("year") or ""), vehicle.get("last_seen") or "",
-            )
-        console.print(table)
-
-    table = Table(title="Recent sessions")
-    for column in ("id", "started_at", "command", "status", "vin"):
-        table.add_column(column)
-    for session in sessions:
-        table.add_row(
-            str(session.get("id")), session.get("started_at") or "",
-            session.get("command") or "", session.get("status") or "", session.get("vin") or "",
-        )
-    console.print(table)
-    console.print(f"[dim]Database: {store.db_file}[/dim]")
+    else:
+        columns = ("vin", "make", "model", "year", "last_seen")
+        if vehicles:
+            _table("Vehicles", columns, [[row.get(c) for c in columns] for row in vehicles])
+        columns = ("id", "started_at", "command", "status", "vin")
+        _table("Recent sessions", columns, [[row.get(c) for c in columns] for row in sessions])
+        console.print(f"[dim]Database: {escape(str(store.db_file))}[/dim]")
     store.close()
 
 
 def cmd_show(args: argparse.Namespace) -> None:
     """Show everything stored for a VIN."""
     store = _open_store(args)
+    known = store.vehicle(args.vin)
     summary = store.vehicle_summary(args.vin)
+    store.close()
+    if not known and not any(summary[key] for key in ("dtcs", "modules", "readings", "samples")):
+        err_console.print(f"[yellow]No records for {args.vin}. `pacifica-obd vehicles` lists the "
+                          "stored ones.[/yellow]")
+        sys.exit(EXIT_NOTHING)
     if args.json:
         jdump(summary)
-        store.close()
         return
 
     console.print(f"[bold]VIN:[/bold] {summary['vin']}")
-    console.print(f"[dim]{len(summary['modules'])} module rows · {len(summary['dtcs'])} DTC rows · {len(summary['readings'])} readings[/dim]")
-
-    table = Table(title="Stored DTCs")
-    for column in ("ts", "module", "code", "failure_type", "status", "flags"):
-        table.add_column(column)
-    for row in summary["dtcs"]:
-        table.add_row(
-            row.get("ts") or "", row.get("module") or "", row.get("code") or "",
-            row.get("failure_type") or "", row.get("status") or "", row.get("flags") or "",
-        )
-    console.print(table)
-
-    table = Table(title="Stored readings")
-    for column in ("ts", "module", "did", "name", "ascii", "hex", "status"):
-        table.add_column(column)
-    for row in summary["readings"]:
-        table.add_row(
-            row.get("ts") or "", row.get("module") or "", row.get("did") or "",
-            row.get("name") or "", row.get("value_ascii") or "", row.get("value_hex") or "",
-            row.get("status") or "",
-        )
-    console.print(table)
-    store.close()
-
-
-def cmd_tui(args: argparse.Namespace) -> None:
-    """Launch the interactive Textual UI."""
-    try:
-        from pacifica_obd.tui import run
-    except ImportError as exc:  # pragma: no cover - depends on optional build
-        err_console.print(f"[red]Interactive UI not available: {exc}[/red]")
-        sys.exit(1)
-    run()
-
-
-def cmd_web(args: argparse.Namespace) -> None:
-    """Launch the local web UI (read-only in this build).
-
-    The web stack is an optional extra: the import is deliberately lazy and the
-    call is wrapped, so this module (and the CLI/TUI) keeps working when FastAPI
-    is not installed and the user gets a one-line install hint instead of a
-    traceback.
-    """
-    try:
-        from pacifica_obd.web.__main__ import run_server
-
-        run_server(
-            host=args.host,
-            port=args.port,
-            token=args.token,
-            read_only=not getattr(args, "allow_writes", False),
-            demo=args.demo,
-            open_browser=args.open,
-            allow_remote=args.allow_remote,
-        )
-    except ImportError as exc:  # pragma: no cover - depends on the optional extra
-        err_console.print(f"[red]Web UI not available: {exc}[/red]")
-        err_console.print(
-            "Install the web extra, then re-run:\n"
-            "  [bold]uv sync --extra web[/bold]\n"
-            "  [bold]uv run --extra web pacifica-obd web[/bold]"
-        )
-        sys.exit(1)
+    console.print(f"[dim]{len(summary['modules'])} module rows · {len(summary['dtcs'])} DTC rows"
+                  f" · {len(summary['readings'])} readings[/dim]")
+    for title, key, columns in (
+        ("Stored DTCs", "dtcs",
+         ("ts", "module", "code", "failure_type", "state", "status", "flags")),
+        ("Stored readings", "readings",
+         ("ts", "module", "did", "name", "value_ascii", "value_hex", "status")),
+    ):
+        _table(title, [column.removeprefix("value_") for column in columns],
+               [[row.get(column) for column in columns] for row in summary[key]])
 
 
 def cmd_vehicles(args: argparse.Namespace) -> None:
     """List vehicles we have records for."""
     store = _open_store(args)
-    if not store.available:
-        err_console.print("[yellow]No local database found.[/yellow]")
-        sys.exit(1)
     vehicles = store.vehicles()
+    store.close()
     if args.json:
         jdump({"vehicles": vehicles})
-        store.close()
-        return
-    if not vehicles:
+    elif not vehicles:
         console.print("[yellow]No vehicles recorded yet.[/yellow]")
-        store.close()
-        return
-    columns = ("vin", "make", "model", "year", "profile_id", "powertrain", "last_seen")
-    table = Table(title="Vehicles")
-    for column in columns:
-        table.add_column(column)
-    for vehicle in vehicles:
-        table.add_row(*(str(vehicle.get(column) or "") for column in columns))
-    console.print(table)
-    console.print(f"[dim]Database: {store.db_file}[/dim]")
-    store.close()
-
-
-def cmd_monitor(args: argparse.Namespace) -> None:
-    """Poll UDS DIDs on one or many modules and store each sample."""
-    if args.end < args.start:
-        err_console.print("[red]--end must be >= --start.[/red]")
-        sys.exit(2)
-    wait = max(0.25, args.timeout_ms / 1000 + 0.15)
-    dids = list(dict.fromkeys(did for group in args.dids for did in group))
-    store = _store(args)
-    session = _session(args)
-    elm = open_elm(args)
-    try:
-        configure_bus(elm, args.bus, args.timeout_ms)
-        if args.module is not None:
-            modules = ["%03X" % args.module]
-        else:
-            modules = [t["request_id"] for t in _probe_ids_multi(elm, args.start, args.end, ("1003", "22F100", "22F190"), wait, receive_id=module_response_id)]
-        if not modules:
-            err_console.print("[yellow]No modules responded.[/yellow]")
-            sys.exit(1)
-        diag(args).print(
-            f"[dim]Monitoring {len(modules)} module(s) x {len(dids)} DID(s) every {args.interval}s — Ctrl-C to stop.[/dim]"
-        )
-        expects = {}
-        for rid in modules:
-            elm.cmd("ATSH " + rid)
-            expects[rid] = _enter_session(elm, rid, wait)
-        while True:
-            stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-            rows = []
-            for rid in modules:
-                # re-enter the extended session each cycle so it never expires
-                elm.cmd("ATSH " + rid)
-                expects[rid] = _enter_session(elm, rid, wait)
-                for did in dids:
-                    record = _read_did(elm, did, wait, expect_header=expects.get(rid))
-                    value = record.get("hex")
-                    number = None
-                    if value and len(value) <= 4:
-                        try:
-                            number = int(value, 16)
-                        except ValueError:
-                            number = None
-                    rows.append(
-                        {
-                            "module": rid, "did": record["did"], "name": record.get("name"),
-                            "status": record["status"], "hex": value,
-                            "ascii": record.get("ascii"), "num": number,
-                        }
-                    )
-                    if store:
-                        store.add_sample(
-                            session, _vin(args), args.bus, rid, record["did"], record.get("name"),
-                            number, record.get("ascii") or value, None, record["status"], record.get("raw"),
-                        )
-            if args.json:
-                print(json.dumps({"timestamp": stamp, "values": rows}, default=to_jsonable), flush=True)
-            else:
-                table = Table(title="Live UDS data")
-                for column in ("Module", "DID", "Name", "Hex", "ASCII"):
-                    table.add_column(column)
-                for row in rows:
-                    shown = row["hex"] or (row["status"] if row["status"] != "ok" else "")
-                    table.add_row(row["module"], row["did"], row["name"] or "", shown, row["ascii"] or "")
-                console.print(table)
-            time.sleep(args.interval)
-    except KeyboardInterrupt:
-        diag(args).print("[dim]Stopped.[/dim]")
-    except (AdapterError, Elm327Error) as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        sys.exit(2)
-    finally:
-        elm.close()
-    if store:
-        diag(args).print(f"[dim]Saved samples to {store.db_file}[/dim]")
-
-
-# --------------------------------------------------------------------------- #
-# module map + guarded write/configure (UDS 0x27 / 0x2E / 0x31)
-# --------------------------------------------------------------------------- #
-_WRITE_WARNING = (
-    "[bold red]WRITE OPERATION[/bold red] — this can change module configuration "
-    "and is not reversible by this tool. The Security Gateway (SGW) on 2018+ "
-    "vehicles will usually block it without a bypass. You accept the risk."
-)
+    else:
+        columns = ("vin", "make", "model", "year", "profile_id", "powertrain", "last_seen")
+        _table("Vehicles", columns, [[row.get(c) for c in columns] for row in vehicles])
+        console.print(f"[dim]Database: {escape(str(store.db_file))}[/dim]")
 
 
 def cmd_module_map(args: argparse.Namespace) -> None:
     """Show known module addresses (bundled dataset + optional external ECU DB)."""
-    from pacifica_obd import pacifica_data
-
     def _id3(value) -> str:
         if value is None:
             return ""
@@ -1633,7 +1321,7 @@ def cmd_module_map(args: argparse.Namespace) -> None:
     for rows in data["bundled"].values():
         rows.sort(key=lambda item: (item["request"], str(item["module"])))
 
-    db = EcuDatabase(path=getattr(args, "ecu_db", None))
+    db = EcuDatabase(path=args.ecu_db)
     try:
         if db.available:
             data["external"] = {
@@ -1641,10 +1329,13 @@ def cmd_module_map(args: argparse.Namespace) -> None:
                 "modules": [
                     {"ecu": row["ecu"], "name": row["name"], "bus": row["bus"],
                      "request": _id3(None if row["request"] is None else "%03X" % row["request"]),
-                     "response": _id3(None if row["response"] is None else "%03X" % row["response"])}
+                     "response": _id3(None if row["response"] is None
+                                      else "%03X" % row["response"])}
                     for row in db.pn_modules()
                 ],
             }
+        elif args.ecu_db:
+            fail(f"Not a readable ECU database: {args.ecu_db}")
     finally:
         db.close()
 
@@ -1654,196 +1345,293 @@ def cmd_module_map(args: argparse.Namespace) -> None:
 
     total = sum(len(rows) for rows in data["bundled"].values())
     console.print(f"[dim]Bundled dataset: {total} module(s)[/dim]")
+    columns = ("module", "request", "response", "powertrain")
     for bus, rows in sorted(data["bundled"].items()):
-        table = Table(title=f"Modules on {bus} ({len(rows)})")
-        for column in ("Module", "Request", "Response", "Powertrain"):
-            table.add_column(column)
-        for row in rows:
-            table.add_row(row["module"] or "", row["request"], row["response"],
-                          row["powertrain"] or "")
-        console.print(table)
-
+        _table(f"Modules on {bus} ({len(rows)})", [c.capitalize() for c in columns],
+               [[row[c] for c in columns] for row in rows])
     if data["external"]:
-        table = Table(title=f"External ECU database — {data['external']['path']}")
-        for column in ("ECU", "Name", "Bus", "Request", "Response"):
-            table.add_column(column)
-        for row in data["external"]["modules"]:
-            table.add_row(row["ecu"] or "", row["name"] or "", row["bus"] or "",
-                          row["request"], row["response"])
-        console.print(table)
+        columns = ("ecu", "name", "bus", "request", "response")
+        _table(f"External ECU database — {data['external']['path']}",
+               ("ECU", "Name", "Bus", "Request", "Response"),
+               [[row[c] for c in columns] for row in data["external"]["modules"]])
 
 
-def _require_confirm(args: argparse.Namespace, action: str) -> None:
-    if not getattr(args, "confirm", False):
-        err_console.print(f"[red]Refusing to {action} without --confirm.[/red]")
-        sys.exit(2)
+# --------------------------------------------------------------------------- #
+# interactive front ends
+# --------------------------------------------------------------------------- #
+def cmd_tui(args: argparse.Namespace) -> None:
+    """Launch the interactive Textual UI."""
+    try:
+        from pacifica_obd.tui import run
+    except ImportError as exc:  # pragma: no cover - depends on optional build
+        fail(f"Interactive UI not available: {exc}", EXIT_NOTHING)
+    run(port=args.port, no_log=args.no_log, db=args.db)
 
 
-def _addr_and_session(elm, args, wait: float, require: bool = True) -> tuple[str, str | None]:
-    """Configure the bus, address the module, and (best effort) enter a session.
+def cmd_web(args: argparse.Namespace) -> None:
+    """Launch the local web UI (read-only unless --allow-writes).
 
-    Reads pass ``require=False``: many modules reject ``10 03`` but answer reads
-    fine, and flow control to the responder is set so multi-frame replies (e.g.
-    the 20-byte VIN) complete. Writes keep ``require=True`` and refuse unless the
-    ECU confirmed an extended session (5003), so a write cannot land on whatever
-    ECU happened to be addressed before.
+    The web stack is an optional extra: the import is deliberately lazy and the
+    call is wrapped, so this module (and the CLI/TUI) keeps working when FastAPI
+    is not installed and the user gets a one-line install hint instead of a
+    traceback.
     """
-    configure_bus(elm, args.bus, args.timeout_ms)
-    rid = "%03X" % args.module
-    must_ok(elm, "ATSH " + rid)
-    header, uds = _parse_uds_frame(elm.cmd("1003", wait=wait))
-    if header and uds.startswith("5003"):
-        configure_flow_control(elm, header)
-        return rid, header
-    if require:
-        raise AdapterError(f"module {rid} did not enter an extended session; refusing")
-    configure_flow_control(elm, rid)  # unknown responder; best-effort
-    return rid, None
+    try:
+        from pacifica_obd.web.__main__ import run_server
+
+        run_server(
+            host=args.host,
+            port=args.web_port,
+            token=args.token,
+            read_only=not args.allow_writes,
+            demo=args.demo,
+            open_browser=args.open,
+            allow_remote=args.allow_remote,
+            no_log=args.no_log,
+            db=args.db,
+            serial_port=args.port,
+        )
+    except ImportError as exc:  # pragma: no cover - depends on the optional extra
+        err_console.print(f"[red]Web UI not available: {escape(str(exc))}[/red]")
+        err_console.print(
+            "Install the web extra, then re-run:\n"
+            "  [bold]uv sync --extra web[/bold]\n"
+            "  [bold]uv run --extra web pacifica-obd web[/bold]"
+        )
+        sys.exit(EXIT_NOTHING)
+    except SystemExit as exc:
+        if isinstance(exc.code, str):  # a refused combination of options
+            fail(exc.code)
+        raise
+
+
+# --------------------------------------------------------------------------- #
+# unlock, write and routine (UDS 0x27 / 0x2E / 0x31)
+# --------------------------------------------------------------------------- #
+_WRITE_WARNING = (
+    "[bold red]WRITE OPERATION[/bold red] — this can change module configuration "
+    "and is not reversible by this tool. The Security Gateway (SGW) on 2018+ "
+    "vehicles will usually block it without a bypass. You accept the risk."
+)
+
+#: What a state-changing request's status means, for someone deciding what to do next.
+_OUTCOME_TEXT = {
+    "ok": "The module accepted it.",
+    "no_response": "The module did not answer, so the outcome is unknown. Read it back before "
+                   "trying again.",
+    "not_sent": "The adapter rejected the command; nothing was sent to the car.",
+    "wrong_responder": "A different module answered, so the outcome is unknown.",
+    "unexpected": "The reply was not a confirmation, so the outcome is unknown.",
+    "malformed": "The module's reply had no seed in it.",
+    "key_error": "The key could not be computed; no key was sent.",
+    "key_overflow": "The computed key has the wrong size; no key was sent.",
+    "no_key_provider": "The provider gave no key for this seed; no key was sent.",
+}
+#: Refusals (NRC) after which another try makes things worse, or cannot help.
+_NRC_ADVICE = {
+    "33": "Add --unlock to unlock it first. On 2018 and newer cars the Security Gateway may "
+          "be what refused.",
+    "35": "Do not try more keys: too many wrong ones lock the module.",
+    "36": "Stop here. Leave the ignition on for some minutes before any new attempt.",
+    "37": "Stop here. Leave the ignition on for some minutes before any new attempt.",
+}
+
+
+def _outcome(result: dict) -> str:
+    """One line on what happened to a write, routine, seed request or key."""
+    if result.get("nrc") and result["status"] != "pending":
+        text = f"The module refused: {result['nrc_text']} (code {result['nrc']})."
+        return f"{text} {_NRC_ADVICE.get(result['nrc'], '')}".strip()
+    return result.get("reason") or _OUTCOME_TEXT.get(result["status"], result["status"])
 
 
 def _builtin_key_provider(args: argparse.Namespace):
-    """Resolve the built-in PowerNet provider for ``args.module``.
-
-    Returns ``(provider_or_None, info_or_None, ecu_or_None)``. ``provider`` is
-    None when the shipped selector cannot safely pick a single algorithm; the
-    caller reports ``info`` (whose candidate list explains the refusal) and must
-    never send a key in that case.
-    """
-    from pacifica_obd import fca_keys, pacifica_data
-
-    ecu = getattr(args, "ecu", None)
-    module_row = None
-    if args.module is not None:
-        for row in pacifica_data.modules():
-            req = row.get("request")
-            if req is None:
-                continue
-            try:
-                if int(str(req), 16) == args.module:
-                    module_row = row
-                    break
-            except ValueError:
-                continue
-    if ecu is None and module_row is not None:
-        ecu = module_row.get("ecu")
-    if ecu is None:
-        return None, None, None
-
-    device_id = getattr(args, "device_id", None)
-    if device_id is None and module_row is not None:
-        ids = module_row.get("device_ids") or []
-        if len(ids) == 1:  # only auto-resolve when the dataset pins one device
-            device_id = int(ids[0])
-    kwargs = dict(device_id=device_id, variant_id=getattr(args, "variant", None),
-                  supplier=getattr(args, "supplier", None))
-    info = fca_keys.explain(ecu, args.level, **kwargs)
-    if info["status"] != "resolved":
-        return None, info, ecu
-    return fca_keys.provider_for(ecu, args.level, **kwargs), info, ecu
+    """The built-in key algorithm for --module/--ecu: ``(provider or None, info)``."""
+    return fca_keys.resolve_builtin(
+        "%03X" % args.module, args.level, ecu=args.ecu, device_id=args.device_id,
+        variant_id=args.variant, supplier=args.supplier)
 
 
-def _print_builtin_info(info) -> None:
+def _key_provider(args: argparse.Namespace):
+    """``(provider or None, selector info or None)``; --provider wins."""
+    if not args.provider:
+        return _builtin_key_provider(args)
+    try:
+        return load_provider(args.provider), None
+    except SeedKeyError as exc:
+        fail(str(exc))
+
+
+def _print_builtin_info(info: dict, out=console) -> None:
     """Print the built-in selector's choice, or why it refused."""
-    if info is None:
-        console.print("[dim]No built-in algorithm: module is not in the dataset.[/dim]")
-        return
     if info["status"] == "resolved":
         ids = ", ".join(f"{k}={v}" for k, v in info["ids"].items()) or "none"
-        console.print(f"algorithm: [cyan]{info['algorithm']}[/cyan] "
-                      f"({info['module']} level 0x{info['level']:02X}; {ids})")
-        return
-    console.print(f"[yellow]built-in selector {info['status']}: {info['reason']}[/yellow]")
-    for cand in info["candidates"]:
-        sels = ", ".join(f"{s['field']}={s['value']}" for s in cand["selectors"])
-        console.print(f"  {cand['algorithm']}  ({sels})", style="dim", markup=False)
+        out.print(f"algorithm: [cyan]{info['algorithm']}[/cyan] "
+                  f"({info['module']} level 0x{info['level']:02X}; {ids})")
+    else:
+        out.print(f"[yellow]built-in selector {info['status']}: {escape(info['reason'])}[/yellow]")
+        for cand in info["candidates"]:
+            sels = ", ".join(f"{s['field']}={s['value']}" for s in cand["selectors"])
+            out.print(f"  {cand['algorithm']}  ({sels})", style="dim", markup=False)
+    if info.get("ignored_ids"):
+        ids = ", ".join(f"{k}={v}" for k, v in info["ignored_ids"].items())
+        out.print(f"[bold yellow]Not used for this choice: {escape(ids)}. If that does not "
+                  "match your module, the algorithm may be wrong.[/bold yellow]")
+
+
+def _prepare_key(args: argparse.Namespace):
+    """Everything --unlock can refuse before the adapter is opened."""
+    asks = not args.json and sys.stdin.isatty()
+    if not asks and not args.confirm:
+        fail("--unlock requires --confirm when nobody can answer a prompt (--json, or no "
+             "terminal). A wrong key can lock the module.")
+    provider, info = _key_provider(args)
+    if provider is None:
+        reason = ("Refusing --unlock: no single seed→key algorithm could be "
+                  "chosen; a wrong key can lock the module.")
+        if args.json:
+            jdump({"module": "%03X" % args.module, "level": args.level,
+                   "status": "refused", "reason": reason, "selector": info})
+        else:
+            _print_builtin_info(info, err_console)
+        fail(reason)
+    return provider, info, asks
+
+
+def _unlock(args: argparse.Namespace, keeper: SessionKeeper, prepared) -> dict:
+    """One seed, its key reviewed, then sent in the same session.
+
+    Never asks for a second seed: some modules count each request as a failed attempt.
+    """
+    provider, info, asks = prepared
+    # Held as long as the session is, so there is time to read and type.
+    leases = SecurityLeaseStore(ttl_s=HOLD_LIMIT_S)
+    target = {"bus": args.bus, "module": args.module, "level": args.level,
+              "timeout_ms": args.timeout_ms}
+    preview = prepare_unlock(keeper, leases, provider=provider, **target)
+    token = preview.pop("token")
+    if preview["status"] != "preview":
+        return preview
+    err_console.print(f"[yellow]{UNLOCK_NOTICE}[/yellow]")
+    diag(args).print(f"seed: [yellow]{preview['seed']}[/yellow]   key: "
+                     f"[yellow]{preview['key']}[/yellow]   will send: {preview['request']}")
+    if info:
+        _print_builtin_info(info, diag(args))
+    if asks:
+        with keeper.keep_alive():
+            agreed = _typed(f"Type 'send' within {HOLD_LIMIT_S:.0f} s to send this key to module "
+                            f"{preview['module']} (a wrong key can lock it): ", "send")
+        if not agreed:
+            fail("Not confirmed; no key was sent.")
+    result = confirm_unlock(keeper, leases, token, **target)
+    return {**result, "seed": preview["seed"]}
+
+
+def _with_selector(result: dict, info: dict | None) -> dict:
+    if info is not None:
+        result["selector"] = {"status": info["status"], "ignored_ids": info.get("ignored_ids")}
+        if info["status"] == "resolved":
+            result["algorithm"] = info["algorithm"]
+            result["ids"] = info["ids"]
+    return result
 
 
 def cmd_security(args: argparse.Namespace) -> None:
-    """Request a UDS security seed (0x27); optionally send a key from a provider."""
-    if args.unlock and not args.confirm:
-        err_console.print("[red]--unlock requires --confirm (a wrong key can lock the ECU).[/red]")
-        sys.exit(2)
-
-    provider = None
-    builtin_info = None
-    if args.provider:
-        try:
-            provider = load_provider(args.provider)
-        except SeedKeyError as exc:
-            err_console.print(f"[red]{exc}[/red]")
-            sys.exit(2)
-    else:
-        provider, builtin_info, _ecu = _builtin_key_provider(args)
-
+    """Read a UDS security seed (0x27); with --unlock, also send its key."""
     if args.explain:
         if args.provider:
             err_console.print("[dim]--provider overrides the built-in selector; "
                               "--explain describes only the built-in choice.[/dim]")
-        if builtin_info is not None:
-            info = builtin_info
-        else:
-            info = {"status": "unmapped", "module": getattr(args, "ecu", None),
-                    "level": args.level, "ids": {},
-                    "reason": "module not in the bundled dataset", "candidates": []}
+        _provider, info = _builtin_key_provider(args)
         if args.json:
             jdump(info)
         else:
-            _print_builtin_info(info if builtin_info is not None else None)
-            if builtin_info is None:
-                console.print("[dim]Pass --ecu NAME (e.g. IPC_PN) to inspect a "
-                              "specific module.[/dim]")
+            _print_builtin_info(info)
         return
 
-    if args.unlock and provider is None:
-        reason = ("Refusing --unlock: no single seed→key algorithm could be "
-                  "chosen; a wrong key can lock the module.")
-        if args.json:
-            jdump({"module": args.module, "level": args.level,
-                   "status": "refused", "reason": reason,
-                   "selector": builtin_info})
+    prepared = _prepare_key(args) if args.unlock else None
+    info = prepared[1] if prepared else _key_provider(args)[1]
+    with open_elm(args) as elm:
+        keeper = SessionKeeper(elm)
+        if prepared:
+            result = _unlock(args, keeper, prepared)
         else:
-            if builtin_info is not None:
-                _print_builtin_info(builtin_info)
-            err_console.print(f"[red]{reason}[/red]")
-        sys.exit(2)
-
-    seedkey = provider if args.unlock else None
-
-    wait = max(0.25, args.timeout_ms / 1000 + 0.15)
-    try:
-        with open_elm(args) as elm:
-            rid, resp = _addr_and_session(elm, args, wait)
-            result = _security_access(elm, args.level, seedkey=seedkey, wait=wait, expect_header=resp)
-    except (AdapterError, Elm327Error, ValueError) as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        sys.exit(2)
-    result["module"] = rid
-    if builtin_info is not None:
-        result["selector"] = {"status": builtin_info["status"]}
-        if builtin_info["status"] == "resolved":
-            result["algorithm"] = builtin_info["algorithm"]
-            result["ids"] = builtin_info["ids"]
+            session = keeper.open(args.bus, args.module, timeout_ms=args.timeout_ms)
+            result = security_access(keeper, args.level, wait=read_wait(args.timeout_ms),
+                                     expect_header=session.response_id)
+            result["module"] = session.request_id
+    _with_selector(result, info)
+    dry_run = not args.unlock and result["status"] == "no_key_provider"
     if args.json:
         jdump(result)
-        return
-    console.print(f"[bold]Module {rid} · 0x27 level {args.level:02X}[/bold] -> {result['status']}")
-    if result.get("seed"):
-        console.print(f"seed: [yellow]{result['seed']}[/yellow]")
-    if builtin_info is not None:
-        _print_builtin_info(builtin_info)
-    if result["unlocked"]:
-        console.print("[green]Security access granted.[/green]")
-    elif args.unlock:
-        console.print("[dim]Key was rejected by the ECU; it is not left unlocked.[/dim]")
-    elif result["status"] == "no_key_provider":
-        if builtin_info is not None and builtin_info["status"] == "resolved":
-            console.print("[dim]Dry run: seed only. Re-run with --unlock --confirm "
-                          "to send the key.[/dim]")
+    else:
+        console.print(f"[bold]Module {result['module']} · 0x27 level {args.level:02X}[/bold] -> "
+                      f"{result['status']}")
+        if result.get("seed") and not args.unlock:
+            console.print(f"seed: [yellow]{result['seed']}[/yellow]")
+        if dry_run:
+            if info:
+                _print_builtin_info(info)
+            console.print("[dim]Seed only; the module is still locked. --unlock asks for its own "
+                          "seed, shows the key and waits for you to confirm it. Some modules "
+                          "count every seed request, so do not repeat this needlessly "
+                          "(--explain needs no seed).[/dim]")
+        elif result["unlocked"]:
+            console.print("[green]Security access granted.[/green] It ends with this command: "
+                          "use --unlock on write-did or routine to change something.")
         else:
-            console.print("[dim]No seed→key provider; ECU left locked. "
-                          "Use --provider FILE or --unlock with a built-in module.[/dim]")
-    if args.unlock and not result.get("unlocked"):
-        sys.exit(3)
+            console.print(f"[red]{escape(_outcome(result))}[/red]")
+    if not result["unlocked"] and not dry_run:
+        sys.exit(EXIT_INCOMPLETE)
+
+
+def _guarded(args: argparse.Namespace, action: str, send) -> None:
+    """Run one state-changing request, unlocking first in the same session if asked.
+
+    ``send(keeper, wait, expect_header)`` performs it, once.
+    """
+    if not args.confirm:
+        fail(f"Refusing to {action} without --confirm.")
+    prepared = _prepare_key(args) if args.unlock else None
+    err_console.print(_WRITE_WARNING)
+    unlock = None
+    with open_elm(args) as elm:
+        keeper = SessionKeeper(elm)
+        if prepared:
+            unlock = _with_selector(_unlock(args, keeper, prepared), prepared[1])
+        if unlock and not unlock["unlocked"]:
+            result = {"status": "not_sent", "module": unlock["module"],
+                      "reason": f"The module was not unlocked, so nothing was changed. "
+                                f"{_outcome(unlock)}"}
+        else:
+            session = keeper.open(args.bus, args.module, timeout_ms=args.timeout_ms)
+            result = send(keeper, read_wait(args.timeout_ms), session.response_id)
+            result["module"] = session.request_id
+    if unlock:
+        result["unlock"] = unlock
+    if args.json:
+        jdump(result)
+    else:
+        console.print(f"[bold]{action[:1].upper() + action[1:]} on {result['module']}[/bold] -> "
+                      f"{result['status']}")
+        colour = "green" if result["status"] == "ok" else "red"
+        console.print(f"[{colour}]{escape(_outcome(result))}[/{colour}]")
+    if result["status"] != "ok":
+        sys.exit(EXIT_INCOMPLETE)
+
+
+def cmd_write_did(args: argparse.Namespace) -> None:
+    """Write a Data Identifier (UDS 0x2E). Guarded and experimental."""
+    if not args.data:
+        fail("--data must be non-empty, even-length hex.")
+    _guarded(args, f"write DID {args.did:04X}", lambda elm, wait, expected: write_did(
+        elm, args.did, args.data, wait=wait, expect_header=expected))
+
+
+def cmd_routine(args: argparse.Namespace) -> None:
+    """Run a UDS routine (0x31, e.g. activations/calibrations). Guarded/experimental."""
+    _guarded(args, f"run routine {args.rid:04X}", lambda elm, wait, expected: routine_control(
+        elm, args.rid, sub=args.sub, data_hex=args.data, wait=wait, expect_header=expected))
 
 
 def cmd_seedkey_brute(args: argparse.Namespace) -> None:
@@ -1853,483 +1641,298 @@ def cmd_seedkey_brute(args: argparse.Namespace) -> None:
         pairs = parse_pairs(",".join(args.pair), width=args.width)
         matches = find_secrets(algorithm, pairs, width=args.width)
     except SeedKeyError as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        sys.exit(2)
+        fail(str(exc))
 
-    data = {
-        "width": args.width,
-        "pairs": [{"seed": "%X" % seed, "key": "%X" % key} for seed, key in pairs],
-        "candidates": ["%0*X" % (args.width * 2, match) for match in matches],
-    }
+    candidates = ["%0*X" % (args.width * 2, match) for match in matches]
     if args.json:
-        jdump(data)
-        return
-    if not matches:
+        jdump({
+            "width": args.width,
+            "pairs": [{"seed": "%X" % seed, "key": "%X" % key} for seed, key in pairs],
+            "candidates": candidates,
+        })
+    elif not matches:
         console.print("[yellow]No secret consistent with those pairs.[/yellow]")
     elif len(matches) > 1:
         console.print("[yellow]Ambiguous: multiple secrets fit; supply more pairs.[/yellow]")
     else:
-        console.print(f"[green]Recovered {args.width}-byte secret:[/green] {data['candidates'][0]}")
-
-
-def cmd_write_did(args: argparse.Namespace) -> None:
-    """Write a Data Identifier (UDS 0x2E). Guarded and experimental."""
-    _require_confirm(args, "write a DID")
-    data = args.data.upper()
-    if not data or len(data) % 2 or not re.fullmatch(r"[0-9A-Fa-f]+", data):
-        err_console.print("[red]--data must be non-empty, even-length hex.[/red]")
-        sys.exit(2)
-    wait = max(0.25, args.timeout_ms / 1000 + 0.15)
-    err_console.print(_WRITE_WARNING)
-    try:
-        with open_elm(args) as elm:
-            rid, resp = _addr_and_session(elm, args, wait)
-            result = _write_did(elm, args.did, data, wait=wait, expect_header=resp)
-    except (AdapterError, Elm327Error, ValueError) as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        sys.exit(2)
-    result["module"] = rid
-    if args.json:
-        jdump(result)
-    else:
-        console.print(f"[bold]Write DID {result['did']} on {rid}[/bold] -> {result['status']}")
-
-
-def cmd_routine(args: argparse.Namespace) -> None:
-    """Run a UDS routine (0x31, e.g. activations/calibrations). Guarded/experimental."""
-    _require_confirm(args, "run a routine")
-    data = (args.data or "").upper()
-    if data and (len(data) % 2 or not re.fullmatch(r"[0-9A-Fa-f]+", data)):
-        err_console.print("[red]--data must be even-length hex.[/red]")
-        sys.exit(2)
-    wait = max(0.25, args.timeout_ms / 1000 + 0.15)
-    err_console.print(_WRITE_WARNING)
-    try:
-        with open_elm(args) as elm:
-            rid, resp = _addr_and_session(elm, args, wait)
-            result = _routine_control(elm, args.rid, sub=args.sub, data_hex=data,
-                                      wait=wait, expect_header=resp)
-    except (AdapterError, Elm327Error, ValueError) as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        sys.exit(2)
-    result["module"] = rid
-    if args.json:
-        jdump(result)
-    else:
-        console.print(f"[bold]Routine {result['rid']} sub {args.sub} on {rid}[/bold] -> {result['status']}")
-
-
-# --------------------------------------------------------------------------- #
-# full vehicle dump (multi-format)
-# --------------------------------------------------------------------------- #
-def _tool_version() -> str:
-    try:
-        from importlib.metadata import version
-
-        return version("pacifica-obd")
-    except Exception:  # noqa: BLE001
-        return "0.1.0"
-
-
-def _obd_value(conn, command):
-    response = conn.query(command)
-    return None if response.is_null() else response.value
-
-
-def _default_dump_dir() -> Path:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    return data_dir() / "dumps" / stamp
-
-
-def build_vehicle_dump(args: argparse.Namespace) -> dict:
-    """Collect everything readable from the vehicle into one dict."""
-    dump: dict = {
-        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "tool": {"name": "pacifica-obd", "version": _tool_version()},
-        "adapter": {},
-        "vehicle": {},
-        "generic": {},
-        "modules": [],
-        "readings": [],
-        "totals": {},
-        "aborted": None,
-    }
-    vin = normalize_vin(getattr(args, "vin", None))
-
-    if not args.no_generic:
-        conn = None
-        try:
-            conn = connect(args, exit_on_error=False)
-            dump["generic"] = {
-                "dtcs": {"stored": [], "pending": [], "permanent": []},
-                "readiness": {},
-                "live": {},
-                "supported_pids": 0,
-            }
-            voltage = _obd_value(conn, obd.commands.ELM_VOLTAGE)
-            dump["adapter"] = {
-                "port": conn.port_name(),
-                "protocol": conn.protocol_name(),
-                "status": str(conn.status()),
-                "identity": _obd_value(conn, obd.commands.ELM_VERSION),
-                "voltage": None if voltage is None else str(voltage),
-            }
-            gvin = _obd_value(conn, obd.commands.VIN)
-            if isinstance(gvin, str) and looks_like_vin(gvin):
-                vin = vin or gvin
-
-            stored = _codes(conn, obd.commands.GET_DTC)
-            pending = (
-                _codes(conn, obd.commands.GET_CURRENT_DTC)
-                if hasattr(obd.commands, "GET_CURRENT_DTC") else []
-            )
-            permanent = (
-                _codes(conn, obd.commands.GET_PERMANENT_DTC)
-                if hasattr(obd.commands, "GET_PERMANENT_DTC") else []
-            )
-            dump["generic"]["dtcs"].update(
-                {"stored": stored, "pending": pending, "permanent": permanent}
-            )
-
-            readiness: dict = {}
-            status = conn.query(obd.commands.STATUS)
-            if not status.is_null():
-                st = status.value
-                available = [
-                    (name, value) for name, value in st.__dict__.items()
-                    if hasattr(value, "available") and hasattr(value, "complete") and value.available
-                ]
-                readiness = {
-                    "ignition_type": st.ignition_type,
-                    "mil": bool(st.MIL),
-                    "dtc_count": st.DTC_count,
-                    "ready": (not st.MIL) and st.DTC_count == 0
-                    and not [n for n, v in available if not v.complete],
-                    "monitors": [{"name": n, "complete": bool(v.complete)} for n, v in available],
-                }
-                dump["generic"]["readiness"] = readiness
-
-            live = {}
-            for name in DEFAULT_WATCH:
-                command = getattr(obd.commands, name, None)
-                if command is not None:
-                    live[name] = _obd_value(conn, command)
-
-            dump["generic"]["live"] = {
-                k: (None if v is None else str(v)) for k, v in live.items()
-            }
-            dump["generic"]["supported_pids"] = len(
-                [c for c in conn.supported_commands if is_read_only_command(c)]
-            )
-            dump["generic"] = {
-                "dtcs": {"stored": stored, "pending": pending, "permanent": permanent},
-                "readiness": readiness,
-                "live": {k: (None if v is None else str(v)) for k, v in live.items()},
-                "supported_pids": len(
-                    [c for c in conn.supported_commands if is_read_only_command(c)]
-                ),
-            }
-        except (AdapterError, Elm327Error) as exc:
-            dump["aborted"] = f"generic pass failed: {exc}"
-        finally:
-            if conn is not None:
-                conn.close()
-        time.sleep(0.3)  # let the adapter settle before the UDS pass reopens it
-
-    if not args.no_uds:
-        buses = ["can-c", "can-ihs"] if args.bus == "both" else [args.bus]
-        wait = max(0.25, args.timeout_ms / 1000 + 0.15)
-        elm = None
-        try:
-            elm = open_elm(args, exit_on_error=False)
-            for bus in buses:
-                diag(args).print(f"[dim]Dumping {bus} (STP {_BUS_PROTOCOL[bus]})…[/dim]")
-                configure_bus(elm, bus, args.timeout_ms)
-                for target in _probe_ids_multi(elm, args.start, args.end, ("1003", "22F100", "22F190"), wait, receive_id=module_response_id):
-                    rid = target["request_id"]
-                    module_record = {
-                        "bus": bus, "request_id": rid, "response_id": target.get("response_id"),
-                        "kind": target.get("kind"), "dtcs": [], "identification": {},
-                    }
-                    # Record the module before reading it so a mid-module failure
-                    # still keeps whatever was collected.
-                    dump["modules"].append(module_record)
-                    elm.cmd("ATSH " + rid)
-                    expect = _enter_session(elm, rid, wait)
-                    _, dtc_uds = _parse_uds_frame(elm.cmd("1902FF", wait=wait), prefer_header=expect)
-                    dtcs = (
-                        _enrich_dtcs(_parse_dtcs(dtc_uds))
-                        if dtc_uds and _classify_dtc_response(dtc_uds) == "ok" else []
-                    )
-                    module_record["dtcs"] = dtcs
-                    identification = module_record["identification"]
-                    for did in _INFO_DIDS:
-                        record = _read_did(elm, did, wait, expect_header=expect)
-                        identification[record["did"]] = {
-                            "name": record.get("name"), "hex": record.get("hex"),
-                            "ascii": record.get("ascii"), "status": record["status"],
-                        }
-                        dump["readings"].append(
-                            {"bus": bus, "module": rid, "did": record["did"], "name": record.get("name"),
-                             "hex": record.get("hex"), "ascii": record.get("ascii"), "status": record["status"]}
-                        )
-                        if did == 0xF190 and record["status"] == "ok" and looks_like_vin(record.get("ascii")):
-                            vin = vin or record["ascii"]
-        except (AdapterError, Elm327Error) as exc:
-            dump["aborted"] = f"uds pass failed: {exc}"
-        finally:
-            if elm is not None:
-                elm.close()
-
-    year = year_from_vin(vin)
-    profile = resolve_profile(year=year) if vin else None
-    dump["vehicle"] = {
-        "vin": vin, "year": year,
-        "make": profile.make if profile else None,
-        "model": profile.model if profile else None,
-        "profile_id": profile.id if profile else None,
-        "powertrain": (None if not profile or profile.powertrain == "any" else profile.powertrain),
-    }
-    generic_dtcs = dump["generic"].get("dtcs", {})
-    dtc_total = sum(len(v) for v in generic_dtcs.values()) + sum(
-        len(m["dtcs"]) for m in dump["modules"]
-    )
-    dump["totals"] = {
-        "modules": len(dump["modules"]),
-        "dtcs": dtc_total,
-        "readings": len(dump["readings"]),
-    }
-    return dump
-
-
-def cmd_dump(args: argparse.Namespace) -> None:
-    """Dump everything readable and write it as JSON, XML and/or an HTML report."""
-    if args.end < args.start:
-        err_console.print("[red]--end must be >= --start.[/red]")
-        sys.exit(2)
-    formats = [f.strip().lower() for f in args.formats.split(",") if f.strip()]
-    try:
-        dump = build_vehicle_dump(args)
-    except (AdapterError, Elm327Error) as exc:  # last-resort guard
-        err_console.print(f"[red]Adapter error during the dump: {exc}[/red]")
-        dump = {
-            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "tool": {"name": "pacifica-obd", "version": _tool_version()},
-            "adapter": {}, "vehicle": {}, "generic": {}, "modules": [], "readings": [],
-            "totals": {"modules": 0, "dtcs": 0, "readings": 0}, "aborted": str(exc),
-        }
-    if dump.get("aborted"):
-        err_console.print(
-            f"[yellow]Partial dump — the adapter stopped mid-run: {dump['aborted']}[/yellow]"
-        )
-
-    if args.out:
-        out_dir = os.path.expanduser(args.out)
-    else:
-        out_dir = _default_dump_dir()
-        suffix = 1
-        while out_dir.exists():
-            out_dir = out_dir.with_name(out_dir.name + "-%d" % suffix)
-            suffix += 1
-    try:
-        paths = write_dump(dump, out_dir, formats)
-    except ValueError as exc:
-        err_console.print(f"[red]{exc}[/red]")
-        sys.exit(2)
-
-    store = _store(args)
-    session = _session(args)
-    vehicle = dump["vehicle"]
-    if store:
-        vin = vehicle.get("vin")
-        if vin:
-            store.upsert_vehicle(
-                vin, make=vehicle.get("make"), model=vehicle.get("model"),
-                year=vehicle.get("year"), profile_id=vehicle.get("profile_id"),
-                powertrain=vehicle.get("powertrain"),
-            )
-            args.discovered_vin = vin
-        for module in dump["modules"]:
-            store.add_dtcs(session, vin, module["bus"], module["request_id"], module["dtcs"], None)
-            for did, value in module["identification"].items():
-                store.add_reading(session, vin, module["bus"], module["request_id"], did,
-                                  value.get("name"), value.get("hex"), value.get("ascii"),
-                                  value.get("status"), None, category="module-info")
-        for code in dump["generic"].get("dtcs", {}).get("stored", []):
-            store.add_dtcs(session, vin, "obd", "PCM", [code], None)
-
-    if args.json:
-        jdump({
-            "formats": formats,
-            "files": [str(path) for path in paths],
-            "totals": dump["totals"],
-            "aborted": dump.get("aborted"),
-        })
-        if dump.get("aborted"):
-            sys.exit(3)
-        return
-    for path in paths:
-        console.print(f"[green]wrote[/green] {path}")
-    console.print(
-        f"[dim]{dump['totals']['modules']} module(s), {dump['totals']['dtcs']} DTC(s), "
-        f"{dump['totals']['readings']} reading(s)[/dim]"
-    )
-    if dump.get("aborted"):
-        # Artifacts were written, but the scan did not finish: signal it to scripts.
-        sys.exit(3)
+        console.print(f"[green]Recovered {args.width}-byte secret:[/green] {candidates[0]}")
+    if len(matches) != 1:
+        sys.exit(EXIT_NOTHING if not matches else EXIT_INCOMPLETE)
 
 
 # --------------------------------------------------------------------------- #
 # argparse plumbing
 # --------------------------------------------------------------------------- #
+def _add_global_options(parser: argparse.ArgumentParser, *, repeat: bool = False,
+                        port_flag: str = "--port") -> None:
+    """The global options, accepted before and (``repeat``) after the subcommand.
+
+    The repeated ones have no default, so they cannot undo a value given earlier.
+    """
+    group = parser.add_argument_group("global options") if repeat else parser
+
+    def add(*flags, default=None, **kwargs):
+        group.add_argument(*flags, default=argparse.SUPPRESS if repeat else default, **kwargs)
+
+    add(port_flag, dest="port", metavar="PATH", help="serial device (default: auto-detect)")
+    add("--baud", type=_positive_int, metavar="N", default=DEFAULT_BAUD,
+        help="host baud (default 115200)")
+    add("--timeout", type=_positive_interval, metavar="SECONDS", default=1.0,
+        help="per-query timeout (default 1.0)")
+    add("--check-voltage", action="store_true", default=False,
+        help="verify battery voltage during init (leave off when bench-testing)")
+    add("--json", action="store_true", default=False, help="emit machine-readable JSON")
+    add("--db", metavar="PATH", help="SQLite database path (default: XDG data dir)")
+    add("--no-log", action="store_true", default=False, help="do not persist this run")
+
+
+def _add_bus(parser, *, both: bool = False, default: str = "can-c") -> None:
+    parser.add_argument(
+        "--bus", choices=["can-c", "can-ihs", *(["both"] if both else [])], default=default,
+        help="can-c = HS 500k (pins 6/14); can-ihs = MS 125k (pins 3/11); "
+             f"default {default}")
+    parser.add_argument("--timeout-ms", type=_timeout_ms, default=100, metavar="MS",
+                        help="per-request timeout (STPTO, default 100)")
+
+
+def _add_range(parser, module_help: str | None = None) -> None:
+    if module_help:
+        parser.add_argument("--module", type=_can_id, metavar="ID", help=module_help)
+    parser.add_argument("--start", type=_can_id, default=0x700, metavar="ID",
+                        help="first request ID, hex (default 700)")
+    parser.add_argument("--end", type=_can_id, default=0x7FF, metavar="ID",
+                        help="last request ID, hex (default 7FF)")
+
+
+def _add_vin(parser) -> None:
+    parser.add_argument("--vin", type=_vin_arg,
+                        help="store the results under this VIN; stops if the car reports another")
+    parser.add_argument("--allow-vin-mismatch", action="store_true",
+                        help="keep the --vin you gave even if the car reports a different one")
+
+
+def _add_key_options(parser) -> None:
+    parser.add_argument("--level", type=_level, default=1, metavar="N",
+                        help="security level, an odd number (default 1)")
+    parser.add_argument("--provider", metavar="FILE",
+                        help="Python file exposing key_for(seed, **ctx) -> int")
+    parser.add_argument("--ecu", metavar="NAME",
+                        help="ECU name for the built-in selector (default: from --module)")
+    parser.add_argument("--device-id", type=_number, metavar="N",
+                        help="ECU device id for the built-in selector")
+    parser.add_argument("--variant", type=_number, metavar="N",
+                        help="ECU variant id for the built-in selector (0x.. ok)")
+    parser.add_argument("--supplier", metavar="CODE",
+                        help="supplier/isocode for the built-in selector, e.g. 00C6")
+
+
+def _add_unlock_option(parser) -> None:
+    parser.add_argument("--unlock", action="store_true",
+                        help="unlock the module first, in the same session (experimental: not "
+                             "yet verified on a vehicle)")
+    _add_key_options(parser)
+
+
 def build_parser() -> argparse.ArgumentParser:
+    raw_text = argparse.RawDescriptionHelpFormatter
     parser = argparse.ArgumentParser(
         prog="pacifica-obd",
         description="OBD-II toolkit for the 2021 Chrysler Pacifica via a vLinker FS adapter.",
-        allow_abbrev=False,
+        epilog=EXIT_CODES, formatter_class=raw_text, allow_abbrev=False,
     )
-    parser.add_argument("--port", help="serial device (default: auto-detect)")
-    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD, help="host baud (default 115200)")
-    parser.add_argument("--timeout", type=float, default=1.0, help="per-query timeout seconds")
-    parser.add_argument(
-        "--check-voltage",
-        action="store_true",
-        help="verify battery voltage during init (leave off when bench-testing)",
-    )
-    parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
-    parser.add_argument("--db", metavar="PATH",
-                        help="SQLite database path (default: XDG data dir)")
-    parser.add_argument("--no-log", action="store_true", help="do not persist this run")
+    _add_global_options(parser)
 
-    sub = parser.add_subparsers(dest="command", required=True)
+    # allow_abbrev: `--conf` must not count as `--confirm`.
+    sub = parser.add_subparsers(
+        dest="command", required=True, metavar="COMMAND",
+        parser_class=partial(argparse.ArgumentParser, epilog=EXIT_CODES,
+                             formatter_class=raw_text, allow_abbrev=False))
 
-    sub.add_parser("ports", help="list candidate serial ports").set_defaults(func=cmd_ports)
-    sub.add_parser("info", help="adapter + vehicle info").set_defaults(func=cmd_info)
-    sub.add_parser("vin", help="read the VIN").set_defaults(func=cmd_vin)
+    def command(name: str, func, text: str) -> argparse.ArgumentParser:
+        added = sub.add_parser(name, help=text, description=text[:1].upper() + text[1:])
+        added.set_defaults(func=func)
+        return added
 
-    p_dtc = sub.add_parser("dtc", help="read (optionally clear) trouble codes")
+    command("ports", cmd_ports, "list candidate serial ports")
+    command("info", cmd_info, "adapter + vehicle info")
+    command("vin", cmd_vin, "read the VIN")
+
+    p_dtc = command("dtc", cmd_dtc, "read (optionally clear) trouble codes")
     p_dtc.add_argument("--clear", action="store_true", help="clear codes after reading")
     p_dtc.add_argument("--force", action="store_true", help="skip the confirmation prompt")
-    p_dtc.set_defaults(func=cmd_dtc)
 
-    sub.add_parser("live", help="dump current value of all supported PIDs").set_defaults(func=cmd_live)
+    command("live", cmd_live, "dump current value of all supported PIDs")
 
-    p_watch = sub.add_parser("watch", help="live-poll PIDs")
+    p_watch = command("watch", cmd_watch, "live-poll PIDs")
     p_watch.add_argument("--pids", help="comma-separated PID names (e.g. RPM,SPEED)")
-    p_watch.add_argument("--interval", type=float, default=0.5, help="seconds between polls")
+    p_watch.add_argument("--interval", type=_positive_interval, default=0.5, metavar="SECONDS",
+                         help="time between polls (default 0.5)")
     p_watch.add_argument("--csv", metavar="PATH", help="log every sample to a CSV file")
-    p_watch.set_defaults(func=cmd_watch)
 
-    sub.add_parser("readiness", help="readiness / I-M monitors (pre-emissions-test)").set_defaults(
-        func=cmd_readiness
-    )
-    sub.add_parser("freeze", help="show the freeze-frame snapshot behind a DTC").set_defaults(
-        func=cmd_freeze
-    )
-    sub.add_parser("scan", help="one-shot VIN + DTC + PID summary").set_defaults(func=cmd_scan)
+    command("readiness", cmd_readiness, "readiness / I-M monitors (pre-emissions-test)")
+    command("freeze", cmd_freeze, "show the freeze-frame snapshot behind a DTC")
+    command("scan", cmd_scan, "one-shot VIN + DTC + PID summary")
 
-    p_raw = sub.add_parser("raw", help="send raw AT/OBD/UDS commands to the adapter")
+    p_raw = command("raw", cmd_raw, "send raw AT/OBD/UDS commands to the adapter")
     p_raw.add_argument("commands", nargs="+", help="commands, e.g. ATI 22F190")
-    p_raw.add_argument("--header", help="set CAN header first (ATSH), e.g. 7E0")
-    p_raw.add_argument("--protocol", help="try protocol first (ATTP, non-saving), e.g. 6 for CAN 11/500")
+    p_raw.add_argument("--header", type=_checked(raw_guard.parse_header), metavar="ID",
+                       help="address this module first (ATSH, plus its known reply address), "
+                            "e.g. 7E0")
+    p_raw.add_argument("--protocol", type=_checked(raw_guard.parse_protocol), metavar="N",
+                       help="try protocol first (ATTP, non-saving), e.g. 6 for CAN 11/500")
     p_raw.add_argument("--headers", action="store_true", help="show response headers (ATH1)")
-    p_raw.add_argument("--no-auto-format", action="store_true", help="ATCAF0 (raw CAN, no ISO-TP)")
+    p_raw.add_argument("--no-auto-format", action="store_true",
+                       help="ATCAF0, raw CAN without ISO-TP (needs --force)")
     p_raw.add_argument("--no-flow-control", action="store_true", help="ATCFC0 (needs --force)")
-    p_raw.add_argument("--allow-long", action="store_true", help="ATAL (allow >7-byte messages)")
+    p_raw.add_argument("--allow-long", action="store_true",
+                       help="ATAL (allow >7-byte messages)")
     p_raw.add_argument("--confirm", action="store_true",
                        help="allow the guard's confirm tier (unknown/advanced commands)")
     p_raw.add_argument("--force", action="store_true",
                        help="allow the guard's deny tier (writes, clears, framing changes)")
-    p_raw.set_defaults(func=cmd_raw)
 
-    p_modules = sub.add_parser("modules", help="discover UDS modules on a CAN bus")
-    p_modules.add_argument("--bus", choices=["can-c", "can-ihs"], default="can-c",
-                           help="can-c = HS 500k (pins 6/14); can-ihs = MS 125k (pins 3/11)")
-    p_modules.add_argument("--start", type=_can_id, default=0x700, help="first request ID, hex")
-    p_modules.add_argument("--end", type=_can_id, default=0x7FF, help="last request ID, hex")
-    p_modules.add_argument("--session", type=_hex_request, default="1003",
-                           help="probe request (default 1003)")
+    p_modules = command("modules", cmd_modules, "discover UDS modules on a CAN bus")
+    _add_bus(p_modules)
+    _add_range(p_modules)
+    p_modules.add_argument("--session", type=_hex_request, default="1003", metavar="HEX",
+                           help="first probe request; reads only (default 1003)")
     p_modules.add_argument("--identify", action="store_true",
                            help="also read VIN/part number (22F190 / 22F187)")
-    p_modules.add_argument("--timeout-ms", type=_timeout_ms, default=100,
-                           help="per-request timeout in ms (STPTO, default 100)")
-    p_modules.add_argument("--confirm", action="store_true",
-                           help="required to probe with a non-read service (e.g. --session 14)")
-    p_modules.add_argument("--vin", help="attach stored data to this VIN")
-    p_modules.set_defaults(func=cmd_modules)
+    # Accepted for old scripts. It used to allow non-read probes, which are now refused.
+    p_modules.add_argument("--confirm", action="store_true", help=argparse.SUPPRESS)
+    _add_vin(p_modules)
 
-    p_dtc_all = sub.add_parser("dtc-all", help="read DTCs from every responding module (UDS 0x19)")
-    p_dtc_all.add_argument("--bus", choices=["can-c", "can-ihs", "both"], default="can-c")
-    p_dtc_all.add_argument("--start", type=_can_id, default=0x700, help="first request ID, hex")
-    p_dtc_all.add_argument("--end", type=_can_id, default=0x7FF, help="last request ID, hex")
-    p_dtc_all.add_argument("--module", type=_can_id, default=None,
-                           help="query one request ID (e.g. 7E0) instead of scanning")
-    p_dtc_all.add_argument("--timeout-ms", type=_timeout_ms, default=100,
-                           help="per-request timeout in ms (STPTO, default 100)")
-    p_dtc_all.add_argument("--vin", help="attach stored data to this VIN")
-    p_dtc_all.set_defaults(func=cmd_dtc_all)
+    p_dtc_all = command("dtc-all", cmd_dtc_all,
+                        "read DTCs from every responding module (UDS 0x19)")
+    _add_bus(p_dtc_all, both=True)
+    _add_range(p_dtc_all, "query one request ID (e.g. 7E0) instead of scanning")
+    p_dtc_all.add_argument("--all", action="store_true",
+                           help="also list codes the modules never tested")
+    _add_vin(p_dtc_all)
 
-    p_read_did = sub.add_parser("read-did", help="read Data Identifiers (UDS 0x22) from a module")
+    p_read_did = command("read-did", cmd_read_did,
+                         "read Data Identifiers (UDS 0x22) from a module")
     p_read_did.add_argument("dids", nargs="+", type=_did, help="DIDs, e.g. F190 F187")
-    p_read_did.add_argument("--module", type=_can_id, required=True, help="request ID, e.g. 7E0")
-    p_read_did.add_argument("--bus", choices=["can-c", "can-ihs"], default="can-c")
-    p_read_did.add_argument("--timeout-ms", type=_timeout_ms, default=100,
-                            help="per-request timeout in ms (STPTO, default 100)")
-    p_read_did.add_argument("--vin", help="attach stored data to this VIN")
-    p_read_did.set_defaults(func=cmd_read_did)
+    p_read_did.add_argument("--module", type=_can_id, required=True, metavar="ID",
+                            help="request ID, e.g. 7E0")
+    _add_bus(p_read_did)
+    _add_vin(p_read_did)
 
-    p_sweep = sub.add_parser("did-sweep",
-                             help="sweep a DID range on a module and classify replies (reads only)")
-    p_sweep.add_argument("--module", type=_can_id, required=True, help="request ID, e.g. 7E7")
-    p_sweep.add_argument("--bus", choices=["can-c", "can-ihs"], default="can-c")
-    p_sweep.add_argument("--start", type=_did, default=0xF100, help="first DID (default F100)")
-    p_sweep.add_argument("--end", type=_did, default=0xF1FF, help="last DID (default F1FF)")
-    p_sweep.add_argument("--step", type=int, default=1, help="stride between DIDs (default 1)")
-    p_sweep.add_argument("--max-reads", type=int, default=None,
+    p_sweep = command("did-sweep", cmd_did_sweep,
+                      "sweep a DID range on a module and classify replies (reads only)")
+    p_sweep.add_argument("--module", type=_can_id, required=True, metavar="ID",
+                         help="request ID, e.g. 7E7")
+    _add_bus(p_sweep)
+    p_sweep.add_argument("--start", type=_did, default=0xF100, metavar="DID",
+                         help="first DID (default F100)")
+    p_sweep.add_argument("--end", type=_did, default=0xF1FF, metavar="DID",
+                         help="last DID (default F1FF)")
+    p_sweep.add_argument("--step", type=_positive_int, default=1, metavar="N",
+                         help="stride between DIDs (default 1)")
+    p_sweep.add_argument("--max-reads", type=_positive_int, default=None, metavar="N",
                          help="cap on the number of reads (default 512, absolute max 4096)")
-    p_sweep.add_argument("--timeout-ms", type=_timeout_ms, default=100,
-                         help="per-request timeout in ms (STPTO, default 100)")
     p_sweep.add_argument("--save-preset", metavar="PATH", default=None,
                          help="write a battery preset JSON from the best candidates")
-    p_sweep.add_argument("--vin", help="attach stored data to this VIN")
-    p_sweep.set_defaults(func=cmd_did_sweep)
+    p_sweep.add_argument("--vin", type=_vin_arg, help="record this run under this VIN")
 
-    p_module_info = sub.add_parser(
-        "module-info", help="read a module's identification block (F186..F191)"
-    )
-    p_module_info.add_argument("--module", type=_can_id, default=None,
-                               help="one request ID; omit to scan the range")
-    p_module_info.add_argument("--bus", choices=["can-c", "can-ihs", "both"], default="can-c")
-    p_module_info.add_argument("--start", type=_can_id, default=0x700, help="first request ID, hex")
-    p_module_info.add_argument("--end", type=_can_id, default=0x7FF, help="last request ID, hex")
-    p_module_info.add_argument("--timeout-ms", type=_timeout_ms, default=100,
-                               help="per-request timeout in ms (STPTO, default 100)")
-    p_module_info.add_argument("--vin", help="attach stored data to this VIN")
-    p_module_info.set_defaults(func=cmd_module_info)
+    p_module_info = command("module-info", cmd_module_info,
+                            "read a module's identification block (F186..F191)")
+    _add_bus(p_module_info, both=True)
+    _add_range(p_module_info, "one request ID; omit to scan the range")
+    _add_vin(p_module_info)
 
-    p_capture = sub.add_parser("capture", help="full snapshot: modules + DTCs + ID block, stored")
-    p_capture.add_argument("--bus", choices=["can-c", "can-ihs", "both"], default="can-c")
-    p_capture.add_argument("--start", type=_can_id, default=0x700, help="first request ID, hex")
-    p_capture.add_argument("--end", type=_can_id, default=0x7FF, help="last request ID, hex")
-    p_capture.add_argument("--timeout-ms", type=_timeout_ms, default=100,
-                           help="per-request timeout in ms (STPTO, default 100)")
-    p_capture.add_argument("--vin", help="attach stored data to this VIN")
-    p_capture.set_defaults(func=cmd_capture)
+    p_capture = command("capture", cmd_capture, "full snapshot: modules + DTCs + ID block, stored")
+    _add_bus(p_capture, both=True)
+    _add_range(p_capture)
+    _add_vin(p_capture)
 
-    p_history = sub.add_parser("history", help="show stored vehicles and sessions")
-    p_history.add_argument("--limit", type=int, default=25, help="max sessions to list")
-    p_history.set_defaults(func=cmd_history)
+    p_dump = command("dump", cmd_dump, "dump everything readable to json/xml/html")
+    _add_bus(p_dump, both=True, default="both")
+    _add_range(p_dump)
+    p_dump.add_argument("--formats", type=_checked(check_formats), default="json,xml,html",
+                        metavar="LIST", help="comma list: json,xml,html (default: all)")
+    p_dump.add_argument("--out", metavar="DIR",
+                        help="output dir (default: data dir / dumps / <timestamp>)")
+    p_dump.add_argument("--no-generic", action="store_true", help="skip the generic OBD-II pass")
+    p_dump.add_argument("--no-uds", action="store_true", help="skip the UDS module pass")
+    _add_vin(p_dump)
 
-    p_show = sub.add_parser("show", help="show everything stored for a VIN")
-    p_show.add_argument("--vin", required=True, help="vehicle identification number")
-    p_show.set_defaults(func=cmd_show)
+    p_monitor = command("monitor", cmd_monitor, "poll UDS DIDs on modules and store samples")
+    _add_bus(p_monitor)
+    _add_range(p_monitor, "one request ID; omit to scan")
+    p_monitor.add_argument("--did", dest="dids", type=_did, nargs="+", action="append",
+                           required=True, metavar="DID",
+                           help="DID(s) to poll (repeatable), e.g. --did F190 F187")
+    p_monitor.add_argument("--interval", type=_positive_interval, default=1.0, metavar="SECONDS",
+                           help="time between polls (default 1.0)")
+    p_monitor.add_argument("--vin", type=_vin_arg, help="store the samples under this VIN")
 
-    sub.add_parser("tui", help="launch the interactive Textual UI").set_defaults(func=cmd_tui)
+    p_history = command("history", cmd_history, "show stored vehicles and sessions")
+    p_history.add_argument("--limit", type=_positive_int, default=25, metavar="N",
+                           help="max sessions to list (default 25)")
+    command("vehicles", cmd_vehicles, "list vehicles with stored records")
+    p_show = command("show", cmd_show, "show everything stored for a VIN")
+    p_show.add_argument("--vin", type=_vin_arg, required=True,
+                        help="vehicle identification number")
 
-    p_web = sub.add_parser("web", help="launch the local web UI (needs the [web] extra)")
+    p_map = command("module-map", cmd_module_map, "show known module addresses (read-only)")
+    p_map.add_argument("--ecu-db", metavar="PATH",
+                       help="path to an optional external ECU database")
+
+    p_sec = command("security", cmd_security, "request a UDS 0x27 security seed from a module")
+    p_sec.add_argument("--module", type=_can_id, required=True, metavar="ID",
+                       help="request ID, e.g. 7E0")
+    _add_bus(p_sec)
+    _add_key_options(p_sec)
+    p_sec.add_argument("--explain", action="store_true",
+                       help="print the built-in selector choice and exit (no adapter)")
+    p_sec.add_argument("--unlock", action="store_true",
+                       help="also send the key, after showing it and asking (experimental)")
+    p_sec.add_argument("--confirm", action="store_true",
+                       help="with --unlock: send without asking, when there is no terminal to "
+                            "ask on or with --json")
+
+    p_sk = command("seedkey-brute", cmd_seedkey_brute,
+                   "recover a short per-ECU secret from seed/key pairs")
+    p_sk.add_argument("--pair", action="append", required=True,
+                      help="SEED:KEY in hex (repeatable)")
+    p_sk.add_argument("--algorithm", required=True, metavar="FILE",
+                      help="Python file exposing algorithm(seed, secret) -> key")
+    p_sk.add_argument("--width", type=_width, default=2,
+                      help="secret width in bytes, 1..4 (default 2)")
+
+    p_wd = command("write-did", cmd_write_did, "write a DID, UDS 0x2E (guarded/experimental)")
+    p_wd.add_argument("--module", type=_can_id, required=True, metavar="ID",
+                      help="request ID, e.g. 742")
+    p_wd.add_argument("--did", type=_did, required=True, metavar="DID",
+                      help="identifier to write (4 hex)")
+    p_wd.add_argument("--data", type=_hex_data, required=True, metavar="HEX",
+                      help="hex payload, e.g. 01")
+    p_wd.add_argument("--confirm", action="store_true", help="required acknowledgement")
+    _add_bus(p_wd)
+    _add_unlock_option(p_wd)
+
+    p_rt = command("routine", cmd_routine, "run a UDS routine, 0x31 (guarded/experimental)")
+    p_rt.add_argument("--module", type=_can_id, required=True, metavar="ID",
+                      help="request ID, e.g. 742")
+    p_rt.add_argument("--rid", type=_did, required=True, metavar="RID",
+                      help="routine identifier (4 hex)")
+    p_rt.add_argument("--sub", type=int, default=1, choices=[1, 2, 3],
+                      help="1 start, 2 stop, 3 results")
+    p_rt.add_argument("--data", type=_hex_data, default="", metavar="HEX",
+                      help="hex payload (optional)")
+    p_rt.add_argument("--confirm", action="store_true", help="required acknowledgement")
+    _add_bus(p_rt)
+    _add_unlock_option(p_rt)
+
+    command("tui", cmd_tui, "launch the interactive Textual UI")
+
+    p_web = command("web", cmd_web, "launch the local web UI (needs the [web] extra)")
     p_web.add_argument("--host", default="127.0.0.1",
-                       help="bind address (default 127.0.0.1; never 0.0.0.0 without --allow-remote)")
-    p_web.add_argument("--port", type=int, default=8765, help="TCP port (default 8765)")
+                       help="bind address (default 127.0.0.1; never 0.0.0.0 without "
+                            "--allow-remote)")
+    p_web.add_argument("--port", dest="web_port", type=_tcp_port, default=8765, metavar="N",
+                       help="TCP port (default 8765)")
     p_web.add_argument("--token", nargs="?", const=True, default=None,
                        help="require a bearer token; bare --token generates and prints one")
     p_web.add_argument("--demo", action="store_true",
@@ -2337,161 +1940,81 @@ def build_parser() -> argparse.ArgumentParser:
     p_web.add_argument("--open", action="store_true", help="open the UI in a browser")
     p_web.add_argument("--allow-remote", action="store_true",
                        help="allow a non-loopback bind (requires --token)")
-    p_web.add_argument("--allow-writes", action="store_true",
-                       help="enable the guarded write surface (0x27 / 2E / 31); "
-                            "off by default")
-    p_web.set_defaults(func=cmd_web)
+    writes = p_web.add_mutually_exclusive_group()
+    writes.add_argument("--read-only", action="store_true",
+                        help="no write routes at all (this is the default)")
+    writes.add_argument("--allow-writes", action="store_true",
+                        help="enable the guarded write surface (0x27 / 2E / 31)")
 
-    p_vehicles = sub.add_parser("vehicles", help="list vehicles with stored records")
-    p_vehicles.set_defaults(func=cmd_vehicles)
-
-    p_monitor = sub.add_parser("monitor", help="poll UDS DIDs on modules and store samples")
-    p_monitor.add_argument("--module", type=_can_id, default=None, help="one request ID; omit to scan")
-    p_monitor.add_argument("--bus", choices=["can-c", "can-ihs"], default="can-c")
-    p_monitor.add_argument("--start", type=_can_id, default=0x700, help="first request ID, hex")
-    p_monitor.add_argument("--end", type=_can_id, default=0x7FF, help="last request ID, hex")
-    p_monitor.add_argument("--did", dest="dids", type=_did, nargs="+", action="append", required=True,
-                           help="DID(s) to poll (repeatable), e.g. --did F190 F187")
-    p_monitor.add_argument("--interval", type=_positive_interval, default=1.0, help="seconds between polls")
-    p_monitor.add_argument("--timeout-ms", type=_timeout_ms, default=100,
-                           help="per-request timeout in ms (STPTO, default 100)")
-    p_monitor.add_argument("--vin", help="attach stored samples to this VIN")
-    p_monitor.set_defaults(func=cmd_monitor)
-
-    p_map = sub.add_parser("module-map", help="show known module addresses (read-only)")
-    p_map.add_argument("--ecu-db", metavar="PATH",
-                       help="path to an optional external ECU database")
-    p_map.set_defaults(func=cmd_module_map)
-
-    p_sec = sub.add_parser("security", help="request a UDS 0x27 security seed from a module")
-    p_sec.add_argument("--module", type=_can_id, required=True, help="request ID, e.g. 7E0")
-    p_sec.add_argument("--level", type=int, default=1, help="security level (odd), default 1")
-    p_sec.add_argument("--provider", metavar="FILE", help="Python file exposing key_for(seed, **ctx) -> int")
-    p_sec.add_argument("--ecu", metavar="NAME",
-                       help="ECU name for the built-in selector (default: from --module)")
-    p_sec.add_argument("--device-id", type=int, metavar="N",
-                       help="ECU device id for the built-in selector")
-    p_sec.add_argument("--variant", type=lambda s: int(str(s), 0), metavar="N",
-                       help="ECU variant id for the built-in selector (0x.. ok)")
-    p_sec.add_argument("--supplier", metavar="CODE",
-                       help="supplier/isocode for the built-in selector, e.g. 00C6")
-    p_sec.add_argument("--explain", action="store_true",
-                       help="print the built-in selector choice and exit (no adapter)")
-    p_sec.add_argument("--unlock", action="store_true", help="also send the key (requires --confirm)")
-    p_sec.add_argument("--confirm", action="store_true", help="acknowledge sending a key to the ECU")
-    p_sec.add_argument("--bus", choices=["can-c", "can-ihs"], default="can-c")
-    p_sec.add_argument("--timeout-ms", type=_timeout_ms, default=100)
-    p_sec.set_defaults(func=cmd_security)
-
-    p_sk = sub.add_parser("seedkey-brute", help="recover a short per-ECU secret from seed/key pairs")
-    p_sk.add_argument("--pair", action="append", required=True, help="SEED:KEY in hex (repeatable)")
-    p_sk.add_argument("--algorithm", required=True, metavar="FILE",
-                      help="Python file exposing algorithm(seed, secret) -> key")
-    p_sk.add_argument("--width", type=_width, default=2, help="secret width in bytes, 1..4 (default 2)")
-    p_sk.set_defaults(func=cmd_seedkey_brute)
-
-    p_dump = sub.add_parser("dump", help="dump everything readable to json/xml/html")
-    p_dump.add_argument("--bus", choices=["can-c", "can-ihs", "both"], default="both")
-    p_dump.add_argument("--start", type=_can_id, default=0x700, help="first request ID, hex")
-    p_dump.add_argument("--end", type=_can_id, default=0x7FF, help="last request ID, hex")
-    p_dump.add_argument("--timeout-ms", type=_timeout_ms, default=100)
-    p_dump.add_argument("--formats", default="json,xml,html", help="comma list: json,xml,html")
-    p_dump.add_argument("--out", metavar="DIR", help="output dir (default: data dir / dumps / <timestamp>)")
-    p_dump.add_argument("--no-generic", action="store_true", help="skip the generic OBD-II pass")
-    p_dump.add_argument("--no-uds", action="store_true", help="skip the UDS module pass")
-    p_dump.add_argument("--vin", type=_vin_arg, help="tag the dump with this VIN")
-    p_dump.set_defaults(func=cmd_dump)
-
-    p_wd = sub.add_parser("write-did", help="write a DID, UDS 0x2E (guarded/experimental)")
-    p_wd.add_argument("--module", type=_can_id, required=True)
-    p_wd.add_argument("--did", type=_did, required=True)
-    p_wd.add_argument("--data", required=True, help="hex payload, e.g. 01")
-    p_wd.add_argument("--confirm", action="store_true", help="required acknowledgement")
-    p_wd.add_argument("--bus", choices=["can-c", "can-ihs"], default="can-c")
-    p_wd.add_argument("--timeout-ms", type=_timeout_ms, default=100)
-    p_wd.set_defaults(func=cmd_write_did)
-
-    p_rt = sub.add_parser("routine", help="run a UDS routine, 0x31 (guarded/experimental)")
-    p_rt.add_argument("--module", type=_can_id, required=True)
-    p_rt.add_argument("--rid", type=_did, required=True, help="routine identifier (4 hex)")
-    p_rt.add_argument("--sub", type=int, default=1, choices=[1, 2, 3], help="1 start, 2 stop, 3 results")
-    p_rt.add_argument("--data", default="", help="hex payload (optional)")
-    p_rt.add_argument("--confirm", action="store_true", help="required acknowledgement")
-    p_rt.add_argument("--bus", choices=["can-c", "can-ihs"], default="can-c")
-    p_rt.add_argument("--timeout-ms", type=_timeout_ms, default=100)
-    p_rt.set_defaults(func=cmd_routine)
-
-    # Allow --json after the subcommand too, without clobbering the global value.
-    for sp in sub.choices.values():
-        sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
-                        help="emit machine-readable JSON")
+    for name, added in sub.choices.items():
+        # `web --port` has always meant the TCP port.
+        _add_global_options(added, repeat=True,
+                            port_flag="--serial-port" if name == "web" else "--port")
     return parser
+
+
+#: Arguments never written to the session log: secrets, and what only this process uses.
+_NOT_LOGGED = {"func", "store", "token", "pair"}
+
+
+def _run(args: argparse.Namespace) -> None:
+    """Run the command; expected failures become one line on stderr and an exit code."""
+    try:
+        args.func(args)
+        sys.stdout.flush()
+    except BrokenPipeError:  # `... | head` closed our output
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(EXIT_INCOMPLETE)
+    except (AdapterError, Elm327Error, OSError) as exc:
+        message = str(exc)
+        if "no serial port" in message:
+            message = ("No adapter found. Plug it in and check `pacifica-obd ports`, or pass "
+                       "--port PATH.")
+        fail(message)
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    # The demo keeps its own data; it must leave no trace in the user's.
+    keeps_no_record = args.command in ("history", "show", "vehicles") \
+        or getattr(args, "demo", False)
     store = None
-    read_only_command = args.command in ("history", "show", "vehicles")
-    if logging_enabled(flag_disabled=getattr(args, "no_log", False)) and not read_only_command:
-        try:
-            store = Store(db_file=getattr(args, "db", None) or None)
-        except Exception:  # noqa: BLE001 - never let logging break a command
-            store = None
-        if store is not None and not store.available:
-            diag(args).print(
-                "[yellow]Warning: could not open the log database; continuing without persistence.[/yellow]"
-            )
+    if logging_enabled(flag_disabled=args.no_log) and not keeps_no_record:
+        store = Store(db_file=args.db or None)
+        if not store.available:
+            diag(args).print("[yellow]Warning: could not open the log database; continuing "
+                             "without persistence.[/yellow]")
             store = None
     args.store = store
     args.discovered_vin = normalize_vin(getattr(args, "vin", None))
     args.discovered_powertrain = None
-
-    payload = {
-        key: value
-        for key, value in vars(args).items()
-        if key not in ("func", "store") and isinstance(value, (str, int, float, bool, list, type(None)))
-    }
-    session_id = None
+    args.session_id = None
     if store is not None:
-        try:
-            session_id = store.start_session(args.command, payload, getattr(args, "port", None))
-        except Exception:  # noqa: BLE001
-            session_id = None
-    args.session_id = session_id
+        logged = {key: value for key, value in vars(args).items() if key not in _NOT_LOGGED}
+        args.session_id = store.start_session(args.command, logged, args.port)
 
     status = "ok"
     try:
-        args.func(args)
+        _run(args)
     except SystemExit as exc:
-        status = f"exit {exc.code}"
+        status = "interrupted" if exc.code == EXIT_INTERRUPTED else f"exit {exc.code or 0}"
         raise
     except KeyboardInterrupt:
         status = "interrupted"
-        raise
+        fail("Interrupted.", EXIT_INTERRUPTED)
     except Exception:
         status = "error"
         raise
     finally:
         if store is not None:
-            vin = getattr(args, "discovered_vin", None)
+            vin = args.discovered_vin
             if vin:
-                try:
-                    store.upsert_vehicle(
-                        vin, year=year_from_vin(vin),
-                        powertrain=getattr(args, "discovered_powertrain", None),
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
-            try:
-                store.finish_session(session_id, status, vin)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                store.close()
-            except Exception:  # noqa: BLE001
-                pass
+                store.upsert_vehicle(vin, year=year_from_vin(vin),
+                                     powertrain=args.discovered_powertrain)
+            store.finish_session(args.session_id, status, vin)
+            store.close()
 
 
 if __name__ == "__main__":

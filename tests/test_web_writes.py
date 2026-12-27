@@ -30,7 +30,10 @@ WRITE = {"module": "744", "bus": "can-c", "did": "F190", "data": "01"}
 
 def make_app(**overrides):
     os.environ["PACIFICA_OBD_HOME"] = tempfile.mkdtemp()
-    return create_app(Settings(demo=True, read_only=False, **overrides))
+    app = create_app(Settings(demo=True, read_only=False, **overrides))
+    # Most checks here are about the token, so the module takes writes as it is.
+    adapter(app).require_unlock = False
+    return app
 
 
 def run_async(app, fn):
@@ -207,11 +210,14 @@ def test_a_write_that_never_transmitted_is_not_audited_as_sent():
     async def body(client):
         preview = (await client.post("/api/writes/write-did", json=WRITE,
                                      headers=HEADERS)).json()
-        adapter(app).refuse.add("744")  # extended session now fails
+        adapter(app).refuse.add("744")  # the module stopped answering
         response = await client.post("/api/writes/write-did/confirm",
                                      json={"confirm_token": preview["confirm_token"],
                                            "acknowledgement": "744"}, headers=HEADERS)
-        assert response.status_code in (403, 503)
+        # The session is still open, so it is the re-read of the value that fails.
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["status"] == "precondition_changed"
+        assert adapter(app).writes == []
         rows = (await client.get("/api/db/events")).json()["rows"]
         sends = [row for row in rows if row["kind"] == "write-send"]
         assert sends, "the failed send was not audited"
@@ -274,6 +280,79 @@ def test_a_cancelled_job_does_not_transmit():
         raise AssertionError("a cancelled job transmitted a routine")
     assert adapter_.routines == []
     app.state.worker.stop()
+
+
+def test_a_module_stays_unlocked_from_the_key_to_the_write():
+    """Unlock, preview and write must share one session: a new ``10 03`` locks again."""
+    app = make_app()
+    ecu = adapter(app)
+    ecu.require_unlock = True
+
+    async def body(client):
+        async def post(path, payload):
+            return await client.post(path, json=payload, headers=HEADERS)
+
+        async def write():
+            preview = (await post("/api/writes/write-did", WRITE)).json()
+            return (await post("/api/writes/write-did/confirm", {
+                "confirm_token": preview["confirm_token"], "acknowledgement": "744"})).json()
+
+        locked = await write()
+        assert (locked["status"], locked["nrc"]) == ("negative", "33"), locked
+        assert ecu.writes == []
+
+        key = (await post("/api/security/preview", {"module": "744", "level": 1,
+                                                    "variant_id": 64})).json()
+        assert "Experimental" in key["notice"] and key["hold_remaining_s"] > 0
+        unlocked = (await post("/api/security/unlock", {
+            "confirm_token": key["confirm_token"], "acknowledgement": "744"})).json()
+        assert unlocked["unlocked"] is True, unlocked
+        sessions = ecu.commands.count("1003")
+        result = await write()
+        assert result["status"] == "ok" and len(ecu.writes) == 1, result
+        assert ecu.commands.count("1003") == sessions, "a new session was opened"
+
+    run_async(app, body)
+
+
+def test_an_unanswered_or_pending_write_is_not_called_refused():
+    """``78`` then silence: the module may still have done it, so say exactly that."""
+    app = make_app()
+    ecu = adapter(app)
+    original = ecu.cmd
+
+    def pending(command, wait=None):
+        if command.startswith("2E"):
+            ecu.commands.append(command)
+            return ["4C4 03 7F 2E 78"]
+        return original(command, wait=wait)
+
+    async def body(client):
+        preview = (await client.post("/api/writes/write-did", json=WRITE,
+                                     headers=HEADERS)).json()
+        ecu.cmd = pending
+        response = await client.post("/api/writes/write-did/confirm", json={
+            "confirm_token": preview["confirm_token"], "acknowledgement": "744"},
+            headers=HEADERS)
+        result = response.json()
+        assert response.status_code == 200 and result["status"] == "pending", result
+        assert result["sent"] is True and result["reason"]
+
+    run_async(app, body)
+
+
+def test_a_json_number_names_the_same_module_everywhere():
+    """``744`` as a number is module 744, not 0x2E8, for reads and for writes."""
+    app = make_app()
+
+    async def body(client):
+        read = (await client.post("/api/uds/read-did", json={"module": 744, "dids": ["F190"]},
+                                  headers=HEADERS)).json()
+        write = (await client.post("/api/writes/write-did", json={**WRITE, "module": 744},
+                                   headers=HEADERS)).json()
+        assert read["module"] == write["module"] == "744", (read, write)
+
+    run_async(app, body)
 
 
 def test_read_only_removes_the_write_surface():

@@ -1,23 +1,61 @@
 """Demo mode: a synthetic vehicle + a seeded database, so the whole UI is
 explorable with no car and no adapter (design §6.2).
 
-Everything here is deterministic and obviously fake: the VIN is a test VIN, the
-signals are generated from a couple of sine waves, and the timestamps walk
-backwards from "now". No real vehicle data is ever involved.
+The story, told the same way by every screen: a Pacifica Hybrid with a **misfire
+that is active now** (P0300, check-engine light on), an instrument cluster that
+remembers a **past fault** (U0100), and a hybrid control module that **does not
+answer** when asked for its codes. Everything is obviously fake and repeatable.
+No real vehicle data is ever involved, and the user's own data is never touched.
 """
 
 from __future__ import annotations
 
+import atexit
 import math
+import os
 import random
+import shutil
+import tempfile
 from datetime import datetime, timedelta, timezone
 
 from pacifica_obd.profiles import year_from_vin
 from pacifica_obd.store import Store
-from pacifica_obd.web.bus import FAKE_VIN, FakeAdapter, FakeBackend
+from pacifica_obd.uds import DTC_STATUS_BITS, dtc_state
+from pacifica_obd.web.bus import FAKE_VIN, FakeAdapter, FakeBackend, FakeOBD, FakeStatus
 
 # One honest signpost for screenshots and for a user poking at the API.
 DEMO_VIN = FAKE_VIN
+
+#: Trouble-code replies: ``5902FF`` then code, failure type and status byte.
+_P0300_ACTIVE = "5902FF" "0300" "00" "8B"      # failing now, confirmed, lamp on
+_U0100_HISTORY = "5902FF" "C100" "00" "20"     # failed since the last clear, fine now
+_NO_CODES = "5902FF"
+
+#: request ID -> (bus, response ID, reply to a trouble-code read; None = silence)
+_MODULES = {
+    "7E0": ("can-c", 0x7E8, _P0300_ACTIVE),    # engine
+    "7E2": ("can-c", 0x7EA, None),             # hybrid control: found, but no answer
+    "7E7": ("can-c", 0x7EF, _NO_CODES),        # HV battery
+    "742": ("can-c", 0x4C2, _U0100_HISTORY),   # instrument cluster
+    "744": ("can-c", 0x4C4, _NO_CODES),        # airbag
+    "747": ("can-c", 0x4C7, _NO_CODES),        # brakes
+    "75A": ("can-c", 0x4DA, _NO_CODES),        # power steering
+    "783": ("can-ihs", 0x503, _NO_CODES),      # climate control, on the other bus
+}
+
+
+def isolate_data() -> str:
+    """Send everything this process stores to a folder of its own, for this run only.
+
+    Database, log, reports, battery presets and assistant settings all follow
+    ``PACIFICA_OBD_HOME``. A demo must neither read nor add to the user's history.
+    """
+    home = tempfile.mkdtemp(prefix="pacifica-obd-demo-")
+    atexit.register(shutil.rmtree, home, ignore_errors=True)
+    os.environ["PACIFICA_OBD_HOME"] = home
+    for name in ("PACIFICA_OBD_DB", "PACIFICA_OBD_LOG", "PACIFICA_OBD_NO_LOG"):
+        os.environ.pop(name, None)
+    return home
 
 
 def _demo_battery_dids() -> dict[str, dict[int, str]]:
@@ -55,95 +93,118 @@ def _demo_battery_dids() -> dict[str, dict[int, str]]:
 def demo_backend() -> FakeBackend:
     """The synthetic adapter used by ``--demo`` (and by the tests).
 
-    On top of the four OBD-block modules it exposes the steering-column and ABS
-    addresses, so the security screen has a *resolved* target (``744`` with
-    variant 64) and an *ambiguous* one (``747`` without a discriminator) without
-    a car, plus the synthetic HV battery frames above.
+    For the security screen, ``744`` resolves with variant 64 while ``747`` stays
+    ambiguous without one. Writes are refused until the module was unlocked, as on
+    a real one.
     """
-    return FakeBackend(adapter=FakeAdapter(
+    adapter = FakeAdapter(
         vin=DEMO_VIN,
-        modules={"7E0": 0x7E8, "7E1": 0x7E9, "7E2": 0x7EA, "7E7": 0x7EF,
-                 "744": 0x4C4, "747": 0x4C7},
+        modules={rid: response for rid, (_bus, response, _codes) in _MODULES.items()},
+        buses={rid: bus for rid, (bus, _response, _codes) in _MODULES.items()},
+        dtcs={rid: codes for rid, (_bus, _response, codes) in _MODULES.items() if codes},
         dids=_demo_battery_dids(),
-    ))
+        require_unlock=True,
+    )
+    misfire = [("P0300", "Random/Multiple Cylinder Misfire Detected")]
+    conn = FakeOBD(vin=DEMO_VIN, values={
+        "STATUS": FakeStatus(mil=True), "GET_DTC": misfire, "GET_PERMANENT_DTC": misfire,
+    }, replies={  # the freeze frame stored with P0300: 1,726 rpm at 50 km/h, warm engine
+        "020200": "4202000300", "020400": "42040066", "020500": "4205007B",
+        "020C00": "420C001AF8", "020D00": "420D0032", "021100": "42110033",
+        "024200": "4242003840",
+    })
+    return FakeBackend(adapter=adapter, conn=conn)
 
 
 def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds")
 
 
+class _Seeder:
+    """Adds sessions that happened in the past, oldest first (IDs follow time)."""
+
+    def __init__(self, store: Store):
+        self.store = store
+        self.now = datetime.now(timezone.utc)
+
+    def session(self, command: str, *, age: timedelta, lasted: timedelta, fill) -> None:
+        store = self.store
+        started = self.now - age
+        session_id = store.start_session(command, {"demo": True}, "/dev/cu.demo")
+        store.finish_session(session_id, "ok", DEMO_VIN)
+        fill(session_id, started)
+        # Rows are stamped as they are written; move them to when this "happened".
+        store._execute("UPDATE sessions SET started_at = ?, ended_at = ? WHERE id = ?",
+                       (_iso(started), _iso(started + lasted), session_id))
+        for table in ("events", "modules", "dtcs", "dtc_reads", "readings"):
+            store._execute(f"UPDATE {table} SET ts = ? WHERE session_id = ?",
+                           (_iso(started + lasted / 2), session_id))
+
+
+def _codes(*codes: tuple[str, str]) -> list[dict]:
+    return [{"code": code, "failure_type": "00", "status": status, "state": dtc_state(status),
+             "flags": [name for bit, name in DTC_STATUS_BITS if int(status, 16) & bit]}
+            for code, status in codes]
+
+
 def seed_store(store: Store | None) -> None:
-    """Seed a database with two vehicles, sessions, DTCs and sample series.
+    """Seed a database with two vehicles and a short history of one of them.
 
     Idempotent: a database that already has a vehicle is left alone, so restarting
     ``--demo`` never duplicates rows.
     """
-    if store is None or not store.available:
+    if store is None or not store.available or store.vehicles():
         return
-    if store.vehicles():
-        return
-
-    now = datetime.now(timezone.utc)
-    rng = random.Random(20211018)
-
-    # -- vehicles ----------------------------------------------------------
-    store.upsert_vehicle(
-        DEMO_VIN, make="Chrysler", model="Pacifica Hybrid", year=year_from_vin(DEMO_VIN),
-        profile_id="chrysler-pacifica-ru-phev", powertrain="phev", nickname="Demo van",
-    )
     store.upsert_vehicle(
         "2C4RC1BG0MR000002", make="Chrysler", model="Pacifica", year=2021,
         profile_id="chrysler-pacifica-ru-gas", powertrain="gas", nickname="Loaner",
     )
+    store.upsert_vehicle(
+        DEMO_VIN, make="Chrysler", model="Pacifica Hybrid", year=year_from_vin(DEMO_VIN),
+        profile_id="chrysler-pacifica-ru-phev", powertrain="phev", nickname="Demo van",
+    )
+    seeder = _Seeder(store)
 
-    # -- sessions ----------------------------------------------------------
-    sessions = []
-    for index, (command, age_min, status) in enumerate(
-        [("dtc-all", 4, "ok"), ("capture", 62, "ok"), ("modules", 190, "ok"),
-         ("scan", 640, "ok")]
-    ):
-        started = now - timedelta(minutes=age_min)
-        session_id = store.start_session(command, {"demo": True, "index": index}, "/dev/cu.demo")
-        store.finish_session(session_id, status, DEMO_VIN)
-        store._execute(
-            "UPDATE sessions SET started_at = ?, ended_at = ? WHERE id = ?",
-            (_iso(started), _iso(started + timedelta(seconds=42)), session_id),
-        )
-        sessions.append(session_id)
-        store.event(session_id, "command", command, {"demo": True})
+    def add_reads(session_id: int, codes: dict[str, list[dict]]) -> None:
+        for rid, (bus, response, _reply) in _MODULES.items():
+            store.add_module(session_id, DEMO_VIN, bus, {
+                "request_id": rid, "response_id": "%03X" % response, "kind": "positive"})
+            status = "no_response" if rid == "7E2" else "ok"
+            store.add_dtcs(session_id, DEMO_VIN, bus, rid, codes.get(rid, []),
+                           read_status=status)
 
-    latest = sessions[0]
+    def before(session_id: int, _started: datetime) -> None:
+        # The misfire was only suspected, and the cluster had just lost the engine.
+        add_reads(session_id, {"7E0": _codes(("P0300", "04")), "742": _codes(("U0100", "2F"))})
 
-    # -- modules + readings ------------------------------------------------
-    for bus, rid, resp in (("can-c", "7E0", "7E8"), ("can-c", "7E2", "7EA"),
-                           ("can-c", "7E7", "7EF"), ("can-ihs", "783", "503")):
-        store.add_module(latest, DEMO_VIN, bus,
-                         {"request_id": rid, "response_id": resp, "kind": "positive"})
-    for rid, did, name, hex_value, ascii_value in (
-        ("7E0", "F190", "VIN", DEMO_VIN.encode().hex().upper(), DEMO_VIN),
-        ("7E0", "F187", "Spare part number", "504152542D31323334", "PART-1234"),
-        ("7E0", "F188", "ECU software number", "535730303031", "SW0001"),
-        ("7E2", "F190", "VIN", DEMO_VIN.encode().hex().upper(), DEMO_VIN),
-        ("7E7", "F191", "ECU hardware number", "485730303037", "HW0007"),
-    ):
-        store.add_reading(latest, DEMO_VIN, "can-c", rid, did, name, hex_value,
-                          ascii_value, "ok", None, category="module-info")
+    def drive(session_id: int, started: datetime) -> None:
+        store.add_samples(session_id, DEMO_VIN, _demo_samples(started), log=False)
 
-    # -- DTCs --------------------------------------------------------------
-    store.add_dtcs(latest, DEMO_VIN, "can-c", "7E0", [
-        {"code": "P0300", "failure_type": "00", "status": "08",
-         "flags": ["confirmed", "testFailed"], "description": "Random/Multiple Cylinder Misfire Detected"},
-        {"code": "P0420", "failure_type": "00", "status": "04",
-         "flags": ["pending"], "description": "Catalyst System Efficiency Below Threshold"},
-    ], "5902FF03000008420042000")
-    store.add_dtcs(latest, DEMO_VIN, "can-c", "7E7", [
-        {"code": "U0100", "failure_type": "00", "status": "08",
-         "flags": ["confirmed"], "description": "Lost Communication With ECM/PCM"},
-    ], "5902FFC10000 08")
+    def capture(session_id: int, _started: datetime) -> None:
+        add_reads(session_id, {"7E0": _codes(("P0300", "8B")), "742": _codes(("U0100", "20"))})
+        vin_hex = DEMO_VIN.encode().hex().upper()
+        for rid, did, name, hex_value, text in (
+            ("7E0", "F190", "VIN", vin_hex, DEMO_VIN),
+            ("7E0", "F187", "Spare part number", "504152542D31323334", "PART-1234"),
+            ("7E0", "F188", "ECU software number", "535730303031", "SW0001"),
+            ("7E2", "F190", "VIN", vin_hex, DEMO_VIN),
+            ("7E7", "F191", "ECU hardware number", "485730303037", "HW0007"),
+        ):
+            store.add_reading(session_id, DEMO_VIN, "can-c", rid, did, name, hex_value, text,
+                              "ok", None, category="module-info")
 
-    # -- sample series (the replay buffer, §4.4) ---------------------------
+    minute = timedelta(minutes=1)
+    seeder.session("dtc-all", age=timedelta(days=6), lasted=minute, fill=before)
+    seeder.session("watch", age=timedelta(hours=20), lasted=30 * minute, fill=drive)
+    seeder.session("capture", age=62 * minute, lasted=3 * minute, fill=capture)
+
+
+def _demo_samples(started: datetime) -> list[dict]:
+    """A 30-minute recorded drive at one reading every two seconds."""
+    rng = random.Random(20211018)
     signals = [
-        ("PCM", "0C", "RPM", "rpm", lambda phase: 800 + 220 * math.sin(phase) + rng.uniform(-12, 12)),
+        ("PCM", "0C", "RPM", "rpm",
+         lambda phase: 800 + 220 * math.sin(phase) + rng.uniform(-12, 12)),
         ("PCM", "05", "COOLANT_TEMP", "degC",
          lambda phase: 88 + 5 * math.sin(phase / 3.0) + rng.uniform(-0.4, 0.4)),
         ("PCM", "0D", "SPEED", "km/h", lambda phase: max(0.0, 42 + 42 * math.sin(phase * 0.5))),
@@ -151,13 +212,11 @@ def seed_store(store: Store | None) -> None:
          lambda phase: 14.1 + 0.15 * math.sin(phase * 2.0) + rng.uniform(-0.03, 0.03)),
         ("7E7", "F40D", "BPCM_pack_voltage", "V", lambda phase: 352 + 8 * math.sin(phase / 4.0)),
     ]
-    step = timedelta(seconds=2)
-    count = 900  # 30 minutes at 2 s
-    start = now - step * count
-    for module, did, name, unit, fn in signals:
-        for index in range(count):
-            ts = start + step * index
-            phase = index / 30.0
-            value = round(fn(phase), 3)
-            store.add_sample(latest, DEMO_VIN, "can-c", module, did, name, value,
-                             str(value), unit, "ok", None, ts=_iso(ts))
+    rows = []
+    for index in range(900):
+        ts = _iso(started + timedelta(seconds=2 * index))
+        for module, did, name, unit, signal in signals:
+            value = round(signal(index / 30.0), 3)
+            rows.append({"bus": "can-c", "module": module, "did": did, "name": name,
+                         "value_num": value, "value_text": str(value), "unit": unit, "ts": ts})
+    return rows

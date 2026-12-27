@@ -21,18 +21,23 @@ Nothing here imports FastAPI, so it is unit-testable on its own.
 from __future__ import annotations
 
 import asyncio
-import queue
+import concurrent.futures
 import threading
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Protocol
 
-from pacifica_obd.adapter import AdapterError, ElmAdapter, find_port
+from pacifica_obd import obd_generic
+from pacifica_obd.adapter import AdapterError, ElmAdapter
+from pacifica_obd.diag_session import SessionKeeper
 from pacifica_obd.elm import Elm327Error
+from pacifica_obd.obd_generic import GENERIC_PROTOCOL
 from pacifica_obd.profiles import response_id as _profile_response_id
+from pacifica_obd.web import errors
 
 __all__ = [
     "BusBusy", "JobCancelled", "JobContext", "Job", "StreamChannel", "BusWorker",
@@ -53,11 +58,6 @@ class JobCancelled(RuntimeError):
 # burst of requests cannot grow memory without limit while one job runs slowly.
 MAX_TRACKED_JOBS = 200
 MAX_QUEUED_JOBS = 32
-
-# Generic OBD-II on this vehicle is ISO 15765-4 CAN 11-bit/500k (= STN preset 33,
-# ELM protocol 6). Naming it explicitly makes python-OBD send ATTP6 (temporary)
-# rather than ATSP0 (which persists the protocol to EEPROM).
-GENERIC_PROTOCOL: str | None = "6"
 
 
 def _now() -> str:
@@ -80,6 +80,7 @@ class StreamChannel:
         self._history: deque[tuple[int, str, dict]] = deque(maxlen=history)
         self._seq = 0
         self._closed = False
+        self._reason = "done"
 
     @property
     def closed(self) -> bool:
@@ -92,19 +93,22 @@ class StreamChannel:
             return len(self._subs)
 
     def subscribe(self, loop: asyncio.AbstractEventLoop, last_event_id: int | None = None):
-        """Register ``loop`` for events; returns ``(subscription_id, queue)``."""
+        """Register ``loop`` for events; returns ``(subscription_id, queue)``.
+
+        A stream that already ended is replayed first: one that fails at once would
+        otherwise end before the browser connects, and its error would be lost.
+        """
         q: asyncio.Queue = asyncio.Queue(maxsize=4096)
         with self._lock:
+            if last_event_id is not None or self._closed:
+                for seq, event, data in self._history:
+                    if seq > (last_event_id or 0):
+                        q.put_nowait((seq, event, data))
             if self._closed:
-                # One consistent terminal event, delivered immediately.
-                q.put_nowait((self._seq, "closed", {"reason": "closed"}))
+                q.put_nowait((self._seq, "closed", {"reason": self._reason}))
                 return -1, q
             sid = id(q)
             self._subs[sid] = (loop, q)
-            if last_event_id is not None:
-                for seq, event, data in self._history:
-                    if seq > last_event_id:
-                        q.put_nowait((seq, event, data))
         return sid, q
 
     def unsubscribe(self, sid: int) -> None:
@@ -150,6 +154,7 @@ class StreamChannel:
             if self._closed:
                 return
             self._closed = True
+            self._reason = reason
             self._seq += 1
             seq = self._seq
             subs = list(self._subs.values())
@@ -164,6 +169,16 @@ class StreamChannel:
 # --------------------------------------------------------------------------- #
 # jobs
 # --------------------------------------------------------------------------- #
+@dataclass
+class SessionRecord:
+    """The stored session of one job: set ``vin``/``status`` before leaving it."""
+
+    store: Any
+    id: int | None
+    status: str | None = None  # None = decided by how the job ends
+    vin: str | None = None
+
+
 @dataclass
 class JobContext:
     """Handed to a job body: the adapter, the cancel flag, and progress helpers."""
@@ -190,22 +205,42 @@ class JobContext:
     def store(self):
         return self.worker.store()
 
+    @contextmanager
+    def session(self, command: str, args: dict | None = None):
+        """Record one stored session around a job body; yields a :class:`SessionRecord`.
+
+        The outcome is stored whatever happens: ``error`` if the body raises,
+        ``cancelled`` if the job was cancelled, else ``record.status``.
+        """
+        record = SessionRecord(self.store, self.open_session(command, args))
+        try:
+            yield record
+        except BaseException:
+            if record.status is None:
+                record.status = "cancelled" if self.cancelled() else "error"
+            raise
+        else:
+            if record.status is None:
+                record.status = "cancelled" if self.cancelled() else "ok"
+        finally:
+            self.close_session(record.id, record.status or "ok", record.vin)
+
     def open_session(self, command: str, args: dict | None = None):
         """Start a persisted session for this job; returns its id or None."""
-        store = self.worker.store()
+        store = self.store
         if store is None:
             return None
         try:
-            return store.start_session(command, args or {}, getattr(self.worker.backend, "port", None))
-        except Exception:  # noqa: BLE001
+            return store.start_session(command, args or {},
+                                       getattr(self.worker.backend, "port", None))
+        except Exception:  # noqa: BLE001 - persistence never breaks a job
             return None
 
     def close_session(self, session_id, status: str = "ok", vin: str | None = None) -> None:
-        store = self.worker.store()
-        if store is None or session_id is None:
+        if self.store is None or session_id is None:
             return
         try:
-            store.finish_session(session_id, status, vin)
+            self.store.finish_session(session_id, status, vin)
         except Exception:  # noqa: BLE001
             pass
 
@@ -225,9 +260,11 @@ class Job:
     id: str
     name: str
     cancel: threading.Event
-    future: "Any"
+    future: concurrent.futures.Future
     body: Callable[["JobContext"], Any] | None = None
     holds_bus: bool = False
+    #: The stored session a stream is recording into, if any (shown to the user).
+    recording: int | None = None
     state: str = "queued"          # queued|running|done|error|cancelled
     progress: dict = field(default_factory=dict)
     result: Any = None
@@ -254,21 +291,12 @@ class Job:
             "name": self.name,
             "state": self.state,
             "holds_bus": self.holds_bus,
+            "recording": self.recording,
             "progress": dict(self.progress),
             "duration_ms": self.duration_ms,
             "error": self.error,
             "subscribers": self.channel.subscribers,
         }
-
-
-def _describe_error(exc: BaseException) -> dict:
-    if isinstance(exc, AdapterError):
-        return {"code": "adapter", "kind": "adapter", "message": str(exc)}
-    if isinstance(exc, Elm327Error):
-        return {"code": "elm", "kind": "adapter", "message": str(exc)}
-    if isinstance(exc, ValueError):
-        return {"code": "domain", "kind": "domain", "message": str(exc)}
-    return {"code": "internal", "kind": "internal", "message": str(exc)}
 
 
 # --------------------------------------------------------------------------- #
@@ -285,11 +313,30 @@ class Backend(Protocol):
     def attached(self) -> bool: ...
 
 
+class _Keeper(SessionKeeper):
+    """A :class:`SessionKeeper` that remembers whether the port failed.
+
+    Scans turn an adapter failure into a partial result, so no exception reaches
+    the worker; without this flag the dead handle would be used for ever.
+    """
+
+    failed = False
+
+    def cmd(self, command: str, wait: float | None = None) -> list[str]:
+        try:
+            return super().cmd(command, wait=wait)
+        except (Elm327Error, OSError):
+            self.failed = True
+            raise
+
+
 class SerialBackend:
     """The real backend: an ``ElmAdapter`` and/or a python-OBD connection.
 
     macOS ``/dev/cu.*`` is exclusive, so only one of the two is ever open. The
     worker thread is the only caller, so switching between them is safe.
+    ``generation`` changes with every open or close: a confirm token names the
+    connection it was reviewed on.
     """
 
     def __init__(self, port: str | None = None, baudrate: int = 115200,
@@ -301,112 +348,99 @@ class SerialBackend:
         self.timeout = timeout
         self.check_voltage = check_voltage
         self.protocol = protocol
-        self._elm: ElmAdapter | None = None
+        self._elm: _Keeper | None = None
         self._conn = None
-        self._last_info: dict | None = None
+        self._car_seen = False
+        self._last_info: dict = {}
         self.generation = 0
 
     @property
     def attached(self) -> bool:
         return self._elm is not None or self._conn is not None
 
-    def _resolve_port(self) -> str:
-        resolved = find_port(self.requested_port) if self.requested_port is None else self.requested_port
-        if not resolved:
-            raise AdapterError(
-                "no serial port found (is the vLinker FS plugged in? check `ls /dev/cu.usb*`)"
-            )
-        return resolved
+    def configure(self, **changes) -> None:
+        """Change port/speed for the next open. Closes the port: it is in use."""
+        self.close()
+        for name, value in changes.items():
+            setattr(self, name, value)
+        self.port = self.requested_port
 
     def _close_conn(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._conn = None
+        conn, self._conn = self._conn, None
+        if conn is not None:
             self.generation += 1
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001 - it may already be unplugged
+                pass
 
     def _close_elm(self) -> None:
-        if self._elm is not None:
+        elm, self._elm = self._elm, None
+        if elm is not None:
+            self.generation += 1
             try:
-                self._elm.close()
+                elm.close()
             except Exception:  # noqa: BLE001
                 pass
-            self._elm = None
-            self.generation += 1
 
-    def uds(self) -> ElmAdapter:
+    def uds(self) -> SessionKeeper:
         if self._elm is None:
             self._close_conn()
             elm = ElmAdapter(port=self.requested_port, baudrate=self.baudrate,
                              timeout=self.timeout)
-            self._elm = elm
+            self._elm = _Keeper(elm)
             self.port = elm.port
             self.generation += 1
         return self._elm
 
     def obd(self):
+        """The python-OBD connection; the car itself may still be silent.
+
+        It learns the car's PIDs only when it opens, so a connection made with the
+        ignition off is replaced once the car starts to answer.
+        """
+        if self._conn is not None and not self._car_seen:
+            link = obd_generic.link_state(self._conn)
+            if link != "adapter":  # lost, or the ignition was turned on since
+                self._close_conn()
         if self._conn is None:
             self._close_elm()
-            import obd
-
-            port = self._resolve_port()
-            try:
-                # An explicit protocol makes python-OBD use ATTP (temporary),
-                # never ATSP (which saves the protocol to the adapter's EEPROM).
-                # AGENTS.md: "select protocols with STP (ST) / ATTP (AT) ... and
-                # avoid ATSP writes".
-                self._conn = obd.OBD(portstr=port, baudrate=self.baudrate, fast=True,
-                                     timeout=self.timeout, protocol=self.protocol,
-                                     check_voltage=self.check_voltage)
-            except Exception as exc:  # noqa: BLE001 - surface any driver error clearly
-                self._conn = None
-                raise AdapterError(f"could not open {port}: {exc}") from exc
-            self.port = port
+            self._conn = obd_generic.open_connection(
+                self.requested_port, baudrate=self.baudrate, timeout=self.timeout,
+                check_voltage=self.check_voltage, protocol=self.protocol)
+            self._car_seen = obd_generic.link_state(self._conn) == "car"
+            self.port = self._conn.port_name() or self.requested_port
             self.generation += 1
         return self._conn
 
-    def info(self) -> dict:
-        from pacifica_obd.web import service
+    def drop_if_lost(self) -> None:
+        """Close a connection whose adapter went away, so the next job reopens it."""
+        if self._elm is not None and self._elm.failed:
+            self._close_elm()
+        if self._conn is not None \
+                and str(self._conn.status()).strip().lower() == "not connected":
+            self._close_conn()
+        if not self.attached:
+            self._last_info = {}
 
-        data: dict = {
-            "port": getattr(self.port, "port", None) or self.port,
-            "attached": self.attached,
-            "protocol": None,
-            "status": None,
-            "adapter": None,
-            "voltage": None,
-            "vin": None,
-        }
-        if self._conn is not None:
-            try:
-                data.update(service.obd_info(self._conn))
-            except Exception as exc:  # noqa: BLE001
-                data["status"] = f"error: {exc}"
-            data["attached"] = True
-        elif self._elm is not None:
-            try:
-                lines = self._elm.cmd("ATI")
-                data["adapter"] = lines[0].strip() if lines else None
-                data["port"] = self._elm.port
-                data["status"] = "connected"
-            except Exception as exc:  # noqa: BLE001
-                data["status"] = f"error: {exc}"
-            data["attached"] = True
-        self._last_info = data
-        return data
+    def tick(self) -> float | None:
+        """Keep a held diagnostic session alive; seconds until the next call."""
+        return self._elm.tick() if self._elm is not None else None
+
+    def info(self) -> dict:
+        """Read and remember who is attached (python-OBD; the car may be silent)."""
+        self._last_info = obd_generic.connection_info(self.obd())
+        return self.cached_info()
 
     def cached_info(self) -> dict:
-        """Last known adapter info — never touches the adapter."""
-        if self._last_info is not None:
-            return dict(self._last_info)
-        return {"port": getattr(self.port, "port", None) or self.port,
-                "attached": self.attached}
+        """Last known adapter info. Never touches the adapter."""
+        return {"port": self.port, "status": None, "protocol": None, "adapter": None,
+                "voltage": None, "vin": None, **self._last_info, "attached": self.attached}
 
     def close(self) -> None:
         self._close_elm()
         self._close_conn()
+        self._last_info = {}
 
 
 def list_serial_ports() -> list[str]:
@@ -440,6 +474,17 @@ def list_serial_ports() -> list[str]:
 # --------------------------------------------------------------------------- #
 # the worker
 # --------------------------------------------------------------------------- #
+def _resolve(future: concurrent.futures.Future, result=None, error=None) -> None:
+    """Settle a future; the client may have cancelled it a moment ago."""
+    try:
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(result)
+    except concurrent.futures.InvalidStateError:
+        pass
+
+
 class BusWorker:
     """One thread, one job at a time, cooperative cancellation.
 
@@ -456,59 +501,36 @@ class BusWorker:
         self.store_factory = store_factory
         self._store = None
         self._store_ready = False
-        self._queue: "queue.Queue[Job | None]" = queue.Queue()
-        self._lock = threading.Lock()
+        self._wake = threading.Condition()
+        self._pending: deque[Job] = deque()
         self._jobs: dict[str, Job] = {}
-        self._order: list[str] = []
         self._active: Job | None = None
         self._thread: threading.Thread | None = None
-        self._stopping = threading.Event()
+        self._stopping = False
 
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> None:
-        """Start (or restart) the worker.
-
-        Restart is only allowed once the previous thread has actually finished;
-        a dead thread is reaped here and any stale stop sentinel is discarded so
-        a fresh worker cannot consume it and exit immediately.
-        """
-        with self._lock:
-            if self._thread is not None:
-                if self._thread.is_alive():
-                    return
-                self._thread.join(timeout=0)
-                self._thread = None
-            self._drain_sentinels()
-            self._stopping.clear()
+        """Start (or restart) the worker; a no-op while it is still running."""
+        with self._wake:
+            if self.running:
+                return
+            self._stopping = False
             self._thread = threading.Thread(target=self._run, name="pacifica-bus", daemon=True)
             self._thread.start()
 
-    def _drain_sentinels(self) -> None:
-        """Drop stop sentinels left over from an earlier stop()."""
-        while True:
-            try:
-                item = self._queue.get_nowait()
-            except queue.Empty:
-                return
-            if item is not None:
-                self._queue.put(item)  # preserve real work; sentinels are always last
-                return
+    def request_stop(self) -> None:
+        """Ask every job and the worker to finish, without waiting."""
+        with self._wake:
+            self._stopping = True
+            self._wake.notify_all()
+        self.cancel_all()
 
     def stop(self, timeout: float = 5.0) -> None:
         """Ask the worker to finish. The *worker* closes the adapter when it does."""
-        already_stopping = self._stopping.is_set()
-        self._stopping.set()
-        self.cancel_all()
-        if not already_stopping:
-            self._queue.put(None)  # exactly one sentinel per shutdown
+        self.request_stop()
         thread = self._thread
         if thread is not None:
             thread.join(timeout=timeout)
-            if not thread.is_alive():
-                with self._lock:
-                    if self._thread is thread:
-                        self._thread = None
-                self._drain_sentinels()
 
     @property
     def running(self) -> bool:
@@ -518,31 +540,28 @@ class BusWorker:
     def submit(self, fn: Callable[[JobContext], Any], *, name: str = "job",
                exclusive: bool = False, holds_bus: bool = False,
                job_id: str | None = None) -> Job:
-        import concurrent.futures
+        """Queue ``fn``. Raises :class:`BusBusy` rather than wait behind a stream.
 
-        with self._lock:
-            if self._stopping.is_set():
+        A stream that is queued but not yet running counts as the holder too:
+        whatever queued behind it would wait for as long as someone watches.
+        """
+        with self._wake:
+            if self._stopping:
                 raise BusBusy("the bus worker is shutting down")
-            if self._active is not None and self._active.holds_bus:
-                raise BusBusy(
-                    f"the adapter is busy with '{self._active.name}'; stop it first"
-                )
-            if exclusive and (self._active is not None or not self._queue.empty()):
+            waiting = [*([self._active] if self._active else []), *self._pending]
+            holder = next((job for job in waiting if job.holds_bus), None)
+            if holder is not None:
+                raise BusBusy(f"the adapter is busy with '{holder.name}'; stop it first")
+            if exclusive and waiting:
                 raise BusBusy("another bus operation is queued or running")
-            if not exclusive and self._queue.qsize() >= MAX_QUEUED_JOBS:
+            if len(self._pending) >= MAX_QUEUED_JOBS:
                 raise BusBusy(f"too many queued bus operations ({MAX_QUEUED_JOBS})")
-            job = Job(
-                id=job_id or uuid.uuid4().hex[:12],
-                name=name,
-                cancel=threading.Event(),
-                future=concurrent.futures.Future(),
-                body=fn,
-                holds_bus=holds_bus,
-            )
+            job = Job(id=job_id or uuid.uuid4().hex[:12], name=name, cancel=threading.Event(),
+                      future=concurrent.futures.Future(), body=fn, holds_bus=holds_bus)
             self._jobs[job.id] = job
-            self._order.append(job.id)
             self._prune()
-            self._queue.put(job)
+            self._pending.append(job)
+            self._wake.notify_all()
         return job
 
     def _prune(self) -> None:
@@ -552,19 +571,14 @@ class BusWorker:
         to cancel it (and ``cancel_all`` could no longer find it), so unfinished
         work is always retained.
         """
-        if len(self._order) <= MAX_TRACKED_JOBS:
-            return
-        finished = [
-            jid for jid in self._order
-            if (job := self._jobs.get(jid)) is not None
-            and job.state in ("done", "error", "cancelled")
-        ]
-        for jid in finished[:len(self._order) - MAX_TRACKED_JOBS]:
-            self._jobs.pop(jid, None)
-            self._order.remove(jid)
+        excess = len(self._jobs) - MAX_TRACKED_JOBS
+        if excess > 0:
+            finished = [jid for jid, job in self._jobs.items() if job.finished is not None]
+            for jid in finished[:excess]:
+                del self._jobs[jid]
 
     def get(self, job_id: str) -> Job | None:
-        with self._lock:
+        with self._wake:
             return self._jobs.get(job_id)
 
     def store(self):
@@ -586,40 +600,38 @@ class BusWorker:
         return self._active is not None
 
     def jobs(self) -> list[Job]:
-        with self._lock:
-            return [self._jobs[jid] for jid in self._order if jid in self._jobs]
+        with self._wake:
+            return list(self._jobs.values())
 
     def cancel(self, job_id: str) -> bool:
-        job = self.get(job_id)
-        if job is None:
-            return False
-        job.cancel.set()
-        if job.state == "queued":
-            job.state = "cancelled"
+        with self._wake:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return False
+            job.cancel.set()
+            never_ran = job in self._pending
+            if never_ran:
+                self._pending.remove(job)
+                job.state, job.finished = "cancelled", time.time()
+        if never_ran:
             job.channel.close("cancelled")
-            if not job.future.done():
-                job.future.set_exception(JobCancelled("cancelled before start"))
-        return True
-
-    def cancel_active(self) -> bool:
-        if self._active is None:
-            return False
-        self._active.cancel.set()
+            _resolve(job.future, error=JobCancelled("cancelled before start"))
         return True
 
     def cancel_all(self) -> None:
         for job in self.jobs():
-            if job.state in ("queued", "running"):
+            if job.finished is None:
                 self.cancel(job.id)
 
     def status(self) -> dict:
-        active = self._active
-        with self._lock:
-            queued = self._queue.qsize()
+        with self._wake:
+            queued = len(self._pending)
+            # A job that was accepted owns the bus, even before its thread wakes up.
+            holder = self._active or (self._pending[0] if self._pending else None)
         return {
-            "busy": active is not None,
-            "holder": active.name if active is not None else None,
-            "holder_id": active.id if active is not None else None,
+            "busy": holder is not None,
+            "holder": holder.name if holder is not None else None,
+            "holder_id": holder.id if holder is not None else None,
             "queued": queued,
             "bus": self.bus,
             "attached": bool(getattr(self.backend, "attached", False)),
@@ -628,55 +640,73 @@ class BusWorker:
     # -- thread ------------------------------------------------------------
     def _run(self) -> None:
         try:
-            while not self._stopping.is_set():
-                job = self._queue.get()
-                if job is None:
-                    break
-                if job.cancel.is_set():
-                    job.state = "cancelled"
-                    job.channel.close("cancelled")
-                    if not job.future.done():
-                        job.future.set_exception(JobCancelled("cancelled before start"))
-                    continue
-                with self._lock:
-                    self._active = job
-                job.state = "running"
-                job.started = time.time()
-                job.publish("status", {"state": "running", "job": job.id, "name": job.name})
-                try:
-                    result = self._invoke(job)
-                    job.result = result
-                    job.state = "cancelled" if job.cancel.is_set() else "done"
-                    if not job.future.done():
-                        job.future.set_result(result)
-                except JobCancelled:
-                    job.state = "cancelled"
-                    if not job.future.done():
-                        job.future.set_exception(JobCancelled("cancelled"))
-                except BaseException as exc:  # noqa: BLE001 - report, never kill the thread
-                    job.state = "cancelled" if job.cancel.is_set() else "error"
-                    job.error = _describe_error(exc)
-                    job.publish("error", job.error)
-                    if not job.future.done():
-                        job.future.set_exception(exc)
-                finally:
-                    job.finished = time.time()
-                    job.publish("status", {"state": job.state, "job": job.id,
-                                           "duration_ms": job.duration_ms})
-                    if job.state != "cancelled":
-                        job.publish("done", {"state": job.state})
-                    job.channel.close(job.state)
-                    with self._lock:
-                        self._active = None
+            while (job := self._next_job()) is not None:
+                self._run_job(job)
         finally:
             # The worker owns the port for its whole life, so it is also the only
-            # place the adapter is closed — even if stop() gave up waiting.
-            with self._lock:
-                self._active = None
+            # place the adapter is closed, even if stop() gave up waiting.
             try:
                 self.backend.close()
             except Exception:  # noqa: BLE001 - shutdown must not raise
                 pass
+
+    def _next_job(self) -> Job | None:
+        """Wait for work, keeping a held diagnostic session alive meanwhile."""
+        while True:
+            delay = self._tick()
+            with self._wake:
+                if not self._pending and not self._stopping:
+                    self._wake.wait(delay)
+                if self._stopping:
+                    return None
+                if self._pending:
+                    # Taken and made active in one step, so submit() never sees a gap.
+                    self._active = job = self._pending.popleft()
+                    job.state, job.started = "running", time.time()
+                    return job
+
+    def _tick(self) -> float | None:
+        tick = getattr(self.backend, "tick", None)
+        try:
+            return tick() if tick is not None else None
+        except (AdapterError, Elm327Error):
+            self._drop_if_lost()
+            return None
+
+    def _drop_if_lost(self) -> None:
+        drop = getattr(self.backend, "drop_if_lost", None)
+        if drop is not None:
+            drop()
+
+    def _run_job(self, job: Job) -> None:
+        job.publish("status", {"state": "running", "job": job.id, "name": job.name})
+        result, error = None, None
+        try:
+            result = self._invoke(job)
+        except BaseException as exc:  # noqa: BLE001 - report, never kill the thread
+            error = exc
+        try:
+            self._drop_if_lost()
+        except Exception:  # noqa: BLE001 - tidying up must not lose the result
+            pass
+        if job.cancel.is_set() or isinstance(error, JobCancelled):
+            state = "cancelled"
+        else:
+            state = "done" if error is None else "error"
+        # Everything visible is final, and the bus is free, before anyone waiting on
+        # the future wakes up: they may well submit the next job at once.
+        with self._wake:
+            job.result, job.state, job.finished = result, state, time.time()
+            if error is not None and state == "error":
+                job.error = errors.from_exception(error).envelope()["error"]
+            self._active = None
+        if job.error is not None:
+            job.publish("error", {"error": job.error})
+        job.publish("status", {"state": state, "job": job.id, "duration_ms": job.duration_ms})
+        if state != "cancelled":
+            job.publish("done", {"state": state})
+        job.channel.close(state)
+        _resolve(job.future, result, error)
 
     def _invoke(self, job: Job) -> Any:
         if job.body is None:
@@ -701,12 +731,18 @@ class _FakeQuantity:
         return str(self)
 
 
+class _FakeMessage:
+    def __init__(self, data: bytes):
+        self.data = data
+
+
 class _FakeResp:
-    def __init__(self, value=None):
+    def __init__(self, value=None, payload: str | None = None):
         self.value = value
+        self.messages = [_FakeMessage(bytes.fromhex(payload))] if payload else []
 
     def is_null(self) -> bool:
-        return self.value is None
+        return self.value is None and not self.messages
 
 
 class _FakeCommand:
@@ -754,7 +790,9 @@ class FakeAdapter:
                  refuse_filter: bool = False,
                  adapter_id: str = "STN1170 v4.3.2",
                  seeds: dict[str, str] | None = None,
-                 security_accept: bool = True):
+                 security_accept: bool = True,
+                 buses: dict[str, str] | None = None,
+                 require_unlock: bool = False):
         # modules: request id -> response id
         self.modules = modules or {"7E0": 0x7E8, "7E1": 0x7E9, "7E2": 0x7EA, "7E7": 0x7EF}
         self.vin = vin
@@ -773,6 +811,11 @@ class FakeAdapter:
         # ECU reject it to exercise the "rejected, not unlocked" path).
         self.seeds = seeds or {}
         self.security_accept = security_accept
+        # Modules not named here answer on whichever bus is selected.
+        self.buses = buses or {}
+        # Refuse writes and routines until a key was accepted in this session.
+        self.require_unlock = require_unlock
+        self.unlocked: set[str] = set()
         self.commands: list[str] = []
         self.seed_requests: list[tuple[str, str]] = []
         self.keys_sent: list[dict] = []
@@ -785,6 +828,10 @@ class FakeAdapter:
         self.closed = False
 
     # -- helpers -----------------------------------------------------------
+    def _present(self, header: str | None) -> bool:
+        bus = self.bus or "can-c"  # what the adapter is on before any selection
+        return header in self.modules and self.buses.get(header, bus) == bus
+
     def _response_id(self, header: str) -> str | None:
         if header in self.modules:
             return "%03X" % self.modules[header]
@@ -794,12 +841,13 @@ class FakeAdapter:
             return None  # unmapped (e.g. broadcast 7DF): no responder to speak for
 
     def _probe_response(self, header: str, command: str) -> list[str] | None:
-        if header not in self.modules:
+        if not self._present(header):
             return ["NO DATA"]  # only the configured ECUs answer
         response = self._response_id(header)
         if response is None or header in self.refuse:
             return ["NO DATA"]
         if command == "1003":
+            self.unlocked.discard(header)  # entering a session locks the module again
             return _isotp_lines(response, "5003003201F4")
         if command == "22F100":
             return _isotp_lines(response, "62F10000C6")
@@ -824,7 +872,7 @@ class FakeAdapter:
         return None
 
     def _custom_did(self, header: str, command: str) -> list[str] | None:
-        if header not in self.modules:
+        if not self._present(header):
             return None
         table = self.dids.get(header)
         if not table:
@@ -870,7 +918,7 @@ class FakeAdapter:
         if self.header is None:
             return ["NO DATA"]
         # -- guarded services (0x27 / 0x2E / 0x31) -------------------------
-        if command.startswith("27") and len(command) >= 4 and self.header in self.modules:
+        if command.startswith("27") and len(command) >= 4 and self._present(self.header):
             response = self._response_id(self.header)
             if response is None:
                 return ["NO DATA"]
@@ -883,9 +931,13 @@ class FakeAdapter:
             self.keys_sent.append({"module": self.header, "level": level,
                                    "key": key, "bus": self.bus})
             if self.security_accept:
+                self.unlocked.add(self.header)
                 return _isotp_lines(response, "67" + level)
             return _isotp_lines(response, "7F2722")
-        if command.startswith("2E") and len(command) >= 6 and self.header in self.modules:
+        if self.require_unlock and command[:2] in ("2E", "31") \
+                and self._present(self.header) and self.header not in self.unlocked:
+            return _isotp_lines(self._response_id(self.header) or "", "7F%s33" % command[:2])
+        if command.startswith("2E") and len(command) >= 6 and self._present(self.header):
             response = self._response_id(self.header)
             if response is None:
                 return ["NO DATA"]
@@ -894,7 +946,7 @@ class FakeAdapter:
                                 "data": command[6:], "request": command,
                                 "bus": self.bus})
             return _isotp_lines(response, "6E" + did)
-        if command.startswith("31") and len(command) >= 8 and self.header in self.modules:
+        if command.startswith("31") and len(command) >= 8 and self._present(self.header):
             response = self._response_id(self.header)
             if response is None:
                 return ["NO DATA"]
@@ -921,8 +973,12 @@ class FakeAdapter:
 class FakeOBD:
     """python-OBD lookalike for tests and demo mode."""
 
-    def __init__(self, *, vin: str = FAKE_VIN):
+    def __init__(self, *, vin: str = FAKE_VIN, values: dict | None = None,
+                 replies: dict[str, str] | None = None):
         self.vin = vin
+        self.values = values or {}
+        # Raw replies by request, for what is judged from the bytes (freeze frame).
+        self.replies = {"020200": "4202000000", **(replies or {})}
         self.closed = False
         self._connected = True
         self._tick = 0
@@ -943,7 +999,6 @@ class FakeOBD:
             _FakeCommand("CLEAR_DTC", "04", "Clear DTCs and freeze frame (WRITE)"),
         ]
         self.queried: list[str] = []
-        self.interface = _FakeInterface()
 
     def port_name(self) -> str:
         return "/dev/cu.fake"
@@ -957,7 +1012,7 @@ class FakeOBD:
     def is_connected(self) -> bool:
         return self._connected
 
-    def query(self, command):
+    def query(self, command, force: bool = False):
         name = getattr(command, "name", str(command))
         self.queried.append(name)
         # A slow waveform so the demo's live chart is not a flat line.
@@ -981,28 +1036,24 @@ class FakeOBD:
             "GET_DTC": [("P0300", "Random/Multiple Cylinder Misfire Detected")],
             "GET_CURRENT_DTC": [],
             "GET_PERMANENT_DTC": [],
-            "STATUS": _FakeStatus(),
-            "FREEZE_DTC": None,
+            "STATUS": FakeStatus(),
         }
-        return _FakeResp(table.get(name))
+        table.update(self.values)
+        request = getattr(command, "command", b"")
+        reply = self.replies.get(bytes(request).decode("ascii")) \
+            if isinstance(request, bytes) else None
+        return _FakeResp(None if reply else table.get(name), reply)
 
     def close(self) -> None:
         self.closed = True
 
 
-class _FakeInterface:
-    """Only what ``service.obd_freeze`` needs (mode-02 raw requests)."""
-
-    def send_and_parse(self, request: str):
-        return []
-
-
-class _FakeStatus:
+class FakeStatus:
     """Shaped like python-OBD's ``Status``: scalar fields + monitor objects."""
 
-    def __init__(self):
+    def __init__(self, mil: bool = False):
         self.ignition_type = "spark"
-        self.MIL = False
+        self.MIL = mil
         self.DTC_count = 1
         self.misfire = _FakeMonitor(True, True)
         self.components = _FakeMonitor(True, False)
@@ -1021,31 +1072,46 @@ class FakeBackend:
     def __init__(self, adapter: FakeAdapter | None = None, conn: FakeOBD | None = None):
         self._adapter = adapter or FakeAdapter()
         self._conn = conn or FakeOBD(vin=self._adapter.vin)
+        self._keeper = SessionKeeper(self._adapter)
+        self.port = "/dev/cu.fake"
+        self.attached = True
         self.generation = 0
-        self._info = {
-            "port": "/dev/cu.fake",
-            "status": "Car connected",
-            "protocol": "6",
-            "adapter": self._adapter.adapter_id,
-            "voltage": {"value": 12.4, "unit": "V"},
-            "vin": self._adapter.vin,
-        }
 
-    @property
-    def attached(self) -> bool:
-        return True
+    def _attach(self) -> None:
+        if not self.attached:
+            self.attached = True
+            self.generation += 1
+            self._adapter.closed = self._conn.closed = False
+            self._keeper = SessionKeeper(self._adapter)
 
     def uds(self):
-        return self._adapter
+        self._attach()
+        return self._keeper
 
     def obd(self):
+        self._attach()
         return self._conn
 
-    def info(self) -> dict:
-        return dict(self._info)
+    def configure(self, **changes) -> None:
+        """Accept a connect request; there is no port to change."""
 
-    cached_info = info
+    def tick(self) -> float | None:
+        return self._keeper.tick()
+
+    def info(self) -> dict:
+        self._attach()
+        return self.cached_info()
+
+    def cached_info(self) -> dict:
+        if not self.attached:
+            return {"port": self.port, "attached": False}
+        return {"port": self.port, "attached": True, "status": "Car connected", "link": "car",
+                "protocol": "6", "adapter": self._adapter.adapter_id,
+                "voltage": {"value": 12.4, "unit": "V"}, "vin": self._adapter.vin}
 
     def close(self) -> None:
+        if self.attached:
+            self.attached = False
+            self.generation += 1
         self._adapter.close()
         self._conn.close()

@@ -98,7 +98,7 @@ def test_deny_reasons_and_pointers():
     for command in ("2F", "3D", "34", "35", "36", "37"):
         decision = g.classify(command)
         assert decision.tier == g.DENY
-        assert "not exposed in the browser" in decision.reason, command
+        assert "is never sent from here" in decision.reason, command
 
     flow = g.classify("ATFCSM1")
     assert flow.tier == g.DENY and "flow control" in flow.reason

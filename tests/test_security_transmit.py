@@ -4,17 +4,16 @@ Codex (adversarial review) showed a window: ``consume`` returns a positive
 decision, the caller then configures the bus and opens a diagnostic session, and
 during those seconds the lease can expire or be superseded — yet the key still
 went out. ``SecurityLeaseStore.authorize`` closes that window, and
-``send_security_key_guarded`` calls it immediately before the write. These tests
+``diag_session.confirm_unlock`` calls it immediately before the write. These tests
 pin both halves.
 
     uv run python tests/test_security_transmit.py
 """
 from __future__ import annotations
 
-from unittest import mock
-
 from pacifica_obd import security as policy
-from pacifica_obd.web import service
+from pacifica_obd.diag_session import SessionKeeper, confirm_unlock, prepare_unlock
+from pacifica_obd.web.bus import FakeAdapter
 
 MODULE, LEVEL, BUS, GEN = "7E0", 1, "can-c", "gen-1"
 
@@ -105,54 +104,42 @@ def test_authorize_is_single_use():
     assert again.status == "consumed", again
 
 
-def test_guard_calls_authorize_before_it_writes_anything():
-    """The refusal must happen with the session already open but before the write."""
-    order: list[str] = []
-
-    def refusing():
-        order.append("authorize")
-        return policy.SendKeyDecision(False, "expired", "the held seed expired")
-
-    with mock.patch.object(service, "require_extended_session",
-                           return_value=("7E0", "7E8")), \
-            mock.patch.object(service, "uds_send_security_key") as transmit, \
-            mock.patch.object(service, "_ensure_live"):
-        try:
-            service.send_security_key_guarded(
-                object(), bus=BUS, module=MODULE, level=LEVEL, key_hex="E0E2DC58",
-                authorize=refusing)
-        except policy.SendRefused as exc:
-            order.append("refused")
-            assert "expired" in str(exc)
-        else:  # pragma: no cover
-            raise AssertionError("a refused authorisation must not transmit")
-    assert order == ["authorize", "refused"]
-    transmit.assert_not_called()
+def _prepared(clock):
+    """A previewed key on a scripted module, with everything on one clock."""
+    adapter = FakeAdapter(modules={"744": 0x4C4})
+    keeper = SessionKeeper(adapter, clock=clock)
+    leases = policy.SecurityLeaseStore(ttl_s=60.0, clock=clock)
+    target = {"bus": BUS, "module": "744", "level": LEVEL, "generation": GEN}
+    preview = prepare_unlock(keeper, leases, **target, timeout_ms=10,
+                             provider=lambda seed, **_context: 0x11223344)
+    assert preview["status"] == "preview" and adapter.keys_sent == [], preview
+    return adapter, keeper, leases, preview["token"], target
 
 
-def test_guard_transmits_only_after_a_positive_authorisation():
-    order: list[str] = []
+def test_confirm_authorizes_after_the_session_is_checked_and_before_the_key():
+    """A lease that lapses while the module is addressed must still stop the key."""
+    clock = Clock()
+    adapter, keeper, leases, token, target = _prepared(clock)
+    consume = leases.consume
 
-    def allowing():
-        order.append("authorize")
-        return policy.SendKeyDecision(True, "ok", "authorised at transmit",
-                                      seed="A1B2C3D4")
+    def consume_then_lapse(*args, **kwargs):
+        decision = consume(*args, **kwargs)
+        clock.now += 61.0
+        return decision
 
-    def fake_transmit(adapter, level, key_hex, **kwargs):
-        order.append("transmit")
-        return {"status": "ok", "unlocked": True}
+    leases.consume = consume_then_lapse
+    result = confirm_unlock(keeper, leases, token, **target, timeout_ms=10)
+    assert result["status"] == "expired" and result["sent"] is False, result
+    assert adapter.keys_sent == []
 
-    with mock.patch.object(service, "require_extended_session",
-                           return_value=("7E0", "7E8")), \
-            mock.patch.object(service, "uds_send_security_key",
-                              side_effect=fake_transmit), \
-            mock.patch.object(service, "_ensure_live"):
-        result = service.send_security_key_guarded(
-            object(), bus=BUS, module=MODULE, level=LEVEL, key_hex="E0E2DC58",
-            authorize=allowing)
-    assert order == ["authorize", "transmit"]
-    assert result["sent"] is True
-    assert result["request"] == "2702E0E2DC58"
+
+def test_confirm_transmits_exactly_once_after_a_positive_authorisation():
+    adapter, keeper, leases, token, target = _prepared(Clock())
+    result = confirm_unlock(keeper, leases, token, **target, timeout_ms=10)
+    assert result["sent"] is True and result["request"] == "270211223344", result
+    again = confirm_unlock(keeper, leases, token, **target, timeout_ms=10)
+    assert again["status"] == "consumed" and again["sent"] is False, again
+    assert len(adapter.keys_sent) == 1
 
 
 def test_reserve_stops_an_older_seed_inheriting_the_newest_epoch():

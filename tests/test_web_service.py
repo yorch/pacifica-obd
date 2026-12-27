@@ -16,7 +16,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from pacifica_obd import cli  # noqa: E402
+from pacifica_obd import capture, cli  # noqa: E402
 from pacifica_obd.web import service  # noqa: E402
 from pacifica_obd.web.bus import FAKE_VIN, FakeAdapter, FakeOBD  # noqa: E402
 
@@ -46,7 +46,8 @@ def test_a_refused_receive_filter_is_not_read_through():
     result = service.read_module_dtcs(adapter, bus="can-c", start=0x7E0, end=0x7E1, timeout_ms=10)
     # The adapter would not accept a responder filter, so the module is reported
     # as not addressable rather than read through the previous module's filter.
-    assert all(row["status"] == "no_response" for row in result["modules"]), result["modules"]
+    assert all(row["status"] == "not_read" for row in result["modules"]), result["modules"]
+    assert result["total_dtcs"] is None  # never "0 codes" when nothing was read
     assert any(command == "ATAR" for command in adapter.commands)
 
     # Discovery is tolerant (it clears the filter and still reports what answered),
@@ -119,8 +120,8 @@ def test_capture_snapshot_collects_modules_dtcs_and_readings():
     session_id = store.start_session("capture", {})
     try:
         adapter = FakeAdapter()
-        snapshot = service.capture_snapshot(
-            adapter, buses=["can-c"], start=0x7E0, end=0x7E1, timeout_ms=10,
+        snapshot = capture.capture_snapshot(
+            adapter, bus="can-c", start=0x7E0, end=0x7E1, timeout_ms=10,
             store=store, session_id=session_id,
         )
         assert snapshot["aborted"] is None
@@ -147,7 +148,7 @@ def test_capture_reports_a_partial_run_instead_of_raising():
                 raise Elm327Error("serial write failed: device not configured")
             return super().cmd(command, wait)
 
-    snapshot = service.capture_snapshot(DyingAdapter(), buses=["can-c"],
+    snapshot = capture.capture_snapshot(DyingAdapter(), bus="can-c",
                                         start=0x7E0, end=0x7E0, timeout_ms=10)
     assert "device not configured" in (snapshot["aborted"] or "")
 

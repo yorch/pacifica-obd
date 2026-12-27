@@ -221,6 +221,25 @@ def test_an_older_database_still_opens():
     assert dump["modules"][0]["dtc_status"] == "ok" and dump["totals"]["dtcs"] == 1, dump
 
 
+def test_an_unfinished_session_rebuilds_as_a_partial_report():
+    folder = Path(tempfile.mkdtemp())
+    store = Store(folder / "s.db", folder / "s.jsonl")
+    for status, partial in (("ok", False), ("error", True), ("exit 3", True),
+                            ("interrupted", True), ("cancelled", True)):
+        session = store.start_session("capture", {})
+        store.finish_session(session, status)
+        assert bool(capture.dump_from_session(store, session)["aborted"]) is partial, status
+
+
+def test_an_unknown_ai_price_is_not_stored_as_free():
+    folder = Path(tempfile.mkdtemp())
+    store = Store(folder / "s.db", folder / "s.jsonl")
+    store.ai_record_usage("custom", "model", 10, 5, None)
+    store.ai_record_usage("local", "model", 10, 5, 0.0)
+    costs = [row["cost_est"] for row in store.query("SELECT cost_est FROM ai_usage ORDER BY id")]
+    assert costs == [None, 0.0], costs
+
+
 def test_formats_are_checked_before_work():
     assert report.check_formats("JSON, html,") == ["json", "html"]
     for bad in ("pdf", "json,pdf", "", []):

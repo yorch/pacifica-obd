@@ -45,27 +45,15 @@ async def dump(request: Request, body: ReportDumpRequest):
     start = deps.parse_can_id(body.start)
     end = deps.parse_can_id(body.end)
     timeout_ms = deps.parse_timeout_ms(body.timeout_ms)
-    formats = [fmt.lower() for fmt in body.formats if fmt]
-    if not formats:
-        raise errors.validation("at least one format is required")
+    formats = reports_mod.check_formats(body.formats)  # before a scan of minutes
+    vin = deps.parse_vin(body.vin)
 
     def job(ctx):
-        session_id = ctx.open_session("dump", body.model_dump())
-        try:
-            result = reports_mod.build_web_dump(
-                ctx, bus=body.bus, start=start, end=end, timeout_ms=timeout_ms,
-                generic=body.generic, uds=body.uds, vin=body.vin,
-            )
-            if ctx.store is not None and result.get("vehicle", {}).get("vin"):
-                vehicle = result["vehicle"]
-                ctx.store.upsert_vehicle(
-                    vehicle["vin"], make=vehicle.get("make"), model=vehicle.get("model"),
-                    year=vehicle.get("year"), profile_id=vehicle.get("profile_id"),
-                    powertrain=vehicle.get("powertrain"),
-                )
-            return result
-        finally:
-            ctx.close_session(session_id, "ok", None)
+        with ctx.session("dump", body.model_dump()) as record:
+            return reports_mod.build_web_dump(
+                ctx, record, bus=body.bus, start=start, end=end, timeout_ms=timeout_ms,
+                generic=body.generic, uds=body.uds, vin=vin, assumed_vin=body.assumed_vin,
+                allow_vin_mismatch=body.allow_vin_mismatch)
 
     result = await deps.run_job(worker, "reports-dump", job, timeout_s=900.0)
     stored = await asyncio.to_thread(_registry(request).add, result, formats, source="live")
@@ -79,7 +67,7 @@ async def list_reports(request: Request):
 
 @router.post("/reports/from-session", summary="Rebuild a dump from a stored session")
 async def from_session(request: Request, body: ReportFromSessionRequest):
-    formats = [fmt.lower() for fmt in body.formats if fmt] or ["json", "html"]
+    formats = reports_mod.check_formats(body.formats)
     store = await asyncio.to_thread(_open_store)
     try:
         dump = await asyncio.to_thread(reports_mod.dump_from_session, store, body.session_id)
@@ -97,12 +85,7 @@ async def compare(request: Request, body: CompareRequest):
         second = await asyncio.to_thread(reports_mod.dump_from_session, store, body.b)
     finally:
         await asyncio.to_thread(store.close)
-    diff = reports_mod.compare_sessions(first, second)
-    if first.get("session"):
-        diff["a"]["session"] = first["session"]
-    if second.get("session"):
-        diff["b"]["session"] = second["session"]
-    return diff
+    return reports_mod.compare_sessions(first, second)
 
 
 @router.get("/reports/{report_id}", summary="Report metadata")

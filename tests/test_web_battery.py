@@ -56,7 +56,8 @@ def run(fn):
 
 
 async def with_client(app, coro):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url=BASE) as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=BASE,
+                           headers={"X-Pacifica-Request": "1"}) as client:
         try:
             return await coro(client)
         finally:
@@ -364,6 +365,30 @@ def test_recording_writes_samples_but_never_a_bus_write():
     functional = [c.upper() for c in adapter.commands if not c.upper().startswith(("AT", "ST"))]
     assert not [c for c in functional if c[:2] in ("2E", "31", "27")], functional
     print("    recording: rows persisted to the local DB, still no bus write")
+
+
+def test_a_pack_current_can_be_negative_and_one_byte_values_decode():
+    from pacifica_obd.web.routes import battery
+
+    record = {"status": "ok", "hex": "FF9C"}
+    assert battery._scalar(record, "F410", 0.1, signed=True)["value"] == -10.0
+    assert battery._scalar(record, "F410", 0.1)["value"] == 6543.6
+    assert battery._scalar({"status": "ok", "hex": "B0"}, "F40E", 0.5)["value"] == 88.0
+    preset = battery._validate_preset({"current_did": "F410"})
+    assert preset["current_signed"] is True  # charging and discharging differ in sign
+    assert battery._validate_preset({"current_signed": False})["current_signed"] is False
+
+
+def test_a_saved_preset_is_private():
+    import stat
+
+    from pacifica_obd.web.routes import battery
+
+    os.environ["PACIFICA_OBD_HOME"] = os.path.join(tempfile.mkdtemp(), "new")
+    assert battery.save_preset(battery._validate_preset({})) is True
+    path = battery._preset_path()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
 
 
 if __name__ == "__main__":

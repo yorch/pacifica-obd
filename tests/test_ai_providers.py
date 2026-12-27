@@ -18,15 +18,15 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:
     import httpx  # noqa: F401
-    from httpx import ASGITransport, AsyncClient
 except ImportError:  # pragma: no cover
     print("the [web] extra is required: uv run --extra web python tests/test_ai_providers.py")
     raise SystemExit(2)
 
+import ai_support as support  # noqa: E402
 from pacifica_obd.web import errors  # noqa: E402
 from pacifica_obd.web.ai import config as ai_config  # noqa: E402
 from pacifica_obd.web.ai import keys as ai_keys  # noqa: E402
@@ -463,8 +463,8 @@ def test_anthropic_model_discovery_is_available_and_falls_back():
     assert getattr(provider2, "supports_model_discovery", False) is True
 
 
-def test_anthropic_listing_parses_the_api_and_falls_back_on_failure():
-    """A real listing is returned; an unreachable endpoint degrades to the model."""
+def test_anthropic_listing_parses_the_api_and_reports_a_failure():
+    """A real listing is returned; a failure is not disguised as a list of one model."""
     import asyncio
     import json as _json
 
@@ -486,8 +486,12 @@ def test_anthropic_listing_parses_the_api_and_falls_back_on_failure():
                            key="sk-ant-x-123456")
     other._transport = httpx.MockTransport(
         lambda request: httpx.Response(500, content=b"boom"))
-    fallback = asyncio.run(other.list_models())
-    assert [row.id for row in fallback] == ["claude-x"], fallback
+    try:
+        asyncio.run(other.list_models())
+    except ProviderError as exc:
+        assert exc.code == "unavailable"
+    else:
+        raise AssertionError("a server error must not look like a working connection")
 
 
 def test_a_model_that_rejects_temperature_is_retried_without_it():
@@ -548,15 +552,13 @@ def test_public_config_redacts_url_credentials():
 
 
 def test_pretrip_requires_recorded_coverage():
-    from pacifica_obd.web.routes.ai import _pretrip_verdict
+    """The verdict is the shared one; what was not read can never make it READY."""
+    from pacifica_obd.web.ai.evidence import pretrip_verdict
 
-    empty = _pretrip_verdict([], coverage={"diagnostic": False})
-    assert empty["verdict"] == "INSUFFICIENT DATA"
-    assert _pretrip_verdict([], coverage={"diagnostic": True})["verdict"] == "READY"
-    assert _pretrip_verdict([{"code": "P0300", "module": "7E0"}],
-                            coverage={"diagnostic": True})["verdict"] == "ATTENTION"
-    assert _pretrip_verdict([{"code": "P0AA6", "module": "BPCM"}],
-                            coverage={"diagnostic": True})["verdict"] == "DO NOT DRIVE"
+    assert pretrip_verdict(None)["level"] == "INCOMPLETE"
+    checks = {"discovery": {"modules": []}, "dtcs": {"modules": []}, "generic": {},
+              "readiness": {}}
+    assert pretrip_verdict(None, checks)["level"] == "INCOMPLETE"
 
 
 # --------------------------------------------------------------------------- #
@@ -751,36 +753,16 @@ def test_a_truncated_tool_call_is_not_run():
 # the connection-test endpoint, over real HTTP against the fake provider
 # --------------------------------------------------------------------------- #
 def _isolated_env():
-    os.environ["PACIFICA_OBD_HOME"] = tempfile.mkdtemp()
-    os.environ["PACIFICA_OBD_AI_PROVIDER"] = "fake"
-    os.environ["PACIFICA_OBD_AI_MODEL"] = "fake-1"
+    support.clean_env(PACIFICA_OBD_AI_PROVIDER="fake", PACIFICA_OBD_AI_MODEL="fake-1")
 
 
-def _clear_ai_env():
-    os.environ["PACIFICA_OBD_HOME"] = tempfile.mkdtemp()
-    for name in ("PACIFICA_OBD_AI_PROVIDER", "PACIFICA_OBD_AI_MODEL",
-                 "PACIFICA_OBD_AI_BASE_URL", "PACIFICA_OBD_AI_OFFLINE"):
-        os.environ.pop(name, None)
-
-
-def _run(app, fn):
-    async def wrapper():
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
-            try:
-                return await fn(client)
-            finally:
-                app.state.worker.stop()
-
-    return asyncio.run(wrapper())
+_clear_ai_env = support.clean_env
+_run = support.run
 
 
 def test_test_endpoint_and_providers_route_over_http():
-    from pacifica_obd.web.app import create_app
-    from pacifica_obd.web.settings import Settings
-
     _isolated_env()
-    app = create_app(Settings(demo=True))
+    app = support.make_app()
 
     async def body(client):
         # The provider list carries everything a form needs.
@@ -821,11 +803,8 @@ def test_test_endpoint_and_providers_route_over_http():
 
 
 def test_config_route_round_trips_a_transient_provider():
-    from pacifica_obd.web.app import create_app
-    from pacifica_obd.web.settings import Settings
-
     _clear_ai_env()
-    app = create_app(Settings(demo=True))
+    app = support.make_app()
 
     async def body(client):
         # Switch to a hosted preset with only a key-less patch — the model and URL

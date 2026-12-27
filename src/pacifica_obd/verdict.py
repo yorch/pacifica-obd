@@ -175,13 +175,17 @@ def _assess_generic(generic, dtcs, danger, attention, missing) -> None:
         missing.append(f"The {text} could not be read")
     # Mode 03 has no "active now" bit. If a module reported the same code with one,
     # trust that; otherwise assume the worst.
-    inactive, active = set(), set()
+    inactive, active, reported = set(), set(), set()
     for record in (dtcs or {}).get("modules") or []:
         for dtc in record.get("dtcs") or []:
             state = dtc.get("state") or dtc_state(dtc.get("status"))
             (active if state == "active" else inactive).add(dtc.get("code"))
+            if state != "not_tested" and (record.get("status") or "not_read") == "ok":
+                reported.add(dtc.get("code"))
     for dtc in generic.get("stored") or []:
         code = dtc.get("code")
+        if code in reported:
+            continue  # already listed with the module that owns it
         now = code in active or code not in inactive
         system = safety_system(code)
         if now and is_misfire(code):

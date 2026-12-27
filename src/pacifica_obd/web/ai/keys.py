@@ -9,7 +9,9 @@ Rules this module exists to enforce:
 * a key is **never** logged, returned by the API, put in a report or written to
   the diagnostic store. A logging filter rewrites anything that looks like a key
   before it reaches a handler;
-* the redactor is applied to provider errors and to the "what will be sent" view.
+* a key is **bound to one endpoint**: the address it was saved for. Everything that
+  sends a key gets it from :meth:`KeyStore.key_for`, which returns nothing for any
+  other address, so changing the base URL never hands over an existing key.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import re
 import stat
 import tempfile
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 from pacifica_obd.web.ai import presets as _presets
 
@@ -32,6 +35,9 @@ __all__ = [
     "read_json_file",
     "write_json_file",
     "redact_text",
+    "literal_forms",
+    "same_endpoint",
+    "key_endpoints",
     "install_logging_filter",
     "set_logging_literals",
     "MASK",
@@ -43,8 +49,14 @@ _KEY_PATTERNS = (
     re.compile(r"sk-[A-Za-z0-9_\-]{8,}"),
     re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}"),
     re.compile(r"AIza[0-9A-Za-z_\-]{20,}"),
-    re.compile(r"(?i)\b(?:api[-_]?key|authorization|x-api-key)\b\s*[:=]\s*[\"']?([^\s\"',;]+)"),
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{8,}"),
+    # `x-api-key: v`, `{'x-api-key': 'v'}`, `{\"Authorization\": \"Bearer v\"}`: the name
+    # and value may be quoted (even escaped), and a scheme word may come first.
+    re.compile(r"""(?i)\b(?:(?:x-)?(?:goog-)?api[-_]?key|(?:proxy-)?authorization)\b
+                   (?:\\*["'])?\s*[:=]\s*(?:\\*["'])?
+                   (?:(?:bearer|basic|token)\s+)?
+                   (?:[^\s"',;\\]|\\(?!["']))+""", re.X),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]{8,}"),
+    re.compile(r"(?i)(?<=[?&])(?:key|token|access_token)=[^&\s\"'#]+"),
 )
 
 _ENV_KEYS: dict[str, tuple[str, ...]] = {
@@ -136,16 +148,71 @@ def write_json_file(data: dict, path: Path | None = None) -> Path:
 
 
 # --------------------------------------------------------------------------- #
+# which endpoint a key belongs to
+# --------------------------------------------------------------------------- #
+def _endpoint(url: str | None) -> tuple:
+    """Comparable parts of a URL; ``()`` when there is no usable one."""
+    try:
+        parts = urlsplit(str(url or "").strip())
+        port = parts.port
+    except ValueError:
+        return ()
+    if not parts.hostname:
+        return ()
+    scheme = parts.scheme.lower()
+    return (scheme, parts.hostname.lower(), port or {"https": 443, "http": 80}.get(scheme),
+            parts.path.rstrip("/"), parts.query)
+
+
+def same_endpoint(first: str | None, second: str | None) -> bool:
+    """True for two spellings of one endpoint. A different path is a different one:
+    a gateway can route each path to another party."""
+    return bool(_endpoint(first)) and _endpoint(first) == _endpoint(second)
+
+
+def key_endpoints(raw: dict) -> dict[str, str]:
+    """``{provider: endpoint}`` for every key in a config file.
+
+    A file from before endpoints were recorded gets the address its key was used
+    with: the saved base URL of the selected provider, else the preset's own.
+    ``""`` means the key was saved before any address was known.
+    """
+    recorded = raw.get("key_endpoints")
+    recorded = recorded if isinstance(recorded, dict) else {}
+    out = {}
+    for provider in raw.get("keys") or {}:
+        if isinstance(recorded.get(provider), str):
+            out[provider] = recorded[provider]
+        else:
+            saved = raw.get("base_url") if raw.get("provider") == provider else None
+            out[provider] = str(saved or _presets.default_base_url(provider) or "")
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # redaction
 # --------------------------------------------------------------------------- #
+def literal_forms(keys) -> tuple[str, ...]:
+    """Each secret as typed, JSON-escaped and percent-encoded; longest first.
+
+    Very short values are left out: masking them would shred ordinary text.
+    """
+    forms = set()
+    for key in keys:
+        text = str(key or "")
+        if len(text) >= 6:
+            forms |= {text, json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1],
+                      quote(text, safe="")}
+    return tuple(sorted(forms, key=len, reverse=True))
+
+
 def redact_text(text, extra_keys=()) -> str:
     """Mask key-shaped material in ``text``; the configured literals always win."""
     if text is None:
         return ""
     out = str(text)
-    for key in extra_keys:
-        if key and len(str(key)) >= 6:
-            out = out.replace(str(key), MASK)
+    for form in literal_forms(extra_keys):
+        out = out.replace(form, MASK)
     for pattern in _KEY_PATTERNS:
         out = pattern.sub(MASK, out)
     return out
@@ -194,7 +261,7 @@ class _RedactingFilter(logging.Filter):
         try:
             if isinstance(record.msg, str):
                 record.msg = _scrub(record.msg)
-            elif isinstance(record.msg, (dict, list, tuple)):
+            else:  # a structure, or an exception logged as the message itself
                 record.msg = _scrub_obj(record.msg)
             if record.args:
                 # Dict/list args nest, so scratch the whole structure, not just
@@ -267,26 +334,67 @@ class KeyStore:
 
     def _load(self) -> None:
         raw = read_json_file(self.path)
-        keys = raw.get("keys") or {}
+        keys = raw.get("keys")
+        keys = keys if isinstance(keys, dict) else {}
         self._keys = {str(k): str(v) for k, v in keys.items() if isinstance(v, str)}
+        self._endpoints = key_endpoints({**raw, "keys": self._keys})
 
     # -- access ------------------------------------------------------------
-    def get(self, provider: str) -> str | None:
-        for name in _ENV_KEYS.get(provider, ()):
-            value = self._env.get(name)
-            if value:
-                return value
-        return self._keys.get(provider)
+    def _env_key(self, provider: str) -> tuple[str, str] | None:
+        return next(((name, self._env[name]) for name in _ENV_KEYS.get(provider, ())
+                     if self._env.get(name)), None)
 
-    def set(self, provider: str, key: str) -> None:
+    def get(self, provider: str) -> str | None:
+        """The key in effect, to show or mask. To *send* one, use :meth:`key_for`."""
+        found = self._env_key(provider)
+        return found[1] if found else self._keys.get(provider)
+
+    def key_for(self, provider: str | None, url: str | None) -> str | None:
+        """The key for this provider **if** it was given for this endpoint, else None."""
+        if not provider:
+            return None
+        found = self._env_key(provider)
+        if found and same_endpoint(self._env_endpoint(provider, found[0]), url):
+            return found[1]
+        if same_endpoint(self._endpoints.get(provider), url):
+            return self._keys.get(provider)
+        return None
+
+    def _env_endpoint(self, provider: str, name: str) -> str:
+        """Where an environment key may go: the vendor's own address, or the base URL
+        from the *same* environment. A base URL typed on a screen never moves it."""
+        base = self._env.get("PACIFICA_OBD_AI_BASE_URL")
+        chosen = (self._env.get("PACIFICA_OBD_AI_PROVIDER") or "").strip()
+        own_name = name == "PACIFICA_OBD_AI_KEY_" + provider.upper()
+        if base and (chosen == provider or (not chosen and own_name)):
+            return base
+        return _presets.default_base_url(provider)
+
+    def refusal(self, provider: str | None, url: str | None) -> str | None:
+        """Why the configured key is not used for ``url`` (None if it is, or there is none)."""
+        if not provider or not self.get(provider) or self.key_for(provider, url):
+            return None
+        if self._env_key(provider):
+            return ("the key from the environment is not sent to this address; set "
+                    "PACIFICA_OBD_AI_PROVIDER and PACIFICA_OBD_AI_BASE_URL next to it")
+        return "the saved key belongs to a different address; enter the key again for this one"
+
+    def set(self, provider: str, key: str, endpoint: str | None = None) -> None:
+        """Save a key for ``endpoint`` (default: the address the file has for it now)."""
         if not provider or not key:
             raise KeyStoreError("provider and key are required")
         self._keys[provider] = str(key)
+        if endpoint is None:
+            raw = read_json_file(self.path)
+            endpoint = key_endpoints({**raw, "keys": {provider: key},
+                                      "key_endpoints": {}})[provider]
+        self._endpoints[provider] = endpoint
         self._persist()
 
     def delete(self, provider: str) -> bool:
         existed = provider in self._keys
         self._keys.pop(provider, None)
+        self._endpoints.pop(provider, None)
         self._persist()
         return existed
 
@@ -295,9 +403,9 @@ class KeyStore:
 
     def masked(self, provider: str) -> dict:
         """A hint only: ``{"configured": true, "hint": "…f3a2", "source": "file|env"}``."""
-        for name in _ENV_KEYS.get(provider, ()):
-            if self._env.get(name):
-                return {"configured": True, "hint": _hint(self._env[name]), "source": "env"}
+        found = self._env_key(provider)
+        if found:
+            return {"configured": True, "hint": _hint(found[1]), "source": "env"}
         value = self._keys.get(provider)
         if not value:
             return {"configured": False, "hint": None, "source": None}
@@ -341,11 +449,12 @@ class KeyStore:
             # read must not silently drop other fields or the keys themselves).
             raw = read_json_file(self.path)
         raw["keys"] = self._keys
+        raw["key_endpoints"] = self._endpoints
         write_json_file(raw, self.path)
 
 
 def _hint(value: str) -> str:
     value = str(value)
-    if len(value) <= 4:
+    if len(value) < 12:  # four characters of a short secret give too much away
         return "…"
     return "…" + value[-4:]
