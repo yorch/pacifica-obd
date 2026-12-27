@@ -40,6 +40,8 @@ PENDING_WAIT_S = 5.0
 MAX_PENDING_S = 30.0
 #: How long the adapter gets to return to its prompt after an interrupted reply.
 RESYNC_WAIT_S = 1.0
+#: How long an adapter may take to come back from a reset.
+RESET_WAIT_S = 2.0
 
 _PENDING_LINE = re.compile(r"(?:[0-9A-F]{3}|[0-9A-F]{8})037F[0-9A-F]{2}78(?:[0-9A-F]{2})*")
 
@@ -87,7 +89,7 @@ class Elm327:
     def _init(self) -> None:
         try:
             self.cmd("ATZ", wait=2.0)       # reset
-            echo = self.cmd("ATE0")         # echo off
+            echo = self._echo_off()
             self.cmd("ATL0")                # linefeeds off
             spaces = self.cmd("ATS1")       # spaces ON -> "7E8 06 50 03 ..." is parseable
         except Elm327Error as exc:
@@ -95,6 +97,21 @@ class Elm327:
         if not all(any("OK" in line.upper() for line in reply) for reply in (echo, spaces)):
             # Some other serial device: every later read would look like a silent car.
             raise Elm327Error(f"no ELM327 adapter answered on {self.port}")
+
+    def _echo_off(self) -> list[str]:
+        """Turn echo off, and line up commands with replies first if need be.
+
+        python-OBD resets the adapter as it closes and does not wait for the answer. That
+        late banner can pass for the reply to our own reset, and then every reply is one
+        behind. "OK" proves they match; without it, read on to the next prompt and ask again.
+        """
+        reply = self.cmd("ATE0")
+        for _ in range(2):
+            if any("OK" in line.upper() for line in reply):
+                break
+            self._drain_to_prompt(RESET_WAIT_S)
+            reply = self.cmd("ATE0")
+        return reply
 
     def _drain(self) -> None:
         """Wait until the bytes left the port; a signal (Ctrl-C) only restarts the wait."""

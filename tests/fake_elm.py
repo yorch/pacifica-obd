@@ -292,8 +292,11 @@ class FakeSerial:
     def close(self) -> None: ...
 
 
-def serve_pty(elm: FakeElm):
-    """Serve ``elm`` on a pseudo-terminal: returns ``(port path, stop())``."""
+def serve_pty(elm: FakeElm, *, drop_after_reset: bool = False):
+    """Serve ``elm`` on a pseudo-terminal: returns ``(port path, stop())``.
+
+    With ``drop_after_reset`` what arrived while it was resetting is lost, not queued.
+    """
     import pty
     import select
     import tty
@@ -316,7 +319,12 @@ def serve_pty(elm: FakeElm):
                 line, buffer = buffer.split(b"\r", 1)
                 last = line.decode("latin-1").strip() or last
                 elm.sent.append(last)
-                os.write(master, ("\r".join(elm.reply(last)) + "\r\r>").encode())
+                answer = "\r".join(elm.reply(last)) + "\r\r>"
+                if drop_after_reset and last.upper() == "ATZ":
+                    buffer = b""
+                    while select.select([master], [], [], 0)[0]:
+                        os.read(master, 1024)
+                os.write(master, answer.encode())
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
