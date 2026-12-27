@@ -10,6 +10,7 @@ import {
   loadingState, select, verdict, verdictLevel,
 } from "../components.js";
 import { whenOf } from "../format.js";
+import { scans } from "../scans.js";
 import { lastPretrip } from "../vehicle.js";
 import { article, configState, providerShort, savedProviders } from "../ai.js";
 
@@ -167,6 +168,7 @@ export function render(root, ctx) {
         toast(`Saved, but ${providerShort(updated, updated.provider)} is set by the environment`,
           "warn", 0);
       } else toast(`${providerShort(config, provider)} chosen`);
+      if (updated?.consent_notice) toast(updated.consent_notice, "warn", 0);
       loadConfig();
     } catch (error) { toast(error.message, "err", 0); }
   }
@@ -183,24 +185,21 @@ export function render(root, ctx) {
     return { body, foot, text: "" };
   }
 
-  // The request as it stands in the form; the preview and Send use the same one.
-  async function request() {
+  // The request as it stands in the form; the preview and Send use the same one. Which
+  // scans it is about, also for a comparison, is decided by the server.
+  function request() {
     const kind = task.value;
     const body = { message: input.value.trim(), tools: tools.checked,
       conversation_id: conversation };
-    if (kind === "compare") {
-      const { rows } = await api.dbTable("sessions", { limit: 200, order: "id", dir: "desc" });
-      const scans = rows.filter((row) => (row.read_codes === undefined
-        ? /^(dtc-all|capture|dump)$/.test(row.command) : row.read_codes));
-      if (scans.length < 2) throw new Error("There are not two saved code scans to compare yet.");
-      body.b = scans[0].id;
-      body.a = scans[1].id;
+    if (kind === "pretrip" && lastPretrip.checks) {
+      body.checks = lastPretrip.checks;
+      // So that the server can tell whether something newer was read since.
+      if (scans.check?.at) body.checks_at = new Date(scans.check.at).toISOString();
     }
-    if (kind === "pretrip" && lastPretrip.checks) body.checks = lastPretrip.checks;
     return { kind, body };
   }
 
-  on(composer, "submit", async (event) => {
+  on(composer, "submit", (event) => {
     event.preventDefault();
     if (stream || sendButton.disabled) return;
     if (!input.value.trim()) { toast("Type a question first", "warn"); input.focus(); return; }
@@ -212,11 +211,7 @@ export function render(root, ctx) {
       return;
     }
     sendButton.disabled = true;
-    let prepared;
-    try { prepared = await request(); }
-    catch (error) { toast(error.message, "err"); sendButton.disabled = false; return; }
-    if (!ctx.alive()) return;
-    const { kind, body } = prepared;
+    const { kind, body } = request();
     bubble("user", body.message);
     answer = bubble("assistant");
     mount(answer.body, loadingState("Thinking…"));
@@ -247,11 +242,7 @@ export function render(root, ctx) {
   function handleEvent(event, data) {
     if (event === "meta") {
       conversation = data.conversation_id || conversation;
-      const used = data.evidence;
-      note(used?.session_id
-        ? `Based on the codes read on ${whenOf(used.started_at)} (session #${used.session_id})`
-        : data.context === "withheld" ? "Answered without your car's data"
-          : "No saved code scan was available");
+      renderSources(data.evidence, data.context === "withheld");
       if (data.conversation_reset) {
         note("The earlier conversation is no longer kept, so this answer starts a new one.");
       }
@@ -260,7 +251,8 @@ export function render(root, ctx) {
           + "remote model is off.");
       }
       if (data.key_notice) note(`About your key: ${data.key_notice}.`);
-      renderChecked(data.verdict, data.safety_flags || []);
+      answer.checked = data.verdict;
+      renderChecked(data.show_verdict === false ? null : data.verdict, data.safety_flags || []);
     } else if (event === "token") {
       answer.text += data.text || "";
       frame ||= setTimeout(flush, 16);
@@ -274,8 +266,7 @@ export function render(root, ctx) {
       renderMeter(data);
     } else if (event === "warning") {
       if (data.code === "verdict_conflict") {
-        remark(banner("This answer sounds more reassuring than the check. Go by "
-          + "the check's own result and warnings above, not by the answer.", "warn"));
+        renderConflict(data);
       } else if (data.code !== "invalid_citations") note(data.message || data.code);
     } else if (event === "error") {
       fail(data);
@@ -292,14 +283,42 @@ export function render(root, ctx) {
     }
   }
 
+  // What the answer is based on, and how old that is.
+  function renderSources(used, withheld) {
+    const compared = used?.compared;
+    if (compared) {
+      note(`Compares the scan of ${whenOf(compared.before.started_at)} with the one of `
+        + `${whenOf(compared.after.started_at)}`);
+    }
+    for (const row of used?.sources || []) {
+      note(`${row.what} read on ${whenOf(row.started_at)}, ${row.age} (session `
+        + `#${row.session_id})${row.gaps?.length ? `: ${row.gaps.join("; ")}` : ""}`);
+    }
+    if (!used?.sources?.length) {
+      note(withheld ? "Answered without your car's data" : "No saved code scan was available");
+    }
+    for (const text of used?.notes || []) note(text);
+  }
+
+  // Above the answer, where it is read first: a long answer would push it out of sight.
+  function renderConflict({ level, reasons = [] }) {
+    const word = level ? `"${verdictLevel(level)[1]}"` : null;
+    answer.conflict = true;
+    grow(() => answer.body.before(banner("This answer sounds more reassuring than the check. "
+      + (word ? `This tool's own result is ${word}${reasons.length ? `: ${reasons[0]}` : ""}. `
+        : "") + "Go by the check, not by the answer.", level === "DO_NOT_DRIVE" ? "err" : "warn")));
+  }
+
   // Worked out by this tool, not by the model, so it stands above the answer.
   function renderChecked(result, flags) {
     if (!result && !flags.length) return;
     const [kind, word] = result ? verdictLevel(result.level) : ["warn", "Check these first"];
     const missing = result?.missing || [];
     grow(() => answer.body.before(verdict({ kind, word, eyebrow: "Worked out by this tool, not by the AI",
+      steps: result?.next_steps || [],
       reasons: [...new Set([...(result?.reasons || []), ...flags])],
-      meta: missing.length ? `Not checked: ${missing.join("; ")}` : null })));
+      meta: [missing.length ? `Not checked: ${missing.join("; ")}` : null,
+        ...(result?.based_on || [])].filter(Boolean).join(". ") || null })));
   }
 
   function flush() {
@@ -329,7 +348,8 @@ export function render(root, ctx) {
     if (!answer.text) answer.body.textContent = answer.failed ? "No answer."
       : "The model sent an empty answer.";
     announce.textContent = answer.failed ? "The assistant could not answer."
-      : "The assistant has answered.";
+      : answer.conflict ? "The assistant has answered. Warning: the answer sounds more "
+        + "reassuring than this tool's own check." : "The assistant has answered.";
     answer = null;
     stream = null;
     stopButton.hidden = true;
@@ -341,7 +361,9 @@ export function render(root, ctx) {
   function stop() {
     if (!stream) return;
     stream.close();
-    note("Stopped.");
+    note(answer.text && answer.checked && answer.checked.level !== "READY"
+      ? `Stopped. This tool's own result is "${verdictLevel(answer.checked.level)[1]}": go by `
+        + "that, not by part of an answer." : "Stopped.");
     answer.failed = !answer.text;
     finish();
   }
@@ -368,7 +390,7 @@ export function render(root, ctx) {
 
   async function preview() {
     try {
-      const { kind, body } = await request();
+      const { kind, body } = request();
       const sent = await api.aiWhatWillBeSent({ ...body, task: kind || null });
       const block = (title, text) => [h("h3", { text: title }), h("pre.code-block", { text })];
       const names = (sent.tools || []).map((item) => item.name

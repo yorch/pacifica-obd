@@ -545,7 +545,8 @@ class Store:
                 self._query("SELECT name FROM pragma_table_info(?)", (table,))]
 
     def sessions(self, limit: int = 50, offset: int = 0) -> list[dict]:
-        """Newest first, each with ``read_codes`` (bool) and ``sample_count`` (int)."""
+        """Newest first, each with ``read_codes``, ``read_module_codes`` (bool) and
+        ``sample_count`` (int)."""
         return self._sessions("", (), limit, offset)
 
     def session(self, session_id: int) -> dict | None:
@@ -555,28 +556,53 @@ class Store:
     def latest_session_with_codes(self, vin: str | None = None) -> dict | None:
         """The newest session that really read trouble codes (even if it found none)."""
         rows = self._sessions(
-            f"WHERE {self._READ_CODES} AND (? IS NULL OR s.vin = ?)", (vin, vin), 1, 0)
+            f"WHERE {self._read_codes()} AND (? IS NULL OR s.vin = ?)", (vin, vin), 1, 0)
         return rows[0] if rows else None
 
-    # A failed read is not "read codes". Sessions from before dtc_reads existed count
-    # only if they stored a code: an empty one cannot be told from a failed one.
-    _READ_CODES = """(EXISTS (SELECT 1 FROM dtc_reads r WHERE r.session_id = s.id
-                              AND r.status = 'ok' AND r.kind IN ('uds', 'stored'))
-                      OR EXISTS (SELECT 1 FROM dtcs d WHERE d.session_id = s.id))"""
+    def sessions_with_codes(self, source: str, limit: int = 40) -> list[dict]:
+        """Newest first: the sessions that read the codes of ``"modules"`` (UDS) or of
+        the ``"engine"`` (the generic read, which says nothing about brakes or airbags)."""
+        return self._sessions(f"WHERE {self._read_codes(source)}", (), limit, 0)
 
-    def _sessions(self, where: str, params: tuple, limit: int, offset: int) -> list[dict]:
-        reads = self._READ_CODES
+    def neighbour_vins(self, session_id: int) -> tuple[str | None, str | None]:
+        """The VIN last seen before a session and the next one seen after it.
+
+        A module scan does not always record its VIN; this says which car it can be.
+        """
+        before = self._query("SELECT vin FROM sessions WHERE vin IS NOT NULL AND id < ?"
+                             " ORDER BY id DESC LIMIT 1", (session_id,))
+        after = self._query("SELECT vin FROM sessions WHERE vin IS NOT NULL AND id > ?"
+                            " ORDER BY id LIMIT 1", (session_id,))
+        return (before[0]["vin"] if before else None, after[0]["vin"] if after else None)
+
+    #: ``(kinds in dtc_reads, which dtcs rows)`` of each source of codes.
+    _CODE_SOURCES = {None: ("'uds', 'stored'", "1"), "modules": ("'uds'", "d.bus IS NOT 'obd'"),
+                     "engine": ("'stored'", "d.bus = 'obd'")}
+
+    def _read_codes(self, source: str | None = None) -> str:
+        """The SQL condition "session ``s`` really read codes".
+
+        A failed read is not "read codes". Sessions from before dtc_reads existed count
+        only if they stored a code: an empty one cannot be told from a failed one.
+        """
+        kinds, rows = self._CODE_SOURCES[source]
+        found = f"EXISTS (SELECT 1 FROM dtcs d WHERE d.session_id = s.id AND {rows})"
         if self._conn is not None and not self.columns("dtc_reads"):
             # A read-only open of a database from an older version: no migration ran.
-            reads = "EXISTS (SELECT 1 FROM dtcs d WHERE d.session_id = s.id)"
-            where = where.replace(self._READ_CODES, reads)
+            return found
+        return f"""(EXISTS (SELECT 1 FROM dtc_reads r WHERE r.session_id = s.id
+                            AND r.status = 'ok' AND r.kind IN ({kinds})) OR {found})"""
+
+    def _sessions(self, where: str, params: tuple, limit: int, offset: int) -> list[dict]:
         rows = self._query(
-            f"""SELECT s.*, {reads} AS read_codes,
+            f"""SELECT s.*, {self._read_codes()} AS read_codes,
+                       {self._read_codes("modules")} AS read_module_codes,
                        (SELECT COUNT(*) FROM samples p WHERE p.session_id = s.id) AS sample_count
                 FROM sessions s {where} ORDER BY s.id DESC LIMIT ? OFFSET ?""",
             (*params, max(0, int(limit)), max(0, int(offset))))
         for row in rows:
             row["read_codes"] = bool(row["read_codes"])
+            row["read_module_codes"] = bool(row["read_module_codes"])
         return rows
 
     def session_rows(self, session_id: int, table: str) -> list[dict]:

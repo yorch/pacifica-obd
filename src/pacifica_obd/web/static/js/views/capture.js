@@ -5,10 +5,11 @@ import { h, mount } from "../dom.js";
 import { api } from "../api.js";
 import {
   card, emptyState, errorState, field, select, progressBar, banner, tonePill, feed, feedRow,
-  isCounted, keyValues, vinConflict,
+  codesLabel, keyValues, vinConflict,
 } from "../components.js";
-import { countText, dateTimeOf } from "../format.js";
+import { countText, dateTimeOf, plainError } from "../format.js";
 import { createTask, scanFraction } from "../jobs.js";
+import { blockedByScan, readCodes } from "../scans.js";
 import { busOptions, powertrainText } from "../vehicle.js";
 
 export function render(root, ctx) {
@@ -59,7 +60,7 @@ export function render(root, ctx) {
   });
 
   async function run({ vin = control(vinField).value.trim() || null, allowMismatch = false } = {}) {
-    if (task.running) return;
+    if (task.running || blockedByScan()) return;
     const bus = control(busField).value;
     buses = bus === "both" ? ["can-c", "can-ihs"] : [bus];
     task.begin();
@@ -98,7 +99,8 @@ export function render(root, ctx) {
     }
     if (result.cancelled) return banner("Partial: you stopped the capture. What was read is saved.",
       "warn");
-    if (result.aborted) return banner(`Partial: ${result.aborted}. What was read is saved.`,
+    if (result.aborted) return banner(`Partial: ${plainError(result.aborted).replace(/\.$/, "")}. `
+      + "What was read is saved.",
       "warn");
     return null;
   }
@@ -106,16 +108,18 @@ export function render(root, ctx) {
   // "No codes" is only good news when every module had its turn.
   function codesPill(modules, codes, aborted) {
     if (!modules) return tonePill("Codes not read", "idle");
-    if (codes) return tonePill(countText(codes, "trouble code"), "warn");
+    const [words, tone] = codesLabel(codes);
+    if (tone !== "ok") return tonePill(words, tone);
     return aborted ? tonePill("No codes so far", "idle") : tonePill("No trouble codes", "ok");
   }
 
   function renderResult(result) {
     const records = result.dtcs || [];
     const read = records.filter((item) => (item.status || "ok") === "ok");
-    const codes = read.reduce((sum, item) => sum + (item.dtcs || []).filter(isCounted).length, 0);
+    const codes = readCodes(read.map((item) => ({ ...item, status: "ok" })));
     const unread = records.length - read.length;
     mount(summary, stopReason(result),
+      ctx.status?.health?.demo ? banner("DEMO: this capture is of a made-up car.", "demo") : null,
       h("div.row", null,
         tonePill(countText(result.modules.length, "module"), "info"),
         codesPill(read.length, codes, result.aborted),

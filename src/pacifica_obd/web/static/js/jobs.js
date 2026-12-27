@@ -9,16 +9,28 @@ import { toast } from "./components.js";
 
 const POLL_MS = 500;
 const LIVE = new Set(["running", "queued"]);
+// A search asks the whole address range three times, once per question (uds.py).
+const PROBES = ["1003", "22F100", "22F190"];
+const SEARCH_SHARE = 0.9;
 
 // How far through a scan the last probed address is, as 0..1, or null if unknown.
-export function scanFraction(progress, { start = "700", end = "7FF", buses = ["can-c"] } = {}) {
+// `readsAfter`: this scan searches a whole network first and then reads what it found.
+export function scanFraction(progress, { start = "700", end = "7FF", buses = ["can-c"],
+                                         readsAfter = false } = {}) {
   if (progress?.index && progress?.total) return progress.index / progress.total;
   const id = parseInt(progress?.request_id, 16);
   const low = parseInt(start, 16);
   const span = parseInt(end, 16) - low + 1;
   if (!Number.isFinite(id) || !(span > 0)) return null;
+  // Some known modules are outside the range; they are asked first.
+  let inside = Math.min(1, Math.max(0, id - low) / span);
+  const reading = readsAfter && progress.kind === "module";
+  const pass = PROBES.indexOf(progress.service);
+  if (!reading && pass >= 0) inside = (pass + inside) / PROBES.length;
+  if (readsAfter) inside = reading ? SEARCH_SHARE + (1 - SEARCH_SHARE) * inside
+    : SEARCH_SHARE * inside;
   const bus = Math.max(0, buses.indexOf(progress.bus));
-  return Math.min(1, (bus + Math.max(0, id - low) / span) / buses.length);
+  return Math.min(1, (bus + inside) / buses.length);
 }
 
 // Wait for short reads (such as the ones a screen makes when it opens) to finish. A

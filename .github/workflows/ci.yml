@@ -74,3 +74,6 @@ jobs:
 
       - name: Smoke test against the demo server
         run: NODE_PATH="$RUNNER_TEMP/playwright/node_modules" node tests/browser/smoke.js
+
+      - name: Expert screens (nothing is sent without a fresh confirmation)
+        run: NODE_PATH="$RUNNER_TEMP/playwright/node_modules" node tests/browser/guards.js

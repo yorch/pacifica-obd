@@ -3,7 +3,7 @@
 // The server holds the previewed seed for a short time; this page never asks for a
 // second one by itself, and a link can fill in the form but never start a step.
 
-import { h, mount } from "../dom.js";
+import { h, mount, on } from "../dom.js";
 import { api } from "../api.js";
 import {
   card, pill, banner, errorState, dataTable, field, keyValues, loadingState,
@@ -16,8 +16,10 @@ const NOTICE = "Experimental: unlock-then-write follows the UDS standard but has
 
 export function render(root, ctx) {
   const { params } = ctx;
+  let edition = 0;            // counts edits of the form
   const writesEnabled = ctx.status?.health?.read_only === false;
-  const picker = targetPicker(ctx, { module: params.get("module") || "", bus: params.get("bus") });
+  const picker = targetPicker(ctx, { module: params.get("module") || "", bus: params.get("bus"),
+    onChange: edited });
   const input = (label, value, options = {}) => {
     const node = field({ label, value, mono: true, ...options });
     return { node, get: () => node.querySelector("input").value.trim() };
@@ -31,7 +33,7 @@ export function render(root, ctx) {
     { placeholder: "e.g. 00C3" });
   const timeout = input("Timeout (ms)", params.get("timeout_ms") || "100", { type: "number" });
 
-  const hint = (text) => h("div", null, h("p.sub", { text }));
+  const hint = (text) => h("div", { dataset: { hint: text } }, h("p.sub", { text }));
   const explainBox = hint("Works without the car. Shows which algorithm the bundled table gives "
     + "for this module.");
   const seedBox = hint("Asks the module for its challenge (the seed). No key is sent.");
@@ -57,6 +59,19 @@ export function render(root, ctx) {
     card({ title: "3. Preview the key", actions: step("Preview key", preview), body: previewBox }),
     card({ title: "4. Send the key", body: resultBox }));
 
+  for (const item of [level, device, variant, supplier]) {
+    on(item.node.querySelector("input"), "input", edited);
+  }
+
+  // Everything on the page belongs to what was in the form. Editing the form drops it,
+  // so a key previewed for one module never sits under another module's name.
+  function edited() {
+    edition += 1;
+    for (const box of [explainBox, seedBox, previewBox, resultBox]) {
+      mount(box, h("p.sub", { text: box.dataset.hint }));
+    }
+  }
+
   function target({ offline = false } = {}) {
     const { module, bus } = picker.require();
     const body = { module, level: Number(level.get() || "1") };
@@ -67,12 +82,15 @@ export function render(root, ctx) {
     return body;
   }
 
-  async function show(box, text, call, view) {
+  async function show(box, text, call, view, { keep = false } = {}) {
+    const asked = edition;
+    // An answer that arrives after the form changed is about another target.
+    const current = () => ctx.alive() && (keep || asked === edition);
     mount(box, loadingState(text));
     try {
       const result = await call();
-      if (ctx.alive()) mount(box, view(result));
-    } catch (error) { if (ctx.alive()) mount(box, errorState(error)); }
+      if (current()) mount(box, view(result));
+    } catch (error) { if (current()) mount(box, errorState(error)); }
   }
 
   function explain() {
@@ -81,9 +99,11 @@ export function render(root, ctx) {
   }
 
   function explainCard(info) {
-    const ignored = info.ignored_ids?.length
+    const unused = Object.entries(info.ignored_ids || {}).map(([key, value]) =>
+      `${key.replace(/_/g, " ")} ${value}`);
+    const ignored = unused.length
       ? banner(`Not used for the choice, because the table does not know them: `
-      + `${info.ignored_ids.join(", ")}.`, "warn")
+      + `${unused.join(", ")}.`, "warn")
       : null;
     if (info.status === "resolved") {
       return h("div.stack", null, ignored, h("div.row", null, pill("resolved", "ok")),
@@ -118,11 +138,14 @@ export function render(root, ctx) {
 
   function previewCard(result) {
     if (!result.confirm_token) {
-      return result.status === "ambiguous" || result.candidates?.length || !result.module
+      // Only "no algorithm fits" is about the table. Anything else is what the module
+      // answered (a lockout, already unlocked), and must be shown as that.
+      return ["ambiguous", "unmapped"].includes(result.status)
         ? explainCard(result) : outcomeCard(result);
     }
     return h("div.stack", null,
-      keyValues([["Algorithm", result.algorithm], ["Seed", result.seed], ["Key", result.key]]),
+      keyValues([["Module", result.module], ["Network", result.bus],
+        ["Algorithm", result.algorithm], ["Seed", result.seed], ["Key", result.key]]),
       h("div.wirerequest", null, h("div.eyebrow", { text: "Exact request, not sent yet" }),
         h("code.mono.code-line", { text: result.request })),
       writesEnabled ? confirmSend(ctx, result, { seconds: 30, onSend: () => send(result),
@@ -141,7 +164,7 @@ export function render(root, ctx) {
             + `only this `
           + "module is used. ",
           h("a", { href: `#/writes?module=${response.module}&bus=${response.bus}`,
-            text: "Go to Guarded writes" })) : null));
+            text: "Go to Guarded writes" })) : null), { keep: true });
   }
 
   return {};

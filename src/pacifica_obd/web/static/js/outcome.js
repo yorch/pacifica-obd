@@ -31,9 +31,34 @@ const TEXT = {
   key_overflow: ["warn", "The computed key has the wrong size. No key was sent."],
 };
 
+// The module's own words for "stop trying": another key makes the wait longer.
+const LOCKED_OUT = {
+  36: "Too many wrong keys: the module has locked itself for a while. Do not try again now; "
+    + "another attempt can make the wait longer.",
+  37: "The module is locked for now, after earlier wrong keys. Wait before trying again; another "
+    + "attempt can make the wait longer.",
+};
+
+// A step that sends no key and no value (`sent` is false) cannot have changed anything.
+const NOT_SENT = {
+  no_response: "The module did not answer. No key was sent.",
+  wrong_responder: "A different module answered. No key was sent.",
+  pending: "The module is still busy. No key was sent. Try again in a moment.",
+  negative: "The module refused to give a seed. No key was sent.",
+  cancelled: "Stopped. No key was sent.",
+};
+
+function describe(result) {
+  const lockout = LOCKED_OUT[result.nrc];
+  if (lockout) return ["err", result.sent === false ? `${lockout} No key was sent.` : lockout];
+  if (result.sent === false && NOT_SENT[result.status]) return ["warn", NOT_SENT[result.status]];
+  if (TEXT[result.status]) return TEXT[result.status];
+  return ["warn", `The result was "${result.status}". ${result.sent === false
+    ? "No key was sent." : UNKNOWN}`];
+}
+
 export function outcomeCard(result, rows = []) {
-  const [kind, text] = TEXT[result.status] || ["warn",
-    `The result was "${result.status}". ${UNKNOWN}`];
+  const [kind, text] = describe(result);
   const audit = result.audit;
   return h("div.stack", null,
     banner(text, kind),
@@ -50,15 +75,19 @@ export function outcomeCard(result, rows = []) {
 // expires, because the server refuses both and a second press must not look possible.
 export function confirmSend(ctx, preview, { title, warning, hint, seconds, onSend }) {
   let left = Math.floor(preview.expires_in_s || seconds);
-  const note = h("span.sub");
+  const end = Date.now() + left * 1000;     // a sleeping tab runs timers late
+  const note = h("span.sub", { role: "status" });
+  let dialog = null;
   const button = h("button.btn.btn--danger", { type: "button", text: "Confirm and send",
-    onClick: () =>
-    typedConfirm({ title, warning, hint, request: preview.request, module: preview.module,
-      onConfirm: (close) => {
-        close();
-        finish("Sent. Preview again for another one.");
-        onSend();
-      } }) });
+    onClick: () => {
+      dialog = typedConfirm({ title, warning, hint, request: preview.request,
+        module: preview.module, onConfirm: (close) => {
+          close();
+          // Whether it was sent is the server's answer to give, not this button's.
+          finish("Used. Preview again for another one.");
+          onSend();
+        } });
+    } });
   function finish(text) {
     clearInterval(timer);
     button.disabled = true;
@@ -66,9 +95,12 @@ export function confirmSend(ctx, preview, { title, warning, hint, seconds, onSen
   }
   const show = () => { note.textContent = `Valid for ${left} s.`; };
   const timer = setInterval(() => {
-    if (!ctx.alive()) { clearInterval(timer); return; }
-    left -= 1;
-    if (left <= 0) finish("Expired. Preview again."); else show();
+    // The form can drop a preview while its dialog is closed; then there is nothing to do.
+    if (!ctx.alive() || !button.isConnected) { clearInterval(timer); return; }
+    left = Math.ceil((end - Date.now()) / 1000);
+    if (left > 0) { show(); return; }
+    dialog?.close();
+    finish("Expired. Nothing was sent. Preview again.");
   }, 1000);
   show();
   return h("div.row", null, button, note);

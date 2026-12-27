@@ -79,6 +79,20 @@ export function readText(status) {
   return READ_TEXT[status] || String(status || "Not read").replace(/_/g, " ");
 }
 
+// What the serial layer says when the cable is pulled, for people.
+const ADAPTER_LOST = /serial (read|write) failed|stopped responding|disconnected|Errno/i;
+export const ADAPTER_LOST_TEXT = "The adapter was unplugged or stopped answering. "
+  + "Check the plug at the car and at this computer, then try again.";
+
+export function isAdapterLost(problem) {
+  return ADAPTER_LOST.test(problem?.message ?? String(problem ?? ""));
+}
+
+// An error, or the server's own text about one, in plain words where there are any.
+export function plainError(problem) {
+  return isAdapterLost(problem) ? ADAPTER_LOST_TEXT : problem?.message ?? String(problem);
+}
+
 // The server passes unit names through from its libraries ("degC", "percent").
 const UNIT_TEXT = {
   degc: "°C", degree_celsius: "°C", celsius: "°C", "|c": "°C", degf: "°F",
@@ -120,6 +134,14 @@ export function dateTimeOf(ts) {
   const date = new Date(ts);
   if (Number.isNaN(date.getTime())) return String(ts);
   return date.toLocaleString([], { hour12: false });
+}
+
+// For "read at …" next to a result: only the time today, with the date otherwise.
+export function clockOf(ts) {
+  const date = new Date(ts);
+  return date.toDateString() === new Date().toDateString()
+    ? date.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit" })
+    : whenOf(ts);
 }
 
 // Date and minute: enough to tell two sessions apart in a list.

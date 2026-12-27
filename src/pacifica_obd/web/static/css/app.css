@@ -718,6 +718,8 @@ a.pill--ghost:hover { border-color: var(--accent); color: var(--accent); text-de
 }
 .verdict__meta { color: var(--text-muted); font-size: 12px; }
 .verdict ul { margin: var(--space-4) 0 0; padding-left: var(--space-8); font-size: 13px; }
+.verdict h3 { margin-top: var(--space-4); }
+.verdict__steps ul { margin-top: var(--space-2); font-weight: 600; }
 .verdict--ok { border-left-color: var(--ok-solid); background: var(--ok-bg); }
 .verdict--warn { border-left-color: var(--warn-solid); background: var(--warn-bg); }
 .verdict--crit { border-left-color: var(--danger-solid); background: var(--danger-bg); }

@@ -258,6 +258,33 @@ class AIConfig:
             return False
         return host in LOCAL_BASE_HOSTS
 
+    def same_target(self, other: "AIConfig") -> bool:
+        """True if both send to the same provider at the same address."""
+        from pacifica_obd.web.ai.keys import same_endpoint
+
+        try:
+            return self.provider == other.provider and (
+                self.url() == other.url() or same_endpoint(self.url(), other.url()))
+        except ValueError:  # an address that cannot be read; validate() says so
+            return False
+
+    def ask_again(self, before: "AIConfig") -> bool:
+        """Turn off what the user allowed for another provider or address.
+
+        Permission to send the car's data, or its VIN, was given to one company. A
+        value that differs from ``before`` was chosen together with the new target, so
+        it stays. Returns True if anything was turned off.
+        """
+        if self.same_target(before):
+            return False
+        data = self.send_bus_data_to_remote and before.send_bus_data_to_remote
+        vin = not self.redact_vin and not before.redact_vin
+        if data:
+            self.send_bus_data_to_remote = False
+        if vin:
+            self.redact_vin = True
+        return data or vin
+
     # -- serialisation -----------------------------------------------------
     def to_dict(self, *, include_keys: bool = True) -> dict:
         data = asdict(self)
@@ -306,6 +333,7 @@ class AIConfig:
         chosen = env.get(_ENV["provider"])
         if _as_bool(env.get("PACIFICA_OBD_AI_OFFLINE")):
             chosen = "fake"
+        in_file = replace(config)
         if chosen and config.provider and chosen != config.provider:
             # The saved model and address belong to the provider in the file.
             config.model, config.base_url = "", None
@@ -316,6 +344,8 @@ class AIConfig:
         if chosen == "fake":
             config.provider = "fake"
             config.model = config.model or "fake-1"
+        if in_file.provider:
+            config.ask_again(in_file)
         return config
 
     def save(self, path=None) -> None:

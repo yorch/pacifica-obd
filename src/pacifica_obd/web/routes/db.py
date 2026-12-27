@@ -140,7 +140,8 @@ def _count(store: Store, table: str, where: str = "", values=()) -> int:
 
 def _session_facts(store: Store, session_id: int) -> dict:
     session = store.session(session_id) or {}
-    return {key: session.get(key) for key in ("read_codes", "sample_count")}
+    keys = ("read_codes", "read_module_codes", "sample_count")
+    return {key: session.get(key) for key in keys}
 
 
 def _schema() -> dict:

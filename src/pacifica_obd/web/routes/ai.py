@@ -20,8 +20,10 @@ from dataclasses import dataclass
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import Field
 
 from pacifica_obd.store import Store, db_path, logging_enabled
+from pacifica_obd.verdict import DO_NOT_DRIVE
 from pacifica_obd.web import deps, errors
 from pacifica_obd.web.ai import backend as ai_backend
 from pacifica_obd.web.ai import config as ai_config
@@ -69,6 +71,8 @@ class AITaskWithChecks(AITaskRequest):
     ``POST /api/pretrip/verdict``). A stored session has no readiness."""
 
     checks: dict | None = None
+    #: When the check was made, so that a newer scan is not judged by an older check.
+    checks_at: str | None = Field(default=None, max_length=40)
 
 
 class AIPreviewRequest(AITaskWithChecks):
@@ -378,12 +382,23 @@ async def put_config(request: Request, body: AIConfigPatch):
         raise errors.validation(str(exc)) from exc
     # Persist the patch onto the *file-only* config: an environment override in
     # effect for this process must never be copied into the file by an unrelated save.
-    _persisted_config().patch(patch).save()
+    before = _persisted_config()
+    saved = before.patch(patch)
+    asks_again = saved.ask_again(before)
+    saved.save()
     # A model list belongs to one provider + endpoint; if either moved, the cached
     # list is no longer about the configuration being used.
     if "provider" in patch or "base_url" in patch:
         ai_models.clear(effective.provider or updated.provider)
-    return _public_config(_load_config(), _keystore())
+    return {**_public_config(_load_config(), _keystore()), **_consent_notice(asks_again)}
+
+
+def _consent_notice(asks_again: bool) -> dict:
+    """What a screen has to tell the user after the provider or its address changed."""
+    return {"consent_reset": asks_again, "consent_notice": (
+        "The provider changed, so sending car data is off and the VIN is hidden again. "
+        "Turn them on in Settings if you want that for this provider too."
+        if asks_again else None)}
 
 
 def _persisted_config() -> ai_config.AIConfig:
@@ -466,12 +481,13 @@ def _select_provider_for_key(provider: str, typed_url: str | None = None) -> dic
         candidate.validate()
     except (ValueError, TypeError) as exc:
         return {"selected": False, "reason": _safe_reason(exc)}
+    asks_again = candidate.ask_again(saved)
     if candidate != saved:
         try:
             candidate.save()
         except ai_keys.KeyStoreError as exc:
             return {"selected": False, "reason": _safe_reason(exc)}
-    return outcome()
+    return {**outcome(), **_consent_notice(asks_again)}
 
 
 @router.post("/ai/select", summary="Select a provider (fills empty preset defaults)")
@@ -510,10 +526,11 @@ async def select_provider(body: AISelectRequest):
         updated = candidate.validate()
     except (ValueError, TypeError) as exc:
         raise errors.validation(_safe_reason(exc)) from exc
+    asks_again = updated.ask_again(saved)
     updated.save()
     if saved.provider != updated.provider or saved.base_url != updated.base_url:
         ai_models.clear(updated.provider)
-    return _public_config(_load_config(), _keystore())
+    return {**_public_config(_load_config(), _keystore()), **_consent_notice(asks_again)}
 
 
 def _address_for_key(provider: str, typed: str | None) -> str:
@@ -547,7 +564,7 @@ async def set_key(body: AIKeyWithAddress):
     # (the response keeps `provider` and `key`), so an older client still works and
     # a newer one can offer "Use <label> instead" when the switch was refused.
     return {"provider": provider, "key": store.masked(provider),
-            "selected": selection["selected"], "reason": selection["reason"]}
+            **_consent_notice(False), **selection}
 
 
 @router.delete("/ai/keys/{provider}", summary="Remove a provider key")
@@ -918,6 +935,7 @@ class _Question:
     a: int | None = None
     b: int | None = None
     checks: dict | None = None
+    checks_at: str | None = None
 
 
 def _question(body, task: str | None) -> _Question:
@@ -928,7 +946,8 @@ def _question(body, task: str | None) -> _Question:
         message=body.message or ai_prompts.TASK_PROMPTS.get(task or "", ""), task=task or None,
         tools=body.tools, conversation_id=body.conversation_id,
         selection=(getattr(body, "context", None) or {}).get("selection"),
-        **{name: getattr(body, name, None) for name in ("session_id", "a", "b", "checks")})
+        **{name: getattr(body, name, None)
+           for name in ("session_id", "a", "b", "checks", "checks_at")})
 
 
 @dataclass
@@ -941,6 +960,8 @@ class _Turn:
     question: str
     allow_bus: bool
     evidence: ai_evidence.Evidence | None = None
+    verdict: dict | None = None   # also from earlier turns, when no car data may be sent
+    show_verdict: bool = False    # news to the user, so shown with this answer
     pack: str | None = None
     ids: tuple = ()
     reset: bool = False      # the conversation asked for is gone; this is a new one
@@ -973,21 +994,22 @@ async def _prepare(request: Request, config, store: ai_keys.KeyStore, asked: _Qu
                 cache = ai_backend.CacheToolBackend(config, worker=worker)
                 pack = ai_evidence.gather(
                     cache, db, asked.task, selection=asked.selection, a=asked.a, b=asked.b,
-                    session_id=asked.session_id or found.session_id, checks=asked.checks)
+                    session_id=asked.session_id or found.session_id, checks=asked.checks,
+                    checks_at=asked.checks_at, earlier=found.verdict)
             return found, pack
 
     conversation, evidence = await asyncio.to_thread(load)
-    scope = evidence.scope if evidence else None
+    verdict = evidence.verdict if evidence else conversation.verdict
     # The tool backend is only wired when bus data is allowed; with consent off it is
-    # None, so the engine cannot dispatch even if asked. It is pinned to the session
+    # None, so the engine cannot dispatch even if asked. It is pinned to the sessions
     # of the evidence so a tool call cannot widen the scope.
     backend = ai_backend.WebToolBackend(
         worker, config, runner=run,
-        session_id=scope["session_id"] if scope else None) if allow_bus else None
+        sources=evidence.sources) if allow_bus else None
     engine = ChatEngine(provider, config=config, backend=backend, tools_enabled=asked.tools,
                         rate_limiter=limiter, live_reads=config.max_live_reads_per_turn,
                         prior_tokens=conversation.tokens,
-                        verdict=evidence.verdict if evidence else None,
+                        verdict=verdict, lead=asked.task == "pretrip",
                         flags=evidence.flags if evidence else ())
     question = _scrubber(config, store)(asked.message)
     # Earlier answers may repeat vehicle data, so they need the same permission.
@@ -995,7 +1017,10 @@ async def _prepare(request: Request, config, store: ai_keys.KeyStore, asked: _Qu
     history = [] if withheld else conversation.window()
     turn = _Turn(engine=engine, conversation=conversation, question=question, evidence=evidence,
                  messages=[*history, Message(role="user", content=question)],
-                 allow_bus=allow_bus, withheld=withheld,
+                 allow_bus=allow_bus, withheld=withheld, verdict=verdict,
+                 show_verdict=bool(verdict) and (asked.task == "pretrip" or (
+                     verdict["level"] == DO_NOT_DRIVE
+                     and (conversation.verdict or {}).get("level") != DO_NOT_DRIVE)),
                  reset=bool(asked.conversation_id) and conversation.id != asked.conversation_id)
     if evidence:
         turn.pack, ids = _render(evidence, config, store, engine.fence.nonce)
@@ -1144,7 +1169,8 @@ async def _run_turn(request: Request, config, store: ai_keys.KeyStore, asked: _Q
                        "history_messages": len(turn.messages) - 1,
                        "history_withheld": turn.withheld,
                        "evidence": evidence.scope if evidence else None,
-                       "verdict": evidence.verdict if evidence else None,
+                       "verdict": turn.verdict,
+                       "show_verdict": turn.show_verdict,
                        "safety_flags": evidence.flags if evidence else [],
                        "key_notice": store.refusal(config.provider, config.url()),
                        "redact_vin": bool(config.redact_vin),
@@ -1184,6 +1210,7 @@ async def _run_turn(request: Request, config, store: ai_keys.KeyStore, asked: _Q
 def _remember(request: Request, turn: _Turn, asked: _Question, answer: str) -> None:
     conversation = turn.conversation
     conversation.tokens = turn.engine.meter.conversation_tokens
+    conversation.verdict = turn.verdict
     # A failed request is not a turn: the user will ask the same again.
     if turn.engine.answered and answer.strip():
         conversation.add_turn(turn.question, answer)

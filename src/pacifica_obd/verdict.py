@@ -13,6 +13,7 @@ reading of trouble codes, not an inspection: it cannot see tyres or worn brakes.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 
 from pacifica_obd import pacifica_data
 from pacifica_obd.profiles import SCAN_END, SCAN_START
@@ -87,7 +88,7 @@ def _code_text(dtc: dict) -> str:
 
 def assess(discovery: dict | None = None, dtcs: dict | None = None,
            generic: dict | None = None, readiness: dict | None = None) -> dict:
-    """``{"level", "reasons": [str], "missing": [str]}`` for one pre-trip check.
+    """``{"level", "reasons", "missing", "next_steps"}`` (lists of text) for one check.
 
     ``discovery``  ``{"modules": [{"request_id"}], "cancelled"}``, optionally with the
                    ``buses`` and ``range`` it covered
@@ -101,11 +102,12 @@ def assess(discovery: dict | None = None, dtcs: dict | None = None,
     attention: list[str] = []
     notes: list[str] = []
     missing: list[str] = []
+    todo = _Todo()
 
-    read = _assess_modules(dtcs, danger, attention, notes, missing)
-    _check_coverage(discovery, dtcs, read, missing)
-    _assess_generic(generic, dtcs, danger, attention, missing)
-    _assess_readiness(readiness, generic, attention, notes, missing)
+    read = _assess_modules(dtcs, danger, attention, notes, missing, todo)
+    _check_coverage(discovery, dtcs, read, missing, todo)
+    _assess_generic(generic, dtcs, danger, attention, missing, todo)
+    _assess_readiness(readiness, generic, attention, notes, missing, todo)
 
     if danger:
         level = DO_NOT_DRIVE
@@ -115,10 +117,82 @@ def assess(discovery: dict | None = None, dtcs: dict | None = None,
         level = INCOMPLETE if missing else READY
     unique = dict.fromkeys
     return {"level": level, "reasons": list(unique(danger + attention + notes)),
-            "missing": list(unique(missing))}
+            "missing": list(unique(missing)),
+            "next_steps": _next_steps(level, bool(missing), todo)}
 
 
-def _assess_modules(dtcs, danger, attention, notes, missing) -> set[str]:
+@dataclass
+class _Todo:
+    """What the findings ask of the owner; :func:`_next_steps` puts it into words."""
+
+    danger: list[str] = field(default_factory=list)  # airbag | brake | steering | misfire
+    soon: bool = False     # a fault that is there now or was confirmed
+    later: bool = False    # only past, unconfirmed or already repaired
+    silent: bool = False   # no module answered at all
+    stopped: bool = False
+    narrow: bool = False   # one network, or part of the addresses
+    retry: list[str] = field(default_factory=list)     # modules another try may read
+    no_service: list[str] = field(default_factory=list)  # modules that never will
+
+    def note(self, system: str | None) -> None:
+        """A past or unconfirmed fault: it can wait, unless it is in a safety system."""
+        if system:
+            self.soon = True
+        else:
+            self.later = True
+
+
+_DANGER_STEP = {
+    "airbag": "The airbags may not work in a crash. Have the airbag system repaired first.",
+    "brake": "The brakes, ABS or stability control may not work as they should. Have them "
+             "repaired first.",
+    "steering": "The power steering may fail. Have it repaired first.",
+    "misfire": "A misfire can cost power on the road and damage the exhaust. Have the engine "
+               "repaired first.",
+}
+
+
+def _next_steps(level: str, gaps: bool, todo: _Todo) -> list[str]:
+    """One plain line per thing to do, the most urgent first. Never says it is safe to drive."""
+    steps = []
+    if level == DO_NOT_DRIVE:
+        steps.append("Leave the car parked. Have it looked at where it stands, or have it towed "
+                     "to a workshop.")
+        steps += [_DANGER_STEP[kind] for kind in dict.fromkeys(todo.danger)]
+    elif todo.soon:
+        steps.append("Have the fault checked soon, before a long trip. If the car drives, brakes "
+                     "or sounds different, or a warning light flashes, stop and get help.")
+    elif todo.later:
+        steps.append("This can usually wait for the next workshop visit. Check the car again in "
+                     "a few days; if the code is back, have it checked soon.")
+    if todo.silent:
+        steps.append("Turn the ignition on, make sure the adapter is pushed in fully, then check "
+                     "the car again.")
+    elif todo.stopped:
+        steps.append("Check the car again and let the check run to the end.")
+    elif todo.narrow:
+        steps.append("Check the whole car, on both networks.")
+    elif todo.retry:
+        steps.append(f"Turn the ignition on and check the car again: {_listed(todo.retry)} "
+                     "could not be read. If that stays so, have a workshop read it.")
+    elif gaps and not todo.no_service:
+        steps.append("Turn the ignition on and check the car again: part of it could not be read.")
+    if todo.no_service:
+        steps.append(f"This tool cannot read the codes of {_listed(todo.no_service)}. A workshop "
+                     "can.")
+    return steps or ["No trouble codes to act on. This check cannot see tyres, brake wear, lights "
+                     "or fluids, so look at those yourself."]
+
+
+def _listed(names: list[str], limit: int = 4) -> str:
+    names = list(dict.fromkeys(names))
+    more = len(names) - limit
+    if more > 0:
+        return f"{', '.join(names[:limit])} and {more} more"
+    return " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
+
+
+def _assess_modules(dtcs, danger, attention, notes, missing, todo) -> set[str]:
     """Sort every module's codes; returns the modules that were really read."""
     read: set[str] = set()
     for record in (dtcs or {}).get("modules") or []:
@@ -127,6 +201,7 @@ def _assess_modules(dtcs, danger, attention, notes, missing) -> set[str]:
         status = record.get("status") or "not_read"
         if status != "ok":
             missing.append(f"{name} {_STATUS_TEXT.get(status, 'could not be read')}")
+            (todo.no_service if status == "not_supported" else todo.retry).append(name)
             continue
         read.add(module)
         for dtc in record.get("dtcs") or []:
@@ -137,40 +212,56 @@ def _assess_modules(dtcs, danger, attention, notes, missing) -> set[str]:
                 continue
             if state == "active" and system:
                 danger.append(f"Active {system} fault: {what}")
+                todo.danger.append(system)
             elif state == "active" and is_misfire(dtc.get("code")):
                 danger.append(f"Active engine misfire: {what}")
+                todo.danger.append("misfire")
             elif state == "history":
                 attention.append(f"Past fault, not active now: {what}")
+                todo.note(system)
             elif state == "pending":
                 attention.append(f"Possible fault, not confirmed yet: {what}")
+                todo.note(system)
             else:
                 attention.append(f"{'Active' if state == 'active' else 'Stored'} fault: {what}")
+                todo.soon = True
     return read
 
 
-def _check_coverage(discovery, dtcs, read: set[str], missing) -> None:
+def _check_coverage(discovery, dtcs, read: set[str], missing, todo) -> None:
     if discovery is None:
         missing.append("The search for control modules was not completed")
     if dtcs is None:
         missing.append("Module trouble codes were not read")
-    if (discovery or {}).get("cancelled") or (dtcs or {}).get("cancelled"):
+    stopped = todo.stopped = bool((discovery or {}).get("cancelled")
+                                  or (dtcs or {}).get("cancelled"))
+    if stopped:
         missing.append("The check was stopped before it finished")
     found = {str(m.get("request_id") or "").upper()
              for m in (discovery or {}).get("modules") or []}
     if discovery is not None and not found and not read:
-        missing.append("No control module answered")
+        if not stopped:  # a check stopped at once asked nobody
+            missing.append("No control module answered")
+            todo.silent = True
         return
     if dtcs is None:
+        todo.silent = not found and not stopped
         return
     asked = {str(m.get("request_id") or "").upper() for m in dtcs.get("modules") or []}
-    missing += [f"{_module_name(module)} was not read" for module in sorted(found - asked)]
-    missing += [f"The {name} ({module}) did not answer"
-                for module, name in REQUIRED.items() if module not in found | asked]
-    _check_scope(dtcs if discovery is None else discovery, missing)
+    for module in sorted(found - asked):
+        missing.append(f"{_module_name(module)} was not read")
+        todo.retry.append(_module_name(module))
+    for module, name in REQUIRED.items():
+        if module not in found | asked:
+            missing.append(f"The {name} ({module}) "
+                           + ("was not read" if stopped else "did not answer"))
+            todo.retry.append(f"the {name} ({module})")
+    _check_scope(dtcs if discovery is None else discovery, missing, todo)
 
 
-def _check_scope(scan: dict, missing) -> None:
+def _check_scope(scan: dict, missing, todo) -> None:
     """Name what a scan left out, if it says which buses and addresses it covered."""
+    before = len(missing)
     buses = scan.get("buses")
     if buses:
         missing += [f"The {name} network ({bus}) was not checked"
@@ -179,9 +270,10 @@ def _check_scope(scan: dict, missing) -> None:
     span = scan.get("range")
     if span and span != ["%03X" % SCAN_START, "%03X" % SCAN_END]:
         missing.append(f"Only module addresses {span[0]} to {span[1]} were checked")
+    todo.narrow = len(missing) > before
 
 
-def _assess_generic(generic, dtcs, danger, attention, missing) -> None:
+def _assess_generic(generic, dtcs, danger, attention, missing, todo) -> None:
     if generic is None:
         missing.append("Engine trouble codes were not read")
         return
@@ -209,23 +301,29 @@ def _assess_generic(generic, dtcs, danger, attention, missing) -> None:
         system = safety_system(code)
         if now and is_misfire(code):
             danger.append(f"Engine misfire: {_code_text(dtc)}")
+            todo.danger.append("misfire")
         elif now and system:
             danger.append(f"Stored {system} fault: {_code_text(dtc)}")
+            todo.danger.append(system)
         else:
             attention.append(f"Stored engine code: {_code_text(dtc)}")
+            todo.soon = True
     stored = {dtc.get("code") for dtc in generic.get("stored") or []}
     for kind, text in (("pending", "Possible fault, not confirmed yet"),
                        ("permanent", "Permanent code, clears itself after a repair")):
-        attention += [f"{text}: {_code_text(dtc)}" for dtc in generic.get(kind) or []
-                      if dtc.get("code") not in stored]
+        for dtc in generic.get(kind) or []:
+            if dtc.get("code") not in stored:
+                attention.append(f"{text}: {_code_text(dtc)}")
+                todo.note(safety_system(dtc.get("code")))
 
 
-def _assess_readiness(readiness, generic, attention, notes, missing) -> None:
+def _assess_readiness(readiness, generic, attention, notes, missing, todo) -> None:
     if not readiness or readiness.get("available") is False:
         missing.append("Emissions readiness could not be read")
         return
     if readiness.get("mil"):
         attention.append("The check-engine light is on")
+        todo.soon = True
     count, stored = readiness.get("dtc_count") or 0, (generic or {}).get("stored")
     if stored is not None and count > len({dtc.get("code") for dtc in stored}):
         missing.append(f"The car reports {count} stored code(s), but not all of them "

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import html
 import io
+import json
 import threading
 import uuid
 import zipfile
@@ -23,7 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from pacifica_obd import capture, private_files
+from pacifica_obd import capture, private_files, verdict
 from pacifica_obd import report as report_mod
 from pacifica_obd.adapter import AdapterError
 from pacifica_obd.elm import Elm327Error
@@ -96,8 +97,28 @@ def build_web_dump(ctx, record, *, bus: str = "both", start: int = capture.SCAN_
             ctx.store.upsert_vehicle(record.vin)
         if engine is not None:
             ctx.store.add_generic_codes(record.id, record.vin, engine["dtcs"])
-    return capture.assemble_dump(snapshot=snapshot, generic=engine, adapter=info,
+    dump = capture.assemble_dump(snapshot=snapshot, generic=engine, adapter=info,
                                  vin=record.vin, aborted="; ".join(problems) or None)
+    dump["verdict"] = _verdict(snapshot, engine, start, end)
+    return dump
+
+
+def _verdict(snapshot: dict | None, engine: dict | None, start: int, end: int) -> dict:
+    """The pre-trip verdict for what this report read; a part left out counts as missing."""
+    discovery = dtcs = None
+    if snapshot is not None:
+        cut_short = bool(snapshot["aborted"])
+        discovery = {"modules": snapshot["modules"], "buses": snapshot["buses"],
+                     "range": ["%03X" % start, "%03X" % end], "cancelled": cut_short}
+        dtcs = {"modules": snapshot["dtcs"], "cancelled": cut_short}
+    engine = engine or {}
+    return verdict.assess(discovery, dtcs, engine.get("dtcs"), engine.get("readiness"))
+
+
+def mark_demo(dump: dict) -> dict:
+    """Say in the document itself that it is about the made-up car, whatever its format."""
+    return {"demo": True, "notice": "DEMO: a made-up car. Nothing here was read from a real "
+            "vehicle.", **dump}
 
 
 def dump_from_session(store, session_id: int) -> dict:
@@ -108,7 +129,14 @@ def dump_from_session(store, session_id: int) -> dict:
         raise ApiError("session_not_found", "not_found", f"no session {session_id}")
     dump["session"] = {"id": session_id, **{key: session.get(key) for key in (
         "command", "started_at", "ended_at", "status")}}
-    return dump
+    return mark_demo(dump) if _seeded_by_demo(session) else dump
+
+
+def _seeded_by_demo(session: dict) -> bool:
+    try:
+        return json.loads(session.get("args") or "{}").get("demo") is True
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -133,6 +161,8 @@ class StoredReport:
             "paths": self.paths, "totals": self.totals, "aborted": self.aborted,
             "vehicle": self.dump.get("vehicle", {}),
             "captured_at": self.dump.get("generated_at"),
+            "demo": bool(self.dump.get("demo")),
+            "past_codes": report_mod.past_codes(self.dump),
         }
 
 
@@ -191,7 +221,9 @@ class ReportRegistry:
                     archive.write(target, arcname=f"vehicle.{fmt}")
             archive.writestr("README.txt",
                              "pacifica-obd report export. Generated locally; "
-                             "contains only data read from this vehicle.\n")
+                             + ("DEMO: about a made-up car, not a real vehicle.\n"
+                                if report.dump.get("demo") else
+                                "contains only data read from this vehicle.\n"))
         return buffer.getvalue()
 
 
@@ -271,6 +303,7 @@ def compare_sessions(a: dict, b: dict) -> dict:
     old_id, new_id = _identity(a), _identity(b)
     return {
         "comparable": bool(both), "reason": reason, "a": first, "b": second,
+        "demo": bool(a.get("demo") or b.get("demo")),
         "dtcs": {"appeared": appeared, "cleared": cleared, "changed": changed,
                  "unchanged": unchanged},
         "not_compared": [{"bus": bus, "module": module} for bus, module in skipped],
@@ -373,7 +406,7 @@ def _module_codes(module: dict) -> str:
     past = [dtc for dtc in dtcs if dtc.get("state") == "history"]
     untested = len(dtcs) - len(counted) - len(past)
     return "".join((
-        _dtc_table(counted) if counted else '<p class="empty">No codes.</p>',
+        _dtc_table(counted) if counted else "" if past else '<p class="empty">No codes.</p>',
         f"<h3>Past codes, not active now (not counted)</h3>{_dtc_table(past)}" if past else "",
         f'<p class="sub">{untested} more listed only because the module has not finished '
         "testing for them.</p>" if untested else ""))
@@ -409,12 +442,15 @@ def render_review_report(dump: dict, *, report_id: str, ai_narrative: str | None
     totals = dump.get("totals") or {}
     vin = vehicle.get("vin")
     title_vin = _e(vin) if vin else "VIN not available"
+    past = report_mod.past_codes(dump)
+    demo = bool(dump.get("demo"))
 
     cards = "".join(
         f'<div class="card"><div class="k">{_e(k)}</div><div class="v">{_e(v)}</div></div>'
         for k, v in (("Modules", totals.get("modules", len(modules))),
                      ("Trouble codes", "not read" if totals.get("dtcs") is None
                       else totals["dtcs"]),
+                     *((("Past codes", past),) if past else ()),
                      *((("Modules not read", totals["unread_modules"]),)
                        if totals.get("unread_modules") else ()),
                      ("Readings", totals.get("readings", 0)))
@@ -440,13 +476,10 @@ def render_review_report(dump: dict, *, report_id: str, ai_narrative: str | None
         ident_table = (f'<table><thead><tr><th>Identifier</th><th>Hex</th><th>ASCII</th>'
                        f'<th>Status</th></tr></thead><tbody>{ident_rows}</tbody></table>'
                        if ident_rows else '<p class="empty">No identifiers read.</p>')
-        n_dtc = sum(1 for dtc in module.get("dtcs") or [] if is_counted(dtc))
-        codes_label = (f'{n_dtc} code{"" if n_dtc == 1 else "s"}'
-                       if module.get("dtc_status", "ok") == "ok" else "codes not read")
         module_blocks.append(
             f'<details open><summary>{_e(module.get("name") or "Unknown module")} '
             f'<span class="sub">{_e(module.get("request_id"))} on {_e(module.get("bus"))} '
-            f'· {codes_label}</span></summary>'
+            f'· {report_mod.module_label(module)}</span></summary>'
             f'<h3>Trouble codes</h3>{_module_codes(module)}'
             f'<h3>Identification</h3>{ident_table}</details>'
         )
@@ -460,8 +493,8 @@ def render_review_report(dump: dict, *, report_id: str, ai_narrative: str | None
     )
     readiness_html = (
         f'<p>Ignition: <b>{_e(readiness.get("ignition_type"))}</b> · '
-        f'MIL: <b>{"ON" if readiness.get("mil") else "off"}</b> · '
-        f'Verdict: <b>{"READY" if readiness.get("ready") else "NOT READY"}</b></p>'
+        f'Check-engine light: <b>{"ON" if readiness.get("mil") else "off"}</b> · '
+        f'Emissions self-tests: <b>{_e(report_mod.self_tests_text(readiness))}</b></p>'
         f'<table><thead><tr><th>Monitor</th><th>Status</th></tr></thead>'
         f'<tbody>{monitor_rows}</tbody></table>'
         if readiness and readiness.get("available", True) else '<p class="empty">Not read.</p>'
@@ -473,20 +506,23 @@ def render_review_report(dump: dict, *, report_id: str, ai_narrative: str | None
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Vehicle report — {title_vin}</title><style>{_REPORT_CSS}</style></head>
+<title>{"DEMO " if demo else ""}Vehicle report — {title_vin}</title>
+<style>{_REPORT_CSS}</style></head>
 <body><div class="wrap">
 <header class="hero">
  <h1>Vehicle diagnostic report</h1>
  <div class="vin">{title_vin}</div>
  <div class="sub">{_e(vehicle.get("year")) or ""} {_e(vehicle.get("make")) or ""}
   {_e(vehicle.get("model")) or ""} · profile {_e(vehicle.get("profile_id")) or "n/a"}
-  · read from the car {_e(dump.get("generated_at"))} · report {_e(report_id[:8])}</div>
+  · {"made-up demo data," if demo else "read from the car"} {_e(dump.get("generated_at"))}
+  · report {_e(report_id[:8])}</div>
  <div class="cards">{cards}</div>
 </header>
-{banner}
+{report_mod.demo_html(dump)}{banner}
+{report_mod.verdict_html(dump)}
 <h2>Generic OBD-II</h2>
 {_generic_codes(generic.get("dtcs") or {})}
-<h3>Readiness monitors</h3>{readiness_html}
+<h3>Emissions self-tests (readiness)</h3>{readiness_html}
 <h3>Live snapshot</h3>
 {"<table>" + live_rows + "</table>" if live_rows else '<p class="empty">Not read.</p>'}
 <h2>Modules ({len(modules)})</h2>

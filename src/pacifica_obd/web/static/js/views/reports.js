@@ -8,8 +8,9 @@ import {
   checkbox, loadingState, progressBar, vinConflict,
   stateText,
 } from "../components.js";
-import { countText, dateTimeOf, sessionLabel, whenOf } from "../format.js";
+import { countText, dateTimeOf, plainError, sessionLabel, whenOf } from "../format.js";
 import { createTask, scanFraction } from "../jobs.js";
+import { blockedByScan } from "../scans.js";
 import { busOptions, didLabel, moduleNamer } from "../vehicle.js";
 
 const FORMATS = ["html", "json", "xml"];
@@ -77,7 +78,8 @@ export function render(root, ctx) {
     mount(listHolder, dataTable({
       columns: [
         { label: "Made", render: (row) => dateTimeOf(row.created) },
-        { label: "From", render: (row) => (row.source === "live" ? "the car" : "saved session") },
+        { label: "From", render: (row) => (row.source === "live" ? "the car" : "saved session")
+          + (row.demo ? " (DEMO)" : "") },
         { label: "VIN", mono: true, render: (row) => row.vehicle?.vin || "—" },
         { label: "Contents", render: totalsText },
         { label: "Complete", render: (row) => (row.aborted ? pill("Partial", "partial")
@@ -97,6 +99,7 @@ export function render(root, ctx) {
     const { modules, dtcs, unread_modules: unread } = row.totals || {};
     return [countText(modules ?? 0, "module"),
       dtcs === null || dtcs === undefined ? "codes not read" : countText(dtcs, "code"),
+      row.past_codes ? countText(row.past_codes, "past code") : null,
       unread ? `${countText(unread, "module")} not read` : null].filter(Boolean).join(", ");
   }
 
@@ -113,6 +116,7 @@ export function render(root, ctx) {
   });
 
   async function generate({ allowMismatch = false } = {}) {
+    if (task.running || blockedByScan()) return;
     const formats = FORMATS.filter((_, index) => control(formatBoxes[index]).checked);
     if (!formats.length) { toast("Choose at least one file type", "warn"); return; }
     task.begin();
@@ -131,7 +135,8 @@ export function render(root, ctx) {
       }));
       if (!ctx.alive()) return;
       mount(generateNote, !meta ? banner("Stopped. No report was made.", "warn")
-        : meta.aborted ? banner(`The report is partial: ${meta.aborted}.`, "warn") : null);
+        : meta.aborted ? banner(`The report is partial: ${
+          plainError(meta.aborted).replace(/\.$/, "")}.`, "warn") : null);
       if (meta) { preview(meta); refreshList(); loadSessions(); }
     } catch (error) {
       if (!ctx.alive()) return;
@@ -184,7 +189,8 @@ export function render(root, ctx) {
     // Through fetch, so a failure is a message instead of a file holding an error.
     try {
       const response = await rawResponse(documentUrl(row, kind));
-      downloadBlob(`pacifica-report-${row.id}.${kind}`, await response.blob());
+      downloadBlob(`pacifica-${row.demo ? "DEMO-" : ""}report-${row.id}.${kind}`,
+        await response.blob());
     } catch (error) { toast(error.message, "err", 0); }
   }
 
@@ -194,9 +200,10 @@ export function render(root, ctx) {
     let rows = [];
     try { ({ rows } = await api.dbTable("sessions", { limit: 200, order: "id", dir: "desc" })); }
     catch { /* the pickers say there is nothing to choose */ }
-    // Only a session that read codes can say a code is gone.
-    const scans = rows.filter((row) => (row.read_codes === undefined
-      ? /^(dtc-all|capture|dump|scan)$/.test(row.command) : row.read_codes));
+    // Only a session that read the modules' codes can say a code is gone; the engine's own
+    // list cannot be compared with a scan of the modules.
+    const scans = rows.filter((row) => row.read_module_codes ?? row.read_codes
+      ?? /^(dtc-all|capture|dump|scan)$/.test(row.command));
     const fill = (node, list, chosen) => {
       mount(control(node), h("option", { value: "", text: list.length ? "Choose…"
         : "None saved yet" }),
@@ -246,6 +253,7 @@ export function render(root, ctx) {
     const changed = diff.identification_changed || [];
     mount(compareHolder,
       h("p", { text: `From ${day(diff.a)} to ${day(diff.b)}.` }),
+      diff.demo ? banner("DEMO: both scans are of a made-up car.", "demo") : null,
       diff.reason ? banner(diff.reason, "warn") : null,
       h("div.row", null,
         tonePill(`${appeared.length} new`, appeared.length ? "warn" : "ok"),

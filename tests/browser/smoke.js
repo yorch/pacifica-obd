@@ -123,13 +123,287 @@ async function dashboard(page) {
   check(verdict.trim().length > 0, `the pre-trip check gives a verdict: ${verdict.split("\n")[0]}`);
 }
 
-async function modules(page) {
+async function modules(browser) {
+  const page = await newPage(browser);    // the Dashboard's check would fill this list
   await page.open("/modules");
   await page.getByRole("button", { name: "Find modules" }).click();
   await page.locator("#module-tree details").first().waitFor({ timeout: 30000 });
   await page.locator("#scan-cancel:disabled").waitFor({ timeout: 30000 });
   const tree = await page.locator("#module-tree").innerText();
   check(/not read/i.test(tree) && !/no codes/i.test(tree), "modules say their codes are not read yet");
+  await page.context().close();
+}
+
+// The demo car answers at once. This keeps a code scan running until it is cancelled or
+// let go, and lists it as a job, as the server does with a real car.
+async function holdScan(page) {
+  const held = { cancelled: false, bodies: [], started: null };
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  held.letGo = () => release();
+  let waiting = false;
+  held.started = new Promise((resolve) => { held.arrived = resolve; });
+  await page.route("**/api/uds/dtc-all", async (route) => {
+    held.bodies.push(route.request().postDataJSON());
+    waiting = true;
+    held.arrived();
+    await gate;
+    waiting = false;
+    if (!held.cancelled) { await route.continue(); return; }
+    await route.fulfill({ json: { buses: ["can-c"], cancelled: true, incomplete: true,
+      total_dtcs: 0, modules: [{ bus: "can-c", request_id: "744", response_id: "4C4",
+        status: "ok", dtcs: [] }] } });
+  });
+  await page.route("**/api/jobs", (route) => (waiting ? route.fulfill({ json: { jobs: [
+    { id: "held", name: "uds-dtc-all", state: "running", holds_bus: false, progress: {
+      kind: "probe", service: "22F100", request_id: "740", bus: "can-c" } }] } })
+    : route.continue()));
+  await page.route("**/api/jobs/held/cancel", async (route) => {
+    held.cancelled = true;
+    release();
+    await route.fulfill({ json: { cancelled: true } });
+  });
+  held.end = async () => { release(); await page.unrouteAll({ behavior: "wait" }); };
+  return held;
+}
+
+const go = async (page, to) => {
+  await page.locator(`.rail a[href="#${to}"]`).click();
+  await page.waitForFunction((path) => location.hash === `#${path}`, to);
+  await page.waitForTimeout(150);
+};
+const told = (page, text) => page.locator("#announcer", { hasText: text }).waitFor({
+  state: "attached" });
+
+async function leaveDuringCheck(browser) {
+  const page = await newPage(browser);
+  await page.open("/");
+  check(await page.locator("#announcer[role=status]").count() === 1,
+    "the region that announces results is there from the start");
+  let held = await holdScan(page);
+  await page.locator("#check-run").click();
+  await held.started;
+  await go(page, "/modules");
+  await page.getByRole("button", { name: "Scan everything" }).isDisabled()
+    .then((off) => check(off, "a scan cannot be started while the check runs"));
+  await go(page, "/capture");
+  await page.getByRole("button", { name: "Start capture" }).click();
+  await page.locator(".toast", { hasText: "still running" }).waitFor();
+  check(!page.posts.includes("/api/uds/capture"), "a capture does not queue behind the check");
+  await go(page, "/");
+  await page.locator("#check-cancel").waitFor();
+  await page.getByText("Main (CAN-C), 740").waitFor();
+  const bar = page.locator(".progress").first();
+  check(Number(await bar.getAttribute("aria-valuenow")) > 10,
+    "coming back shows the running check with its progress");
+  await go(page, "/help");
+  held.letGo();
+  await told(page, "Do not drive");
+  await go(page, "/");
+  await page.locator(".verdict", { hasText: "Do not drive" }).waitFor();
+  check(true, "a check that finished on another screen is announced, and there on return");
+  check(/What to do next[\s\S]*towed/.test(await page.locator(".verdict").innerText()),
+    "the verdict says what to do next");
+  await held.end();
+
+  held = await holdScan(page);
+  // This time the engine has nothing to say, so only the earlier check knows the fault.
+  await page.route("**/api/obd/dtc", (route) => route.fulfill({ json: { stored: [], pending: [],
+    permanent: [], total: 0, read: { stored: "ok", pending: "ok", permanent: "ok" } } }));
+  await page.route("**/api/obd/readiness", (route) => route.fulfill({ json: { available: true,
+    mil: false, dtc_count: 0, monitors: [] } }));
+  await page.locator("#check-run").click();
+  await held.started;
+  await go(page, "/help");
+  await go(page, "/");
+  await page.locator("#check-cancel").click();
+  await page.locator("#check-run").waitFor();
+  const text = await page.locator("#view").innerText();
+  check(held.cancelled && /stopped before it finished/.test(text),
+    "Cancel works after coming back, and the check stays marked as stopped");
+  check(/The check at .* said "Do not drive"/.test(text),
+    "a stopped check does not take back an earlier Do not drive");
+  await held.end();
+  check(!page.problems.length, `leaving during a check raises no error ${page.problems.join("; ")}`);
+  await page.context().close();
+}
+
+async function leaveDuringScan(browser) {
+  const page = await newPage(browser);
+  await page.open("/modules");
+  let held = await holdScan(page);
+  await page.getByRole("button", { name: "Scan everything" }).click();
+  await held.started;
+  check(held.bodies[0].bus === "both", "Scan everything covers both networks");
+  await go(page, "/");
+  await page.locator("#check-run").click();
+  await page.locator(".toast", { hasText: "still running" }).waitFor();
+  await go(page, "/modules");
+  await page.locator("#scan-cancel:enabled").waitFor();
+  await page.getByText("Step 1 of 2: Reading trouble codes").first().waitFor();
+  check(true, "coming back to Modules shows the running scan");
+  await go(page, "/help");
+  await page.locator("#stop-btn").evaluate((button) => { button.disabled = false; });
+  await page.locator("#stop-btn").click();
+  await told(page, "incomplete");
+  await go(page, "/modules");
+  check(held.cancelled && /INCOMPLETE/.test(await page.locator("#mod-summary").innerText()),
+    "Stop at the top ends a scan from any screen, and it stays marked incomplete");
+  await held.end();
+  await page.open("/modules?bus=can-ihs");
+  check(await page.getByLabel("Network").first().inputValue() === "can-ihs",
+    "a link to one network is respected");
+  check(!page.problems.length, `leaving during a scan raises no error ${page.problems.join("; ")}`);
+  await page.context().close();
+}
+
+async function oneLatestScan(browser) {
+  const page = await newPage(browser);
+  await page.open("/");
+  await page.locator("#check-run").click();
+  await page.locator(".verdict").waitFor({ timeout: 30000 });
+  const tile = page.locator(".kpi", { hasText: "Codes in all modules" });
+  check(/1 past code[\s\S]*7 of 8 modules read[\s\S]*read \d/.test(await tile.innerText()),
+    "the tile has the past code, what was read and when");
+  await page.getByText("see all modules").click();
+  await page.locator("#module-tree details").first().waitFor();
+  const cluster = page.locator("#module-tree details", { hasText: "742" });
+  check(/1 past code/.test(await cluster.locator("summary").first().innerText()),
+    "the check fills Modules, and a past code is not \"No codes\"");
+  await page.getByLabel("Only modules with codes").check();
+  check(await cluster.count() === 1 && await page.locator("#module-tree > div > details").count() === 2,
+    "the filter for modules with codes keeps the one with a past code");
+  await page.waitForTimeout(50);
+  await page.getByRole("button", { name: "Read trouble codes" }).click();
+  await told(page, "Scan finished. 1 trouble code and 1 past code in 7 modules");
+  check(true, "the end of a scan is announced with what it found");
+  await go(page, "/");
+  await page.getByText(/A newer scan at .* found 1 code, 1 past code \(1 active now\)/).waitFor();
+  check(/no longer current[\s\S]*Do not drive/i.test(await page.locator(".verdict").innerText()),
+    "a verdict older than the newest scan is not shown as current, and Do not drive stays");
+  // Another car: its VIN comes with the next status.
+  await page.route("**/api/status", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.adapter.vin = "2C4RC1BG0MR000002";
+    await route.fulfill({ json });
+  });
+  await page.locator(".verdict").waitFor({ state: "detached", timeout: 10000 });
+  await go(page, "/modules");
+  check(/Nothing scanned yet/.test(await page.locator("#mod-summary").innerText()),
+    "results of one car are gone once another car answers");
+  await page.unrouteAll({ behavior: "wait" });
+  await page.context().close();
+}
+
+async function scanProgress(browser) {
+  const page = await newPage(browser);
+  await page.open("/help");
+  const steps = await page.evaluate(async () => {
+    const { scanFraction } = await import("/js/jobs.js");
+    const out = [];
+    for (const bus of ["can-c", "can-ihs"]) {
+      for (const service of ["1003", "22F100", "22F190"]) {
+        for (const id of ["620", "700", "780", "7FF"]) {
+          out.push({ kind: "probe", service, request_id: id, bus });
+        }
+      }
+      for (const id of ["742", "7E0"]) {
+        out.push({ kind: "module", service: "22F190", request_id: id, bus });
+      }
+    }
+    return out.map((event) => scanFraction(event,
+      { buses: ["can-c", "can-ihs"], readsAfter: true }));
+  });
+  check(steps.every((value, index) => !index || value >= steps[index - 1])
+    && steps.at(-1) <= 1 && steps.at(-1) > 0.98, "the progress of a scan never goes backwards");
+  await page.context().close();
+}
+
+// Unplugged and plugged in again, by someone whose car does not give its VIN.
+async function reconnected(browser) {
+  const page = await newPage(browser);
+  let attached = true;
+  // Both answers say whether the adapter is there; the top bar reads the health one.
+  for (const url of ["**/api/status", "**/api/health"]) {
+    await page.route(url, async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      if ("attached" in json) json.attached = attached;
+      Object.assign(json.adapter, { attached, vin: null });
+      await route.fulfill({ json });
+    });
+  }
+  for (const url of ["**/api/obd/dtc", "**/api/uds/dtc-all"]) {
+    await page.route(url, async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ json: { ...await response.json(), vin: null } });
+    });
+  }
+  await page.open("/");
+  await page.locator("#check-run").click();
+  await page.locator(".verdict").waitFor({ timeout: 30000 });
+  const polled = () => page.waitForResponse(/api\/status/);
+  await polled();
+  check(await page.getByText("was reconnected").count() === 0, "no doubt while it stays connected");
+  attached = false;
+  // Not by counting answers: those on their way can still be from before the unplugging.
+  await page.locator('[data-action="connect"]').waitFor({ timeout: 12000 });
+  attached = true;
+  await page.getByText("not certain that all of this is from the same car").waitFor({ timeout: 12000 });
+  check(/no longer current/i.test(await page.locator(".verdict").innerText()),
+    "after a reconnect without a VIN the old result is marked as possibly another car's");
+  await page.unrouteAll({ behavior: "wait" });
+  await page.context().close();
+}
+
+// The plug moved to another car, whose scan was stopped before it said which car it is.
+async function stoppedWithoutVin(browser) {
+  const page = await newPage(browser);
+  await page.open("/");
+  await page.locator("#check-run").click();
+  await page.locator(".verdict").waitFor({ timeout: 30000 });
+  await page.route("**/api/uds/dtc-all", (route) => route.fulfill({ json: { vin: null,
+    cancelled: true, incomplete: true, total_dtcs: 1, buses: ["can-c"], modules: [{ bus: "can-c",
+      request_id: "7E0", response_id: "7E8", status: "ok", raw: "",
+      dtcs: [{ code: "P0420", state: "active", status: 9 }] }] } }));
+  await page.open("/modules");
+  await page.getByRole("button", { name: "Read trouble codes" }).click();
+  const doubt = page.getByText("not certain that all of this is from the same car");
+  await page.locator("#scan-cancel:disabled").waitFor();
+  // The status still names the car that was connected first; that proves nothing.
+  for (let poll = 0; poll < 2; poll += 1) await page.waitForResponse(/api\/status/);
+  await page.waitForTimeout(200);
+  check(await doubt.isVisible(),
+    "a stopped scan without a VIN is not silently merged with the last car's codes");
+  // A verdict that cannot be worked out must not leave the old one looking current.
+  await page.route("**/api/pretrip/verdict", (route) => route.fulfill({ status: 500,
+    json: { error: { code: "internal", kind: "internal", message: "no verdict" } } }));
+  await page.open("/");
+  await page.locator("#check-run").click();
+  await page.locator("#check-run:enabled").waitFor({ timeout: 30000 });
+  const old = page.locator(".verdict");
+  check(!(await old.count()) || /no longer current/i.test(await old.innerText()),
+    "a failed verdict does not leave the old one looking current");
+  await page.context().close();
+}
+
+async function unplugged(browser) {
+  const page = await newPage(browser);
+  await page.route("**/api/uds/dtc-all", (route) => route.fulfill({ status: 503, json: { error: {
+    code: "elm", kind: "adapter", message: "serial read failed: [Errno 6] Device not configured",
+    status: "no_response", detail: {} } } }));
+  await page.open("/modules");
+  await page.getByRole("button", { name: "Scan everything" }).click();
+  await page.getByText("The adapter was unplugged or stopped answering").waitFor();
+  check(!/Errno|HTTP/.test(await page.locator("#view").innerText()),
+    "an unplugged adapter is explained in plain words");
+  await page.open("/");
+  await page.locator("#check-run").click();
+  await page.locator(".verdict").waitFor({ timeout: 30000 });
+  check(!/Errno|Ready to drive/.test(await page.locator("#view").innerText()),
+    "a check without its adapter is plain too, and never ready");
+  await page.context().close();
 }
 
 async function live(page) {
@@ -223,7 +497,12 @@ async function reports(page) {
   await page.open("/reports");
   await page.getByRole("button", { name: "Make the report" }).click();
   await page.locator("iframe.report-frame").waitFor({ timeout: 20000 });
+  await page.frameLocator("iframe.report-frame").getByText("DEMO.").waitFor();
   check(true, "a new report opens on the screen");
+  const pair = await page.getByLabel(/^(Earlier|Later) scan$/).evaluateAll((all) =>
+    all.map((node) => node.selectedOptions[0].textContent));
+  check(pair.length === 2 && pair.every((text) => !/Engine codes|Choose/.test(text)),
+    `the scans offered for comparing read the modules: ${pair.join(" / ")}`);
 }
 
 // While a stream runs the top bar is at its fullest, and Stop must still be reachable.
@@ -270,10 +549,14 @@ async function focus(browser) {
   try {
     const page = await newPage(browser);
     await step("links", () => linksOnlyPrefill(browser));
-    for (const [name, run] of Object.entries({ dashboard, raw, modules, live, reports, assistant, wrongVin })) {
+    for (const [name, run] of Object.entries({ dashboard, raw, live, reports, assistant, wrongVin })) {
       await step(name, () => run(page));
     }
     check(!page.problems.length, `no console errors while using it ${page.problems.join("; ")}`);
+    for (const run of [modules, scanProgress, reconnected, leaveDuringCheck, leaveDuringScan, oneLatestScan,
+      stoppedWithoutVin, unplugged]) {
+      await step(run.name, () => run(browser));
+    }
     await step("phone stop", () => phoneStop(browser));
     await step("focus", () => focus(browser));
     await Promise.all([[1440, false], [1440, true], [390, false], [390, true]].map(([width, dark]) =>
