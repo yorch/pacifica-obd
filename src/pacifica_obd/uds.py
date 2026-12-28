@@ -27,6 +27,8 @@ NEVER_PROBED = frozenset({0x7DF, *range(0x7E8, 0x7F0)})
 
 #: ISO-TP carries at most 4095 bytes in one message.
 MAX_PAYLOAD_BYTES = 0xFFF
+#: Room for data after the longest request header here (``31 <sub> <routine>``).
+MAX_DATA_BYTES = MAX_PAYLOAD_BYTES - 4
 
 
 def read_wait(timeout_ms: int = 100) -> float:

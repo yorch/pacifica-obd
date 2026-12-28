@@ -192,7 +192,7 @@ def _open_write(d):
         await d.run("W")
         await d.fill(module="744", did="0123", data=data)
         await d.submit()
-        assert d.dialog == "ConfirmDialog", d.dialog
+        await d.confirm_open()
     return go
 
 
@@ -200,26 +200,32 @@ def test_write_needs_the_module_typed_and_reports_refusal():  # TUI-1, TUI-14
     store = new_store()
 
     async def check(d):
-        module = FakeModule("744")
+        module = FakeModule("744", dids={0x0123: "55"})
         elm = adapter(module)
         await d.attach(elm)
         write = _open_write(d)
         await write()
         await d.pilot.press("enter")  # the key that submitted the form, pressed twice
         await d.idle()
-        assert d.dialog == "Screen" and elm.sent == []
+        assert d.dialog == "Screen" and module.received == ["1003", "220123"], module.received
         await write()
         await d.type_and_send("745")
-        assert elm.sent == [], "wrong module accepted"
+        assert "The value is 55 now" in " ".join(
+            str(hint.render()) for hint in d.app.screen.query(".hint"))
+        assert "2E012301" not in module.received, "wrong module accepted"
         assert d.dialog == "ConfirmDialog", "a wrong module must leave the dialog open"
         await d.pilot.press("backspace", "4", "enter")
         await d.idle()
-        assert module.received == ["1003", "2E012301"], module.received
+        # Read for each review, and once more right before the write.
+        assert module.received == ["1003", "220123", "220123", "220123", "2E012301"], \
+            module.received
         assert "security access denied" in d.flat and "The module is locked" in d.flat
 
     drive(check, store=store)
     session = store.sessions()[0]
     assert (session["command"], session["status"]) == ("write-did", "ok"), session
+    preview = store.query("SELECT detail FROM events WHERE kind = 'write-preview'")[0]["detail"]
+    assert '"current": "55"' in preview, preview
     event = store.query("SELECT detail FROM events WHERE kind = 'write-did'")[0]["detail"]
     assert "2E" not in event or '"nrc": "33"' in event
 
@@ -699,12 +705,12 @@ def test_front_end_shares_the_logic():  # TUI-16, TUI-18, ARCH-12
 
 def test_stop_during_the_setup_stops_the_write():  # SAFE-7
     async def check(d):
-        module = FakeModule("744", replies={"2E012301": "6E0123"})
+        module = FakeModule("744", replies={"2E012301": "6E0123"}, dids={0x0123: "55"})
         elm = adapter(module)
         inner = elm.cmd
 
         def cmd(command, wait=None):
-            if command.startswith("STPTO"):
+            if command.startswith("STPTO") and d.app._busy == "Write DID":
                 d.app.call_from_thread(d.app.action_stop)
             return inner(command, wait)
 
@@ -718,11 +724,62 @@ def test_stop_during_the_setup_stops_the_write():  # SAFE-7
     drive(check, no_log=True)
 
 
+def test_a_routine_that_ran_is_not_recorded_as_cancelled():
+    store = new_store()
+
+    async def check(d):
+        module = FakeModule("744", replies={"31010203": "71010203"})
+        elm = adapter(module)
+        inner = elm.cmd
+
+        def cmd(command, wait=None):
+            reply = inner(command, wait)
+            if command.startswith("31"):
+                d.app.call_from_thread(d.app.action_stop)  # too late
+            return reply
+
+        elm.cmd = cmd
+        await d.attach(elm)
+        d.app.action_routine()
+        await d.pilot.pause()
+        await d.fill(module="744", rid="0203")
+        await d.submit()
+        await d.type_and_send("744")
+        assert "31010203" in module.received and "accepted by the module" in d.flat, d.log
+
+    drive(check, store=store)
+    session = store.sessions()[0]
+    assert (session["command"], session["status"]) == ("routine", "ok"), session
+
+
+def test_a_write_needs_a_known_unchanged_value_and_the_same_adapter():
+    async def check(d):
+        module = FakeModule("744", replies={"2E012301": "6E0123"})
+        await d.attach(adapter(module))
+        await d.run("W")
+        await d.fill(module="744", did="0123", data="01")
+        await d.submit()
+        await d.idle()
+        assert d.dialog == "Screen" and "refusing a blind write" in d.flat, d.log
+        module.dids[0x0123] = "55"
+        await _open_write(d)()
+        module.dids[0x0123] = "56"
+        await d.type_and_send("744")
+        assert "changed since the preview" in d.flat, d.log
+        await _open_write(d)()
+        d.app._elm = tui.SessionKeeper(d.app._elm._elm)  # reconnected meanwhile
+        await d.type_and_send("744")
+        assert "reconnected since the review" in d.flat, d.log
+        assert "2E012301" not in module.received, module.received
+
+    drive(check, no_log=True)
+
+
 def test_an_adapter_lost_after_a_write_leaves_the_outcome_unknown():  # SAFE-12
     store = new_store()
 
     async def check(d):
-        elm = adapter(FakeModule("744", replies={"2E012301": "6E0123"}))
+        elm = adapter(FakeModule("744", replies={"2E012301": "6E0123"}, dids={0x0123: "55"}))
         inner = elm.cmd
 
         def cmd(command, wait=None):

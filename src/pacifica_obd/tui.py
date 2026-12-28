@@ -61,7 +61,7 @@ from textual.widgets import (
     Switch,
 )
 
-from pacifica_obd import capture, obd_generic, raw_guard
+from pacifica_obd import capture, guarded, obd_generic, raw_guard
 from pacifica_obd.adapter import (
     AdapterError,
     address_module,
@@ -88,6 +88,7 @@ from pacifica_obd.security import SecurityLeaseStore
 from pacifica_obd.seedkey import SeedKeyError, load_provider
 from pacifica_obd.store import Store, logging_enabled
 from pacifica_obd.uds import (
+    MAX_DATA_BYTES,
     count_dtcs,
     did_ascii,
     did_value,
@@ -99,8 +100,6 @@ from pacifica_obd.uds import (
     read_did,
     read_wait,
     request_seed,
-    routine_control,
-    write_did,
 )
 
 __all__ = ["run", "PacificaTui"]
@@ -163,6 +162,7 @@ _OUTCOME = {
     "rejected": ("the module rejected the key; it stays locked", "bold red"),
     "pending": ("outcome unknown", "bold red"),
     "not_sent": ("not sent: the adapter did not accept the request", "bold yellow"),
+    "confirm_stale": ("not sent: the module is not as it was in the review", "bold yellow"),
     "no_response": ("no answer: it may or may not have worked. Do not repeat it; "
                     "re-read to check", "bold red"),
     "wrong_responder": ("another module answered: outcome unknown. Do not repeat it; "
@@ -455,7 +455,8 @@ def _parse_hex_payload(text: str, *, allow_empty: bool = False) -> str | None:
     value = (text or "").strip().upper().replace(" ", "").removeprefix("0X")
     if not value:
         return "" if allow_empty else None
-    if len(value) % 2 or not re.fullmatch(r"[0-9A-F]+", value):
+    if len(value) % 2 or not re.fullmatch(r"[0-9A-F]+", value) \
+            or len(value) // 2 > MAX_DATA_BYTES:
         return None
     return value
 
@@ -1316,11 +1317,11 @@ class PacificaTui(App[None]):
             return None
         return store if store.available else None
 
-    def _event(self, kind: str, name: str, detail: dict) -> None:
-        """Log one guarded request. Never pass it a seed or a key."""
+    def _event(self, kind: str, name: str, detail: dict) -> bool:
+        """Log one guarded request; False if it was lost. Never pass it a seed or a key."""
         store = self._writable_store()
-        if store is not None:
-            store.event(self._session, kind, name, detail)
+        saved = store is not None and store.event(self._session, kind, name, detail) is not None
+        return saved or not self._logging
 
     def _drop_adapter(self, label: str, exc: Exception) -> None:
         """The adapter stopped answering: close it, so the status is true and c works."""
@@ -2033,12 +2034,12 @@ class PacificaTui(App[None]):
         data = _parse_hex_payload(values["data"])
         if did is None or data is None:
             return
-        self._confirm_guarded(
-            "Write DID", _parse_module_id(values["module"]) or "", f"2E{did:04X}{data}",
+        self._review_guarded(
+            "Write DID", _parse_module_id(values["module"]) or "",
             f"Writes {data} to DID {did:04X}.", record="write-did",
             details={"did": "%04X" % did, "data": data},
-            send=lambda elm, expect: write_did(elm, did, data, wait=read_wait(DEFAULT_TIMEOUT_MS),
-                                               expect_header=expect))
+            preview=guarded.preview_write_did, execute=guarded.execute_write_did,
+            params={"did": did, "data": data})
 
     def action_routine(self) -> None:
         """UDS 0x31 RoutineControl (guarded)."""
@@ -2081,66 +2082,116 @@ class PacificaTui(App[None]):
             return
         sub = int(values["sub"])
         verb = {1: "Starts", 2: "Stops", 3: "Asks for the results of"}[sub]
-        self._confirm_guarded(
-            "Routine", _parse_module_id(values["module"]) or "", f"31{sub:02X}{rid:04X}{data}",
+        self._review_guarded(
+            "Routine", _parse_module_id(values["module"]) or "",
             f"{verb} routine {rid:04X}. It can move parts of the car or change calibrations.",
             record="routine", details={"rid": "%04X" % rid, "sub": sub, "data": data},
-            send=lambda elm, expect: routine_control(
-                elm, rid, sub=sub, data_hex=data, wait=read_wait(DEFAULT_TIMEOUT_MS),
-                expect_header=expect))
+            preview=guarded.preview_routine, execute=guarded.execute_routine,
+            params={"rid": rid, "sub": sub, "data": data})
 
-    def _confirm_guarded(self, label: str, module: str, request: str, effect: str, *,
-                         record: str, details: dict, send: Callable) -> None:
-        """Review one write or routine, then send it once if the module ID is typed."""
+    def _review_guarded(self, label: str, module: str, effect: str, *, record: str,
+                        details: dict, preview: Callable, execute: Callable,
+                        params: dict) -> None:
+        """Read the present state, then ask, then send once (:mod:`pacifica_obd.guarded`)."""
         bus = _target_bus(self._bus(), module)
+        params = {"bus": bus, "module": module, "timeout_ms": DEFAULT_TIMEOUT_MS, **params}
+        details = {"bus": bus, **details}
+        self._start(f"{label} review",
+                    partial(self._do_preview, label, effect, record, details, preview, execute,
+                            params),
+                    record=f"{record}-preview", details={"module": module, **details})
+
+    def _do_preview(self, label: str, effect: str, record: str, details: dict,
+                    preview: Callable, execute: Callable, params: dict,
+                    elm: SessionKeeper) -> str | None:
+        module = params["module"]
+        try:
+            seen = preview(elm, cancel=self._cancel, **params)
+        except guarded.OperationCancelled:
+            self._post(self._line, f"{label} stopped; nothing was sent.", "yellow")
+            return "cancelled"
+        except (AdapterError, Elm327Error) as exc:
+            self._event("write-preview", module, {**details, "status": "refused",
+                                                  "reason": str(exc)})
+            raise
+        if not self._event("write-preview", module, {
+                **details, "status": "previewed", "request": seen["request"],
+                "current": seen["current"]}):
+            raise AdapterError(guarded.NOT_SAVED)
+        if seen["unlocked_level"] is not None:  # the preview held it for longer
+            self._post(self._hold_started, elm, module, seen["unlocked_level"])
+        if seen["current"] is not None:
+            params = {**params, "expected_current": seen["current"]}
+        params = {**params, "expected_level": seen["unlocked_level"]}
+        send = partial(self._do_guarded, label, record, details, execute, params, elm,
+                       guarded.confirmation())
+        self._post(self._confirm_guarded, label, effect, record, details, seen, send)
+        return None
+
+    def _confirm_guarded(self, label: str, effect: str, record: str, details: dict,
+                         seen: dict, send: Callable) -> None:
+        """Show what will be sent (UI thread); send it if the module ID is typed."""
+        if self._cancel.is_set() or self._elm is None:
+            self._line(f"{label} stopped; nothing was sent.", "yellow")
+            return
+        module, bus, request = seen["module"], seen["bus"], seen["request"]
+        current = seen["current"]
         self._line(_WRITE_WARNING, "bold red")
         self._line(f"Request under review: {request} for module {_module_label(module)} on "
                    f"{_bus_label(bus)}.", "yellow")
-        unlocked = self._hold is not None and self._hold[0] == module \
-            and self._hold[1] is not None
+        if current is not None:
+            self._line(f"Current value: {current}. Keep it: it is what to write back.", "yellow")
 
         def answered(confirmed: bool | None) -> None:
             if confirmed:
-                self._start(label, partial(self._do_guarded, label, bus, module, record, details,
-                                           send),
-                            record=record, details={"bus": bus, "module": module, **details})
+                self._start(label, send, record=record, details={"module": module, **details})
             else:
                 self._line(f"{label} cancelled; nothing was sent.", "yellow")
 
         self._open_dialog(
             ConfirmDialog(
                 f"Send {request} to module {_module_label(module)} on {_bus_label(bus)}?",
-                f"{effect} "
-                + ("The module is unlocked right now. " if unlocked else
+                (f"The value is {current} now. " if current is not None else "")
+                + f"{effect} "
+                + (f"The module is unlocked for {HOLD_LIMIT_S:.0f} seconds more. "
+                   if seen["unlocked_level"] is not None else
                    "This app has not unlocked the module, so it will probably refuse. ")
                 + "This tool cannot undo it.",
                 expect=module, expect_label=f"the module ID {module}"),
             answered, wait=True)
 
-    def _do_guarded(self, label: str, bus: str, module: str, record: str, details: dict,
-                    send: Callable, elm: SessionKeeper) -> None:
+    def _do_guarded(self, label: str, record: str, details: dict, execute: Callable,
+                    params: dict, reviewed: SessionKeeper, authorize: Callable,
+                    elm: SessionKeeper) -> str | None:
         """Send one reviewed 0x2E/0x31 request (already confirmed by the caller)."""
+        module, bus = params["module"], params["bus"]
         self._post(self._section, f"{label} — {_module_label(module)} on {_bus_label(bus)}")
-        # Reuses an unlocked session; a new one would lock the module again.
-        session = elm.open(bus, module, timeout_ms=DEFAULT_TIMEOUT_MS)
-        if self._cancel.is_set():
-            self._post(self._line, f"{label} stopped; nothing was sent.", "yellow")
-            return
         try:
-            result = send(elm, session.response_id)
-        except OutcomeUnknown as exc:
-            self._event(record, module, {"bus": bus, **details, "status": "unknown",
-                                         "reason": str(exc)})
+            if elm is not reviewed:
+                raise guarded.ConfirmationExpired(
+                    "the adapter was reconnected since the review; nothing was sent. Start again")
+            # Reuses an unlocked session; a new one would lock the module again.
+            result = execute(elm, cancel=self._cancel, authorize=authorize, **params)
+        except guarded.OperationCancelled:
+            self._post(self._line, f"{label} stopped; nothing was sent.", "yellow")
+            return "cancelled"
+        except (AdapterError, Elm327Error) as exc:
+            self._event(record, module, {
+                **details, "reason": str(exc),
+                "status": "unknown" if isinstance(exc, OutcomeUnknown) else "not_sent"})
             raise
-        self._event(record, module, {"bus": bus, **details, "status": result["status"],
-                                     "nrc": result["nrc"], "raw": result["raw"]})
+        self._event(record, module, {**details, "status": result["status"],
+                                     "nrc": result.get("nrc"), "raw": result.get("raw"),
+                                     "current": result.get("current")})
         rows, style = _outcome_rows(result)
         self._post(self._line, f"{label}: {rows[0][1]}.", style)
         self._post(self._write_table, f"{label} result", ["Item", "Value"],
                    [("Module", _module_label(module)), ("Bus", _bus_label(bus)), *rows])
-        if result["nrc"] == "33":
+        if result.get("nrc") == "33":
             self._post(self._line, "The module is locked. Run Security access (e), then send this "
                                    f"within {HOLD_LIMIT_S:.0f} seconds.", "yellow")
+        # Never None: a Stop that came too late must not record it as cancelled.
+        return "ok" if result["sent"] else result["status"]
 
     def action_help(self) -> None:
         """Show every action and key."""

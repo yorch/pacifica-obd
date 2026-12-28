@@ -32,7 +32,7 @@ def record(store, session_id, kind: str, name: str | None, detail: dict) -> dict
     if store is None:
         return {"stored": False, "session_id": session_id, "kind": kind}
     try:
-        store.event(session_id, kind, name, detail)
-        return {"stored": True, "session_id": session_id, "kind": kind}
+        stored = store.event(session_id, kind, name, detail) is not None
+        return {"stored": stored, "session_id": session_id, "kind": kind}
     except Exception:  # noqa: BLE001 - auditing must never break a guarded action
         return {"stored": False, "session_id": session_id, "kind": kind}

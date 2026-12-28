@@ -233,8 +233,8 @@ captures are deliberately not committed to the repository.
   simply be refused — that is the vehicle, not the tool.
 - **Read-only by default; writes are opt-in and guarded.** The write paths are
   `dtc --clear` (mode `04`, behind a typed `yes` or `--force`) and the
-  experimental `write-did` (`2E`) and `routine` (`31`), which refuse to run
-  without `--confirm`, print a warning, and are not reversible by this tool.
+  experimental `write-did` (`2E`) and `routine` (`31`), which ask
+  for the module ID (or need `--confirm`), print a warning, and are not reversible by this tool.
   `security` (`27`) alone only requests a seed; sending a key needs `--unlock`
   and a confirmation, and uses the built-in FCA selector (`fca_keys.py`) or a
   supplied provider — see [FCA seed→key](fca-keys.md). In the web UI the whole

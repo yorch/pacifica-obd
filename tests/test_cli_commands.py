@@ -123,12 +123,15 @@ def test_a_refused_code_read_says_not_read():
         assert code == 3 and "Stored codes (mode 03): not read" in out, out
 
 
+STANDING = {"010C": "410C0000"}  # engine off; the fake car already stands still
+
+
 def test_clear_only_succeeds_when_the_car_confirms():
-    with car(generic=FakeCar(stored=["P0171"], obd={"04": "7F0422"})) as (elm, port):
+    with car(generic=FakeCar(stored=["P0171"], obd={**STANDING, "04": "7F0422"})) as (elm, port):
         code, data, _err = run_json("dtc", "--clear", "--force", "--port", port)
         assert code == 3 and data["cleared"] is False and data["clear"]["reason"], data
         assert [c for c in elm.sent if c.startswith("04")] == ["04"], elm.sent
-    with car(generic=FakeCar(stored=["P0171"])) as (elm, port):
+    with car(generic=FakeCar(stored=["P0171"], obd=STANDING)) as (elm, port):
         code, _out, err = run("dtc", "--clear", "--port", port, stdin="")  # stdin closed
         assert code == 2 and "nothing was cleared" in err, err
         assert "04" not in elm.sent
@@ -136,6 +139,100 @@ def test_clear_only_succeeds_when_the_car_confirms():
         assert code == 2 and "04" not in elm.sent
         code, out, _err = run("dtc", "--clear", "--port", port, stdin="yes\n")
         assert code == 0 and "confirmed" in out, out
+
+
+def test_clear_checks_the_car_even_with_force():
+    clear = ("dtc", "--clear", "--force", "--port")
+    for car_state, status, code in (
+            (FakeCar(stored=["P0171"]), "not_standing", 3),  # the engine runs
+            (FakeCar(stored=["P0171"], obd={**STANDING, "010D": "410D05"}), "not_standing", 3),
+            (FakeCar(stored=["P0171"], obd={"010C": None}), "not_standing", 3),
+            (FakeCar(obd={**STANDING, "03": "7F0322"}), "codes_unread", 3),
+            (FakeCar(obd={**STANDING, "07": "7F0722"}), "codes_unread", 3),
+            (FakeCar(permanent=["P0420"], obd=STANDING), "nothing_to_clear", 0),
+            (FakeCar(obd=STANDING), "nothing_to_clear", 0)):
+        with car(generic=car_state) as (elm, port):
+            got, data, _err = run_json(*clear, port)
+            assert (got, data["clear"]["status"]) == (code, status), data
+            assert data["cleared"] is False and data["clear"]["reason"], data
+            assert "04" not in elm.sent, elm.sent
+
+
+def test_a_clear_without_an_answer_is_not_called_refused():
+    home = tempfile.mkdtemp()
+    silent = FakeCar(stored=["P0171"], obd={**STANDING, "04": None})
+    with car(generic=silent) as (elm, port):
+        code, _out, err = run("dtc", "--clear", "--force", "--port", port, home=home)
+        assert code == 3 and "may have been cleared" in err and "Not cleared" not in err, err
+        code, data, _err = run_json("dtc", "--clear", "--force", "--port", port)
+        assert data["clear"]["outcome"] == "unknown" and data["clear"]["sent"] is True, data
+    assert '"unknown"' in rows(home, "SELECT detail FROM events WHERE kind = 'clear-codes' "
+                                     "ORDER BY id DESC")[0][0]
+
+
+def test_codes_that_changed_or_vanished_during_the_question_are_not_cleared():
+    for later, text in (({"03": "4301" + "0300"}, "changed since"),
+                        ({"07": "7F0722"}, "could not be read again")):
+        fake = FakeCar(stored=["P0171"], obd=STANDING)
+
+        def answer(_prompt, fake=fake, later=later):
+            fake.obd.update(later)
+            return "yes"
+
+        with car(generic=fake) as (elm, port), mock.patch("builtins.input", answer):
+            code, _out, err = run("dtc", "--clear", "--port", port)
+        assert code == 3 and text in " ".join(err.split()), err
+        assert "04" not in elm.sent
+
+
+def test_ctrl_c_during_a_send_says_that_the_outcome_is_unknown():
+    real = cli.guarded.execute_write_did
+    home = tempfile.mkdtemp()
+    module = FakeModule("742", replies={"2EF1A001": "6EF1A0"}, dids={0xF1A0: "00"})
+
+    def interrupted(*args, **kwargs):
+        real(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    with car([module]) as (_elm, port), \
+            mock.patch.object(cli.guarded, "execute_write_did", interrupted):
+        code, _out, err = run("write-did", "--module", "742", "--did", "F1A0", "--data", "01",
+                              "--confirm", "--port", port, home=home)
+    assert code == 130 and "do not repeat it" in " ".join(err.split()), err
+    assert '"unknown"' in rows(home, "SELECT detail FROM events WHERE kind = 'write-did'")[0][0]
+
+    clear = cli.obd_generic.clear_codes
+
+    def stopped(*args, **kwargs):
+        clear(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    with car(generic=FakeCar(stored=["P0171"], obd=STANDING)) as (_elm, port), \
+            mock.patch.object(cli.obd_generic, "clear_codes", stopped):
+        code, _out, err = run("dtc", "--clear", "--force", "--port", port, home=home)
+    assert code == 130 and "Do not send it again" in " ".join(err.split()), err
+
+
+def test_what_clearing_erases_is_saved_first():
+    home = tempfile.mkdtemp()
+    clear = ("dtc", "--clear", "--force", "--port")
+    with car(generic=FakeCar(stored=["P0171"], obd=STANDING)) as (elm, port):
+        code, data, _err = run_json(*clear, port, home=home)
+        assert code == 0 and data["clear"]["before"]["freeze"], data
+        events = [json.loads(row[0])["detail"] for row in rows(
+            home, "SELECT detail FROM events WHERE kind = 'clear-codes'")]
+        assert [event["status"] for event in events] == ["previewed", "ok"], events
+        assert events[0]["codes"]["stored"][0]["code"] == "P0171" and events[0]["readiness"]
+        assert rows(home, "SELECT vin FROM sessions") == [(FAKE_VIN,)]
+        assert set(rows(home, "SELECT vin FROM dtcs")) == {(FAKE_VIN,)}
+
+        elm.sent.clear()
+        blocked = Path(tempfile.mkdtemp()) / "file"
+        blocked.write_text("")
+        code, data, _err = run_json(*clear, port, "--db", str(blocked / "x.db"))
+        assert code == 3 and data["clear"]["status"] == "not_saved", data
+        assert "04" not in elm.sent, elm.sent
+        assert run(*clear, port, "--no-log")[0] == 0 and "04" in elm.sent
 
 
 def test_vin_is_whole_everywhere_and_history_still_works():
@@ -310,14 +407,20 @@ def _provider(key: int = 0xABCD) -> str:
 
 
 def test_unlock_and_write_share_one_session():
-    module = FakeModule("742")
+    module = FakeModule("742", dids={0xF1A0: "00"})
+    home = tempfile.mkdtemp()
     with car([module]) as (_elm, port):
         code, data, err = run_json(
             "write-did", "--module", "742", "--did", "F1A0", "--data", "01", "--confirm",
-            "--unlock", "--provider", _provider(), "--port", port)
+            "--unlock", "--provider", _provider(), "--port", port, home=home)
         assert code == 0 and data["status"] == "ok" and data["unlock"]["unlocked"], data
+        assert data["current"] == "00" and data["request"] == "2EF1A001", data
+        saved = [json.loads(row[0])["detail"] for row in rows(
+            home, "SELECT detail FROM events WHERE kind = 'write-preview'")]
+        assert saved[0]["current"] == "00", saved  # the way back is on record
         assert module.written == {0xF1A0: "01"}
-        assert module.received == ["1003", "2701", "2702ABCD", "2EF1A001"], module.received
+        assert module.received == ["1003", "2701", "2702ABCD", "22F1A0", "22F1A0",
+                                   "2EF1A001"], module.received
         assert "not been verified on a vehicle" in " ".join(err.split()), err
         module.received.clear()
         code, data, _err = run_json(
@@ -328,7 +431,7 @@ def test_unlock_and_write_share_one_session():
 
 
 def test_a_refused_write_or_key_fails_in_both_modes():
-    module = FakeModule("742")
+    module = FakeModule("742", dids={0xF1A0: "00"})
     write = ("write-did", "--module", "742", "--did", "F1A0", "--data", "01", "--confirm")
     with car([module]) as (_elm, port):
         for mode in ([], ["--json"]):
@@ -345,7 +448,7 @@ def test_a_refused_write_or_key_fails_in_both_modes():
 
 
 def test_an_adapter_lost_after_a_write_leaves_the_outcome_unknown():  # SAFE-12
-    module = FakeModule("742", replies={"2EF1A001": "6EF1A0"})
+    module = FakeModule("742", replies={"2EF1A001": "6EF1A0"}, dids={0xF1A0: "00"})
     home = tempfile.mkdtemp()
     with car([module]) as (elm, port):
         real = Elm327.cmd
@@ -364,6 +467,58 @@ def test_an_adapter_lost_after_a_write_leaves_the_outcome_unknown():  # SAFE-12
     saved = [detail for (detail,) in rows(home, "SELECT detail FROM events")
              if detail and '"unknown"' in detail]
     assert saved, "the event log does not say the outcome is unknown"
+
+
+def test_a_write_needs_a_known_and_unchanged_current_value():
+    write = ("write-did", "--module", "742", "--did", "F1A0", "--data", "01", "--confirm")
+    unreadable = FakeModule("742", replies={"2EF1A001": "6EF1A0"})
+    with car([unreadable]) as (_elm, port):
+        code, _out, err = run(*write, "--port", port)
+        assert code == 2 and "refusing a blind write" in " ".join(err.split()), err
+        readable = unreadable
+        readable.dids[0xF1A0] = "00"  # but now it cannot be saved
+        blocked = Path(tempfile.mkdtemp()) / "file"
+        blocked.write_text("")
+        code, _out, err = run(*write, "--port", port, "--db", blocked / "x.db")
+        assert code == 2 and "could not be saved" in " ".join(err.split()), err
+        code, _out, err = run(*write[:-2], "0" * 9000, "--confirm", "--port", port)
+        assert code == 2 and "data bytes fit" in " ".join(err.split()), err
+    assert faults(unreadable, "2E") == [], unreadable.received
+
+    class Drifting(FakeModule):
+        def answer(self, request, now):
+            if request == "22F1A0":
+                self.dids[0xF1A0] = "%02X" % (int(self.dids[0xF1A0], 16) + 1)
+            return super().answer(request, now)
+
+    drifting = Drifting("742", replies={"2EF1A001": "6EF1A0"}, dids={0xF1A0: "00"})
+    with car([drifting]) as (_elm, port):
+        code, data, _err = run_json(*write, "--port", port)
+    assert code == 3 and data["status"] == "confirm_stale" and data["sent"] is False, data
+    assert faults(drifting, "2E") == [], drifting.received
+
+
+def test_a_person_types_the_module_after_seeing_the_current_value():
+    for answer, code, sent in ((b"742\n", 0, True), (b"yes\n", 2, False)):
+        module = FakeModule("742", replies={"2EF1A001": "6EF1A0"}, dids={0xF1A0: "55"})
+        port, stop = serve_pty(FakeElm([module], clock=time.monotonic))
+        master, slave = pty.openpty()
+        try:
+            process = _spawn("write-did", "--module", "742", "--did", "F1A0", "--data", "01",
+                             "--port", port, stdin=slave, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE)
+            _wait_for(lambda module=module: "22F1A0" in module.received)
+            time.sleep(0.5)
+            assert not faults(module, "2E"), "sent before it was confirmed"
+            os.write(master, answer)
+            out, err = process.communicate(timeout=20)
+        finally:
+            stop()
+            os.close(master)
+            os.close(slave)
+        assert process.returncode == code, (out, err)
+        assert b"current value: 55" in out and b"will send: 2EF1A001" in out, out
+        assert bool(faults(module, "2E")) is sent, module.received
 
 
 def test_a_partial_code_list_is_shown_as_partial():  # SAFE-3
@@ -528,7 +683,7 @@ def test_ctrl_c_keeps_what_was_read():
 
 def test_a_person_reviews_the_key_and_one_seed_is_used():
     for answer, code, sent in ((b"send\n", 0, True), (b"no\n", 2, False)):
-        module = FakeModule("742")
+        module = FakeModule("742", dids={0xF1A0: "00"})
         elm = FakeElm([module], clock=time.monotonic)  # the session really can lapse
         port, stop = serve_pty(elm)
         master, slave = pty.openpty()

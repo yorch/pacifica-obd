@@ -110,7 +110,10 @@ counted.
 ### Writes and unlocking
 
 Everything is read-only by default. Clearing codes, `write-did`, `routine` and
-sending a security key each need an explicit confirmation. `write-did` and
+sending a security key each need an explicit confirmation, and the command line,
+terminal UI and web app make the same checks first: a write shows and saves the
+current value and is refused if it cannot be read; codes are cleared only with the
+engine off and after they were saved. `write-did` and
 `routine` accept `--unlock`, which unlocks the module and writes in the same
 diagnostic session. This is **experimental and has not been verified on a
 vehicle**. A wrong key or value can lock or damage a module, and this tool cannot

@@ -379,21 +379,19 @@ def _may_clear(store, repair: dict) -> None:
                        "cleared here.", "unknown_car")
 
 
-def _codes_key(codes: dict) -> list:
-    return [sorted(row["code"] for row in codes[kind]) if codes.get(kind) is not None else None
-            for kind in obd_generic.CODE_KINDS]
-
-
-def _check_car(conn, repair: dict, vin: str | None) -> None:
+def _check_car(repair: dict, vin: str | None) -> None:
     known = _vins(_last(repair, "before"))
     if vin is None:
         raise _refused("The car did not say which one it is, so nothing was cleared.",
                        "unknown_car")
     if vin not in known:
         raise _other_car(known, {vin})
-    reason = obd_generic.moving_reason(conn)
-    if reason:
-        raise _refused(reason, "not_standing")
+
+
+def _clear_error(exc: obd_generic.ClearRefused) -> errors.ApiError:
+    if exc.code == "codes_changed":
+        return errors.ApiError("confirm_stale", "confirm", str(exc), status="precondition_changed")
+    return _refused(str(exc), exc.code)
 
 
 @clear_router.post("/writes/clear-codes", summary="Preview clearing the engine's codes")
@@ -417,31 +415,21 @@ async def clear_preview(request: Request, body: ClearCodesPreviewRequest):
                     vin = car_vin(ctx, [("can-c", "7E0")], 100)
                     conn = ctx.obd()
                 record.vin = vin
-                _check_car(conn, repair, vin)
-                codes = obd_generic.read_codes(conn)
-                if codes["read"]["stored"] != "ok":
-                    raise _refused("The engine's codes could not be read, so there would be no "
-                                   "record of what was cleared.", "codes_unread")
-                if not codes["stored"] and not codes["pending"]:
-                    raise _refused(
-                        "Only permanent codes are left. The car removes those by itself after its "
-                        "own tests, and clearing would only start these tests again."
-                        if codes["permanent"] else "The engine has no codes to clear.",
-                        "nothing_to_clear")
-                freeze = obd_generic.read_freeze(conn)
-                readiness = obd_generic.read_readiness(conn)
+                _check_car(repair, vin)
+                evidence = obd_generic.clear_evidence(conn)
             except Exception as exc:
                 record.status = "refused"
                 note("refused", error=str(exc)[:200])
+                if isinstance(exc, obd_generic.ClearRefused):
+                    raise _clear_error(exc) from exc
                 raise
-            store.add_generic_codes(record.id, vin, codes)
-            evidence = {"codes": codes, "freeze": freeze, "readiness": readiness}
+            store.add_generic_codes(record.id, vin, evidence["codes"])
             entry = request.app.state.confirm.issue(
                 kind="clear-codes", module="engine", bus="can-c", request="04", ack=ACK,
                 params={"repair_id": repair["id"], "vin": vin, "mode09": asked is not None,
                         "evidence": evidence,
                         "generation": str(getattr(ctx.worker.backend, "generation", 0))})
-            note("previewed", codes=_codes_key(codes))
+            note("previewed", codes=sorted(obd_generic.found_codes(evidence["codes"])))
             return {**evidence, "vin": vin, "request": "04", "sent": False,
                     "confirm_token": entry.token, "expires_in_s": entry.ttl_s,
                     "acknowledgement": ACK, "warning": CLEAR_WARNING}
@@ -498,14 +486,10 @@ async def clear_confirm(request: Request, body: WriteConfirmRequest):
                 # A car that names itself only over UDS cannot be asked again without giving
                 # up this connection; the unchanged connection and codes stand in for it. If
                 # it does answer this time, that answer counts.
-                _check_car(conn, repair, obd_generic.read_vin(conn)
+                _check_car(repair, obd_generic.read_vin(conn)
                            or (None if params["mode09"] else params["vin"]))
-                if _codes_key(obd_generic.read_codes(conn)) \
-                        != _codes_key(params["evidence"]["codes"]):
-                    raise errors.ApiError(
-                        "confirm_stale", "confirm", "The codes changed since the preview. "
-                        "Nothing was cleared. Look at them again.", status="precondition_changed")
-                result = obd_generic.clear_codes(conn, authorize=authorize)
+                result = obd_generic.clear_reviewed(conn, params["evidence"],
+                                                    authorize=authorize)
             except Exception as exc:
                 note(sent=None if sending else False, outcome="error", error=str(exc)[:200])
                 if step is not None and not sending:
@@ -513,16 +497,15 @@ async def clear_confirm(request: Request, body: WriteConfirmRequest):
                 record.status = "error" if sending else "refused"
                 if isinstance(exc, ConfirmError):
                     raise stale(exc) from exc
+                if isinstance(exc, obd_generic.ClearRefused):
+                    raise _clear_error(exc) from exc
                 if sending:
                     raise errors.ApiError(
                         "outcome_unknown", "adapter", "The connection failed after the request "
                         "was sent, so the codes may or may not have been cleared. Do not send it "
                         "again; check the result instead.", http_status=502) from exc
                 raise
-            # "Only some modules cleared" still means that something was erased.
-            detail.update(status="ok" if result["cleared"] else
-                          "unknown" if result["status"] == "no_response" or result["after"]
-                          else "refused", reason=result["reason"])
+            detail.update(status=obd_generic.clear_status(result), reason=result["reason"])
             store.update_repair_step(step, detail)
             if result["after"]:
                 store.add_generic_codes(record.id, params["vin"], result["after"])

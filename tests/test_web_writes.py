@@ -52,6 +52,23 @@ def adapter(app):
     return app.state.worker.backend._adapter
 
 
+def test_a_write_that_cannot_be_logged_is_not_offered():
+    from unittest import mock
+
+    from pacifica_obd.store import Store
+
+    app = make_app()
+
+    async def body(client):
+        with mock.patch.object(Store, "event", return_value=None):
+            reply = await client.post("/api/writes/write-did", json=WRITE, headers=HEADERS)
+        assert reply.status_code == 403, reply.text
+        assert reply.json()["error"]["status"] == "not_saved", reply.text
+        assert "confirm_token" not in reply.text and adapter(app).writes == []
+
+    run_async(app, body)
+
+
 def test_write_did_preview_then_confirm_executes_exactly_once():
     app = make_app()
 

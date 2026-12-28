@@ -302,17 +302,17 @@ class Store:
         except (OSError, ValueError, TypeError):
             pass
 
-    def _append_log(self, record: dict, mirror: bool = True) -> None:
+    def _append_log(self, record: dict, mirror: bool = True) -> int | None:
         record.setdefault("ts", _now())
         self._append_lines([record])
         if not mirror:
-            return
+            return None
         try:
             detail = json.dumps(record, default=str)
         except (ValueError, TypeError):
-            return
+            return None
         # mirror every event into the SQLite events table
-        self._execute(
+        return self._execute(
             "INSERT INTO events (session_id, ts, kind, name, detail) VALUES (?, ?, ?, ?, ?)",
             (
                 record.get("session_id"),
@@ -382,8 +382,10 @@ class Store:
         self._append_log({"kind": "result", "session_id": session_id, "status": status, "vin": vin})
 
     def event(self, session_id: int | None, kind: str, name: str | None = None,
-              detail: dict | None = None) -> None:
-        self._append_log({"kind": kind, "session_id": session_id, "name": name, "detail": detail})
+              detail: dict | None = None) -> int | None:
+        """Log one event; returns its row, or None if the database did not take it."""
+        return self._append_log(
+            {"kind": kind, "session_id": session_id, "name": name, "detail": detail})
 
     def backfill_vin(self, session_id: int | None, vin: str | None) -> None:
         """Attach a late-discovered VIN to rows recorded earlier in the session."""

@@ -121,8 +121,8 @@ uv run pacifica-obd module-map                  # what modules are known, no car
 !!! note "Nothing writes unless you ask it to"
 
     Every command above is read-only. The tool also ships guarded, experimental
-    write primitives, `write-did` and `routine`, which demand an explicit
-    `--confirm` (and refuse without it), and `dtc --clear`, which asks you to
+    write primitives, `write-did` and `routine`, which ask you to
+    type the module ID (or need `--confirm`), and `dtc --clear`, which asks you to
     type `yes` (or pass `--force`). All of them are usually refused by the
     Security Gateway on a 2021 anyway — see
     [Guarded write path](usage.md#guarded-write-path).

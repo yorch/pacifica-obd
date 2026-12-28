@@ -38,6 +38,8 @@ src/pacifica_obd/
   obd_link.py     the same reads over an adapter another front end already has open
   verdict.py      the one pre-trip verdict (pure)
   diag_session.py one diagnostic session kept alive for unlock-then-write
+  guarded.py      the checks around a write or routine, shared by every front end
+                  (clearing codes: obd_generic.clear_evidence / clear_reviewed)
   security.py     shared UDS 0x27 policy (one held seed per lease)
   seedkey.py      pluggable seed->key provider interface + short-secret brute force
   fca_keys.py     generated built-in FCA seed->key selector and algorithms
@@ -190,7 +192,9 @@ findings addressed). Examples:
 ## Safety
 
 - Never clear DTCs or write data without an explicit user request and a
-  confirmation path.
+  confirmation path. Front ends send `2E`/`31` only through `guarded.py`, and mode 04
+  only through `obd_generic.clear_reviewed`; they add how they ask, never fewer checks.
+  The one exception is `raw --force`, the expert escape hatch.
 - Treat the SGW and any module write as high-risk; prefer read-only operations.
 - Do not commit secrets, VINs, or captured vehicle data. Real captures live in
   the tool's local data dir (`~/.local/share/pacifica-obd/`, overridable with
