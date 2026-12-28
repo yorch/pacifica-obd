@@ -158,7 +158,8 @@ const COMMAND_TEXT = {
   modules: "Module search", capture: "Full capture", dump: "Report", pids: "Value list",
   dtc: "Engine codes", readiness: "Readiness", freeze: "Freeze frame", scan: "Quick scan",
   "battery-read": "Battery read", "battery-sweep": "Battery search",
-  "module-info": "Module identity", "read-did": "Identifier read",
+  "repair-scan": "Repair scan", "clear-codes": "Codes cleared",
+  "clear-codes-preview": "Codes reviewed before clearing", "module-info": "Module identity", "read-did": "Identifier read",
 };
 
 export function countText(count, one, many = `${one}s`) {

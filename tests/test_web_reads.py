@@ -149,7 +149,7 @@ def test_a_used_module_does_not_name_the_car():
                 mock.patch.object(uds, "read_identifier", lambda *_a, expect_header, **_k: {
                     "did": "F190", "status": "ok" if says[expect_header] else "negative",
                     "ascii": says[expect_header]}):
-            return uds._car_vin(ctx, [("can-c", rid) for rid in says], 100, agree=agree)
+            return uds.car_vin(ctx, [("can-c", rid) for rid in says], 100, agree=agree)
 
     assert named({"7E0": FAKE_VIN}, 1) == FAKE_VIN
     assert named({"744": donor}, 2) is None

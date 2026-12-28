@@ -31,6 +31,7 @@ src/pacifica_obd/
   cli.py          argparse subcommands + Rich rendering
   tui.py          interactive Textual UI (run())
   web/            FastAPI app, routes, static JS front end, web/ai/ assistant
+                  (web/repairs.py: before/after comparison; its route holds the only web clear)
   capture.py      whole-vehicle UDS reads shared by every front end
   obd_generic.py  generic OBD-II reads over a python-OBD connection
   obd_link.py     the same reads over an adapter another front end already has open
@@ -128,7 +129,7 @@ docs/
   command because logging failed.
 - Every invocation that can touch the adapter is recorded in `sessions` +
   `events`; domain reads land in `modules`, `dtcs`, `readings`, and the VIN in
-  `vehicles`. The pure history commands (`history`, `show`, `vehicles`) open the
+  `vehicles`. A repair (`repairs`, `repair_steps`) only links sessions. The pure history commands (`history`, `show`, `vehicles`) open the
   database read-only and record nothing — inspecting history must not write.
 - The data directory is `0700` and its files (`pacifica.db`, `events.jsonl`,
   reports, the AI key/salt files) are `0600` (`private_files.py`); tighten an

@@ -223,6 +223,23 @@ class RoutinePreviewRequest(BaseModel):
     timeout_ms: int = 100
 
 
+class ClearCodesPreviewRequest(BaseModel):
+    """Codes are cleared only as a step of a repair: its first scan is the evidence."""
+
+    repair_id: int
+
+
+class RepairRequest(BaseModel):
+    """``session_id`` takes a scan that is already stored as the one before the repair."""
+
+    title: str = Field(min_length=1, max_length=120)
+    session_id: int | None = None
+
+
+class RepairScanRequest(BaseModel):
+    kind: Literal["before", "after"]
+
+
 class WriteConfirmRequest(BaseModel):
     """Only the token and the typed acknowledgement; never raw parameters."""
 

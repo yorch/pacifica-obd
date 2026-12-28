@@ -1,8 +1,9 @@
 """Generic OBD-II routes (design §4.3 "Generic OBD-II").
 
-Reads only: there is deliberately **no** ``POST /api/obd/dtc/clear`` here —
-clearing codes is a write and does not exist in this build. When no car answers,
-every route reports the adapter error rather than an empty, clean-looking result.
+Reads only: there is deliberately **no** ``POST /api/obd/dtc/clear`` here. Clearing
+codes is a write, and exists only as a guarded step of a repair (``routes/repairs.py``).
+When no car answers, every route reports the adapter error rather than an empty,
+clean-looking result.
 """
 
 from __future__ import annotations

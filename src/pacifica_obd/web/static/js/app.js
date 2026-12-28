@@ -18,6 +18,7 @@ const NAV = [
     { path: "/", label: "Dashboard", glyph: "table" },
     { path: "/live", label: "Live data", glyph: "activity" },
     { path: "/modules", label: "Modules & codes", glyph: "layers" },
+    { path: "/repairs", label: "Repairs", glyph: "check-circle" },
     { path: "/dids", label: "Identifiers (DIDs)", glyph: "tag" },
   ]],
   ["Guarded", [
@@ -52,6 +53,7 @@ const VIEWS = {
   "/capture": () => import("./views/capture.js"),
   "/db": () => import("./views/db.js"),
   "/reports": () => import("./views/reports.js"),
+  "/repairs": () => import("./views/repairs.js"),
   "/raw": () => import("./views/raw.js"),
   "/settings": () => import("./views/settings.js"),
   "/help": () => import("./views/help.js"),
@@ -161,7 +163,11 @@ const JOB_TEXT = {
   "uds-capture": "full capture", "reports-dump": "report", connect: "connecting",
   "obd-dtc": "engine codes", "obd-readiness": "self-tests", "obd-pids": "value list",
   "obd-freeze": "freeze frame", "battery-read": "battery read", "battery-sweep": "battery search",
+  "repair-scan": "repair scan", "clear-codes-preview": "engine codes",
+  "clear-codes": "clearing codes",
 };
+const SCAN_HOME = { check: () => "#/", scan: () => "#/modules",
+  repair: (running) => `#/repairs?id=${running.repair}` };
 
 function setText(id, text) {
   const node = document.getElementById(id);
@@ -202,7 +208,7 @@ function renderStatus() {
     setText("lock-pill", `Busy: ${JOB_TEXT[job.holder] || job.holder || "reading"}`);
     // A stream or a scan can outlive its screen; this is the way back to it.
     const home = live ? "#/live" : scans.running
-      ? (scans.running.kind === "check" ? "#/" : "#/modules") : null;
+      ? SCAN_HOME[scans.running.kind](scans.running) : null;
     if (home) lock.setAttribute("href", home);
     else lock.removeAttribute("href");
   }

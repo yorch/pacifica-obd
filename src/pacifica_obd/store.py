@@ -106,6 +106,24 @@ CREATE INDEX IF NOT EXISTS idx_readings_vin  ON readings(vin);
 CREATE INDEX IF NOT EXISTS idx_modules_vin   ON modules(vin);
 CREATE INDEX IF NOT EXISTS idx_samples_vin   ON samples(vin);
 CREATE INDEX IF NOT EXISTS idx_samples_sess  ON samples(session_id, ts);
+-- A repair and its scans. A step is a stored session with a part in the repair (kind:
+-- before | after | clear); detail is JSON for what the session tables have no place for.
+CREATE TABLE IF NOT EXISTS repairs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    closed_at  TEXT,
+    title      TEXT NOT NULL,
+    vin        TEXT
+);
+CREATE TABLE IF NOT EXISTS repair_steps (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    repair_id  INTEGER NOT NULL REFERENCES repairs(id),
+    ts         TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    session_id INTEGER,
+    detail     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_repair_steps ON repair_steps(repair_id, id);
 -- Opt-in AI tables (design §4.8). Deliberately outside `events`: that table is a
 -- record of vehicle interactions, not of chat. Additive and behind the same
 -- degrade-to-no-op behaviour as everything else here.
@@ -137,7 +155,7 @@ CREATE INDEX IF NOT EXISTS idx_ai_messages ON ai_messages(conversation_id, id);
 #: Every column that holds a VIN.
 _VIN_COLUMNS = (("vehicles", "vin"), ("sessions", "vin"), ("modules", "vin"),
                 ("modules", "vin_read"), ("dtcs", "vin"), ("dtc_reads", "vin"),
-                ("readings", "vin"), ("samples", "vin"))
+                ("readings", "vin"), ("samples", "vin"), ("repairs", "vin"))
 #: What may be such a VIN: the library that read it could also lose a character or two.
 _STORED_VIN = re.compile(rb"[A-HJ-NPR-Za-hj-npr-z0-9]{8,17}")
 
@@ -479,6 +497,57 @@ class Store:
         self._append_log({"kind": "reading", "session_id": session_id, "bus": bus, "module": module,
                           "did": did, "name": name, "hex": value_hex, "ascii": value_ascii,
                           "status": status, "category": category})
+
+    # -- repairs -----------------------------------------------------------
+    def add_repair(self, title: str) -> int | None:
+        repair_id = self._execute("INSERT INTO repairs (created_at, title) VALUES (?, ?)",
+                                  (_now(), _text(title)))
+        self._append_log({"kind": "repair", "name": "started", "repair_id": repair_id,
+                          "title": title})
+        return repair_id
+
+    def set_repair_vin(self, repair_id: int, vin: str | None) -> None:
+        self._execute("UPDATE repairs SET vin = ? WHERE id = ?", (vin, repair_id))
+
+    def close_repair(self, repair_id: int, closed: bool = True) -> None:
+        self._execute("UPDATE repairs SET closed_at = ? WHERE id = ?",
+                      (_now() if closed else None, repair_id))
+        self._append_log({"kind": "repair", "name": "closed" if closed else "reopened",
+                          "repair_id": repair_id})
+
+    def add_repair_step(self, repair_id: int, kind: str, session_id: int | None,
+                        detail: dict | None = None) -> int | None:
+        """The new step's ID, or None if it was **not** saved: check it before a clear."""
+        step_id = self._execute(
+            "INSERT INTO repair_steps (repair_id, ts, kind, session_id, detail)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (repair_id, _now(), kind, session_id, json.dumps(detail or {}, default=str)))
+        self._append_log({"kind": "repair", "name": kind, "repair_id": repair_id,
+                          "session_id": session_id, "detail": detail})
+        return step_id
+
+    def update_repair_step(self, step_id: int, detail: dict) -> None:
+        self._execute("UPDATE repair_steps SET detail = ? WHERE id = ?",
+                      (json.dumps(detail, default=str), step_id))
+
+    def repairs(self, limit: int = 100) -> list[dict]:
+        """Open repairs first, then the newest."""
+        return self._query("SELECT * FROM repairs ORDER BY closed_at IS NOT NULL, id DESC"
+                           " LIMIT ?", (limit,))
+
+    def repair(self, repair_id: int) -> dict | None:
+        """One repair with its ``steps``, oldest first; ``detail`` is decoded."""
+        rows = self._query("SELECT * FROM repairs WHERE id = ?", (repair_id,))
+        if not rows:
+            return None
+        steps = self._query("SELECT * FROM repair_steps WHERE repair_id = ? ORDER BY id",
+                            (repair_id,))
+        for step in steps:
+            try:
+                step["detail"] = json.loads(step["detail"] or "{}")
+            except ValueError:
+                step["detail"] = {}
+        return {**rows[0], "steps": steps}
 
     # -- queries -----------------------------------------------------------
     def vehicles(self) -> list[dict]:

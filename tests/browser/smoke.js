@@ -17,7 +17,7 @@ const PORT = process.env.PORT || "8811";
 const BASE = `http://127.0.0.1:${PORT}`;
 const PYTHON = process.env.PYTHON || path.join(ROOT, ".venv/bin/python");
 const SHOTS = process.env.SHOTS;
-const SCREENS = ["/", "/live", "/modules", "/battery", "/dids", "/capture", "/raw", "/security",
+const SCREENS = ["/", "/live", "/modules", "/battery", "/dids", "/capture", "/repairs", "/raw", "/security",
                  "/writes", "/db", "/reports", "/assistant", "/settings", "/help"];
 
 const failures = [];

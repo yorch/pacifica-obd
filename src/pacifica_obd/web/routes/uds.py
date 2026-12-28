@@ -82,7 +82,7 @@ async def modules(request: Request, body: DiscoveryRequest):
     return await deps.run_job(worker, "uds-modules", job, timeout_s=600.0)
 
 
-def _car_vin(ctx, modules: list[tuple[str, str]], timeout_ms: int, *, agree: int = 1
+def car_vin(ctx, modules: list[tuple[str, str]], timeout_ms: int, *, agree: int = 1
              ) -> str | None:
     """The VIN these ``(bus, module)`` pairs report (``22 F190``), or None.
 
@@ -120,7 +120,7 @@ async def dtc_all(request: Request, body: DtcAllRequest):
         with ctx.session("dtc-all", body.model_dump()) as record:
             elm = ctx.uds()
             # First, so that a scan that is stopped is filed under its car as well.
-            record.vin = _car_vin(ctx, [("can-c", "7E0")], timeout_ms)
+            record.vin = car_vin(ctx, [("can-c", "7E0")], timeout_ms)
             result = service.read_module_dtcs(
                 elm, bus=body.bus, start=start, end=end, module=module,
                 timeout_ms=timeout_ms, cancel=ctx.cancel, progress=_named_progress(ctx, body.bus),
@@ -129,7 +129,7 @@ async def dtc_all(request: Request, body: DtcAllRequest):
                 record.status = "ok"  # a Stop from here on only skips the VIN
                 answered = [(row["bus"], row["request_id"]) for row in result["modules"]
                             if row["status"] in ("ok", "negative")]
-                record.vin = _car_vin(ctx, answered[:4], timeout_ms, agree=2)
+                record.vin = car_vin(ctx, answered[:4], timeout_ms, agree=2)
             result["vin"] = record.vin
             if ctx.store is not None:
                 if record.vin:

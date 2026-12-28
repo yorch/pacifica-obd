@@ -230,7 +230,7 @@ class ReportRegistry:
 # --------------------------------------------------------------------------- #
 # comparison (structural)
 # --------------------------------------------------------------------------- #
-def _codes_by_module(dump: dict) -> dict[tuple, dict[tuple, dict]]:
+def codes_by_module(dump: dict) -> dict[tuple, dict[tuple, dict]]:
     """``{(bus, module): {(code, failure type): record}}`` of what was really read."""
     out: dict[tuple, dict[tuple, dict]] = {}
     for module in dump.get("modules") or []:
@@ -269,7 +269,7 @@ def compare_sessions(a: dict, b: dict) -> dict:
                 "generated_at": dump.get("generated_at"),
                 "started_at": session.get("started_at") or dump.get("generated_at")}
 
-    before, after = _codes_by_module(a), _codes_by_module(b)
+    before, after = codes_by_module(a), codes_by_module(b)
     both = sorted(set(before) & set(after))
     skipped = sorted(({(m["bus"], m["request_id"]) for d in (a, b) for m in d.get("modules") or []}
                       | set(before) | set(after)) - set(both))

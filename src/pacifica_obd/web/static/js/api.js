@@ -150,6 +150,15 @@ export const api = {
   reportMeta: (id) => get(`/api/reports/${id}`),
   reportCompare: (a, b) => post("/api/reports/compare", { a, b }),
 
+  repairs: () => get("/api/repairs"),
+  repair: (id) => get(`/api/repairs/${id}`),
+  startRepair: (body) => post("/api/repairs", body),
+  repairScan: (id, kind) => post(`/api/repairs/${id}/scan`, { kind }),
+  closeRepair: (id) => post(`/api/repairs/${id}/close`, {}),
+  reopenRepair: (id) => post(`/api/repairs/${id}/reopen`, {}),
+  clearCodesPreview: (body) => post("/api/writes/clear-codes", body),
+  clearCodesConfirm: (body) => post("/api/writes/clear-codes/confirm", body),
+
   settings: () => get("/api/settings"),
   putSettings: (body) => put("/api/settings", body),
 

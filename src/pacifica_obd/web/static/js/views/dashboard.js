@@ -38,6 +38,7 @@ export function render(root, ctx) {
   const kpis = h("div.grid.grid--kpi");
   const engineBody = h("div.stack");
   const connection = h("div");
+  const repairNote = h("div");
 
   const checkCard = card({ title: "Pre-trip check", actions: [cancelButton, checkButton],
     body: h("div.stack", null, progressBox, checkBody) });
@@ -53,7 +54,7 @@ export function render(root, ctx) {
   mount(root,
     h("div.view__head", null, h("div", null, h("h1", { text: "Dashboard" }),
       h("div.sub", { text: "The state of your car at a glance." }))),
-    checkCard, kpis, h("div.grid.grid--2", null, engineCard, connectionCard), sessionsCard);
+    repairNote, checkCard, kpis, h("div.grid.grid--2", null, engineCard, connectionCard), sessionsCard);
 
   /* --------------------------------------------------------------- check */
 
@@ -291,6 +292,16 @@ export function render(root, ctx) {
     }
   }
 
+  async function loadRepair() {
+    try {
+      const open = (await api.repairs()).repairs.filter((row) => row.stage !== "closed");
+      if (!open.length || !ctx.alive()) return;
+      mount(repairNote, banner(open.length === 1 ? `Repair in progress: ${open[0].title}`
+        : `${open.length} repairs in progress`, "info", h("a.btn.btn--sm", {
+        href: open.length === 1 ? `#/repairs?id=${open[0].id}` : "#/repairs", text: "Open" })));
+    } catch { /* the Repairs screen reports it */ }
+  }
+
   let running = Boolean(scans.running);
   const unsubscribe = subscribe((what) => {
     if (what === "progress") { showProgress(); return; }
@@ -304,6 +315,7 @@ export function render(root, ctx) {
   renderEngine();
   followStatus(true);
   loadSessions();
+  loadRepair();
   moduleNamer().then((lookup) => { nameOf = lookup; if (ctx.alive()) renderCheck(); });
   const watch = setInterval(followStatus, 1000);
 
