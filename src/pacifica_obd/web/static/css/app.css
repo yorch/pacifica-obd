@@ -132,6 +132,7 @@
   --rail-w-collapsed: 60px;
   --rail-w-sheet: 280px;
   --topbar-h: 48px;
+  --bar-height: var(--topbar-h);   /* battery.js sets the measured height */
   --gutter: 24px;
   --content-max: 1440px;
   --prose-max: 860px;
@@ -1087,7 +1088,16 @@ table.data tr.row--info td { background: var(--accent-soft); }
 .small-multiple { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 
 /* HV battery per-cell chart (design §3.6) — SVG bars, no chart dependency. */
-.batt-chart { display: block; width: 100%; height: auto; overflow: visible; }
+.batt-chart { display: block; width: 100%; height: auto; overflow: visible; cursor: pointer; }
+.batt-rows { display: grid; gap: var(--space-4); }
+.batt-readout { margin: 0 0 var(--space-4); font-weight: 600; font-variant-numeric: var(--num); }
+.batt-bar--chosen { stroke: var(--text); stroke-width: 1.5; }
+.battery--old { opacity: .75; filter: grayscale(1); }
+.battery__error, .battery__hero, .battery__setup {
+  scroll-margin-top: calc(var(--bar-height) + var(--space-4));
+}
+.battery__bar { align-items: center; gap: var(--space-5); }
+.battery__setup-body { padding: var(--space-4) var(--space-5) var(--space-5); }
 .batt-grid { stroke: var(--chart-grid); stroke-width: 1; }
 .batt-axis { fill: var(--text-muted); font: 11px var(--font-sans); font-variant-numeric: var(--num); }
 /* Neutral bars are the pack; the two cells worth acting on get one series hue
@@ -1099,9 +1109,6 @@ table.data tr.row--info td { background: var(--accent-soft); }
 .batt-bar--max { fill: var(--series-2); }
 .batt-mean { stroke: var(--text-muted); stroke-width: 1.2; stroke-dasharray: 4 3; }
 .batt-mean-label { fill: var(--text-muted); font: 11px var(--font-sans); }
-.batt-mark { stroke: var(--panel); stroke-width: 1.5; }
-.batt-mark--min { fill: var(--series-1); }
-.batt-mark--max { fill: var(--series-2); }
 .batt-legend {
   display: flex; gap: var(--space-5); flex-wrap: wrap; align-items: center;
   margin-top: var(--space-4); font-size: 12px; color: var(--text-2);
@@ -1452,6 +1459,35 @@ code.code-line {
   .view__head .row .btn { flex: 1 1 auto; }
   .card__head, .card__body, .toolbar, .pager { padding-left: var(--space-5); padding-right: var(--space-5); }
   .topbar__conn #conn-port { max-width: 12ch; overflow: hidden; text-overflow: ellipsis; }
+}
+
+/* The battery screen is read standing at the car: thumb-sized controls, big numbers. */
+@media (max-width: 767px), (pointer: coarse) {
+  .battery { --control-h: 44px; --control-h-sm: 40px; }
+  .battery .input, .battery input, .battery select { font-size: 16px; } /* iOS zooms in below 16 px */
+  .battery details.module > summary, .battery .field--check > label { min-height: 44px; }
+  .battery .field--check > label { display: flex; align-items: center; }
+  .battery .field--check > input { width: 22px; height: 22px; flex: none; }
+}
+@media screen and (max-width: 767px) {
+  html:has(.battery) { scroll-padding-bottom: 76px; }    /* keyboard focus stays above the bar */
+  body:has(.battery) .topbar { --control-h: 40px; }
+  .battery { padding-bottom: 72px; }
+  .battery .battery__bar {
+    position: fixed; inset: auto 0 0 0; z-index: var(--z-topbar); flex-wrap: nowrap;
+    padding: var(--space-4) var(--gutter); background: var(--panel);
+    border-top: 1px solid var(--border);
+  }
+  .battery .battery__bar .btn { flex: 1 1 55%; font-size: 15px; }
+  .battery .battery__bar .field { flex: 1 1 45%; }
+  .battery .battery__bar label { font-size: 12px; }
+  .battery .verdict { flex-direction: column; }
+  .battery .verdict__word { font-size: 34px; line-height: 1.15; }
+  .battery .kpi__value { font-size: 30px; }
+  .battery .kpi__foot:has(> .battery__source) { display: none; }
+  .battery__hero > .grid > .card { border: 0; background: none; }
+  .battery__hero > .grid > .card > .card__body { padding: 0; }
+  body:has(.battery) .toasts { bottom: 76px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

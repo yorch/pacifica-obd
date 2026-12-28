@@ -9,7 +9,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 export function h(tag, props, ...children) {
   const [name, ...classes] = String(tag).split(".");
   const svg = name === "svg" || name === "path" || name === "circle" || name === "g"
-    || name === "text" || name === "line";
+    || name === "text" || name === "line" || name === "rect";
   const node = svg ? document.createElementNS(SVG_NS, name) : document.createElement(name);
   if (classes.length) node.setAttribute("class", classes.join(" "));
 

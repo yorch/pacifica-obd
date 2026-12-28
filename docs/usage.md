@@ -748,6 +748,19 @@ and can be stopped from the Live screen. Asking to record when nothing could be
 saved (`--no-log`, or the database cannot be written) fails with
 `recording_unavailable`; turn saving off to only watch.
 
+**On a phone.** The computer stays plugged into the car and the phone shows the
+screens. Both must be on the same Wi-Fi:
+
+```sh
+uv run pacifica-obd web --host 0.0.0.0 --allow-remote --token
+```
+
+Open the "from another device" address it prints, with its `#t=…` part, on the
+phone. The connection is plain HTTP, so use a network you trust, and leave
+`--allow-writes` off. The Hybrid battery screen is laid out for this: the button
+stays at the bottom, the answer comes first, and choosing a bar shows that cell. If a
+read fails, the earlier values stay, dimmed and with their time.
+
 **Pre-trip verdict.** One of:
 
 | Verdict | Meaning |
