@@ -31,6 +31,9 @@ const CLEARED = {
     + "Check the result: the new scan shows what is there now."],
 };
 
+const MISSING = { not_reported: "Not reported", not_read: "Not read",
+  not_tested: "Not tested yet" };
+const stateOf = (row, side) => (row[side] ? stateText(row[side]) : MISSING[row[`${side}_missing`]]);
 const control = (node) => node.querySelector("select, input");
 const head = (title, sub, extra = null) => h("div.view__head", null,
   h("div", null, h("h1", { text: title }), h("div.sub", { text: sub })), extra);
@@ -123,7 +126,7 @@ function oneRepair(root, ctx, id) {
 
   const last = (kind) => [...repair.steps].reverse().find((step) => step.kind === kind);
   const scanning = () => scans.running?.kind === "repair" && scans.running.repair === id;
-  const day = (step) => dateTimeOf(step.ts);
+  const day = (step) => dateTimeOf(step.kind === "clear" ? step.ts : step.read_at);
 
   async function load() {
     try {
@@ -140,12 +143,21 @@ function oneRepair(root, ctx, id) {
       head(repair.title, `Started ${dateTimeOf(repair.created_at)}`
         + `${repair.vin ? `, VIN ${repair.vin}` : ""}`,
       h("div.row", null, stagePill(repair.stage),
+        last("before") ? h("button.btn.btn--sm", { type: "button", text: "One page for a mechanic",
+          onClick: summary }) : null,
         h("a.btn.btn--sm.btn--ghost", { href: "#/repairs", text: "All repairs" }),
         h("button.btn.btn--sm", { type: "button", text: closed ? "Open again" : "Close repair",
           onClick: () => (closed ? setClosed(false) : askClose()) }))),
       progressBox, body);
     renderSteps();
     showProgress();
+  }
+
+  async function summary() {
+    try {
+      const meta = await api.repairSummary(id);
+      if (ctx.alive()) navigate("/reports", { one_page: meta.id });
+    } catch (error) { toast(plainError(error), "err", 0); }
   }
 
   function showProgress() {
@@ -218,7 +230,7 @@ function oneRepair(root, ctx, id) {
       step.detail.whole ? null : banner("This scan covers only a part of the car. The next one asks "
         + "the same modules.", "info"),
       vins?.length ? null : banner("The car did not say which one it is.", "warn"),
-      h("p", { text: `Read ${earlier ? "earlier and added " : ""}${day(step)}.` }),
+      h("p", { text: `Read ${day(step)}${earlier ? ", before this repair was started" : ""}.` }),
       freeze?.dtc ? freezeDetails(freeze) : null,
       h("div.row", null, h("a.btn.btn--sm.btn--ghost", {
         href: `#/db?table=dtcs&session_id=${step.session_id}`, text: "See the saved codes" })));
@@ -245,8 +257,8 @@ function oneRepair(root, ctx, id) {
           .filter(Boolean).join("-") },
         { label: "What it means", render: (row) => [row.description
           || "No description for this code", row.note].filter(Boolean).join(". ") },
-        { label: "Before", render: (row) => (row.before ? stateText(row.before) : "—") },
-        { label: "Now", render: (row) => (row.after ? stateText(row.after) : "—") }] })) : null);
+        { label: "Before", render: (row) => stateOf(row, "before") },
+        { label: "Now", render: (row) => stateOf(row, "after") }] })) : null);
     const missing = result.not_compared.map((row) => nameOf(row.bus, row.module)).join(", ");
     return card({ title: "Result", body: h("div.stack", null,
       result.outdated ? banner("Codes were cleared after this check. Check the result again.",

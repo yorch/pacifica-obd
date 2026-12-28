@@ -13,7 +13,7 @@ const TASKS = [
   ["Watch or record a value while driving", "#/live", "Live",
     "Choose values, press Start. Let a passenger do it."],
   ["Is the hybrid battery healthy?", "#/battery", "Hybrid battery", "Plug-in hybrids only."],
-  ["Something to give to a mechanic", "#/reports", "Reports", "Make, print or download a report."],
+  ["Something to give to a mechanic", "#/reports", "Reports", "Make a report, then choose One page for a mechanic and print it."],
   ["Did the repair work?", "#/repairs", "Repairs",
     "Start one before you change anything. It scans the car before and after, and compares."],
   ["Find an old scan or recording", "#/db", "Database", "Everything that was saved."],

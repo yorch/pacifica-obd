@@ -14,6 +14,8 @@ import { blockedByScan } from "../scans.js";
 import { busOptions, didLabel, moduleNamer } from "../vehicle.js";
 
 const FORMATS = ["html", "json", "xml"];
+// Text typed for a summary and not put on its page yet, by report ID.
+const drafts = new Map();
 
 export function render(root, ctx) {
   const control = (node) => node.querySelector("select, input");
@@ -86,6 +88,8 @@ export function render(root, ctx) {
           : tonePill("Yes", "ok")) },
         { label: "", render: (row) => h("span.row", null,
           h("button.btn.btn--sm", { type: "button", text: "Open", onClick: () => preview(row) }),
+          h("button.btn.btn--sm", { type: "button", text: "One page",
+            onClick: () => preview(row, true) }),
           ...FORMATS.filter((format) => row.formats.includes(format))
             .map((format) => small(format.toUpperCase(), () => save(row, format))),
           small("ZIP", () => save(row, "zip"))) },
@@ -170,19 +174,70 @@ export function render(root, ctx) {
     return `/api/reports/${row.id}/${kind === "zip" || kind === "html" ? kind : `download/${kind}`}`;
   }
 
-  function preview(row) {
-    const frame = h("iframe", { title: "Report", class: "report-frame",
-      src: documentUrl(row, "html") });
+  function preview(row, onePage = false) {
+    const url = documentUrl(row, "html") + (onePage ? "?one_page=1" : "");
+    const frame = h("iframe", { title: onePage ? "One-page summary" : "Report",
+      class: "report-frame", src: url });
+    const notes = onePage ? notesForm(row) : null;
+    const textMissing = () => {
+      if (!notes?.unsaved()) return false;
+      toast("Press Put on the page first, or your text is missing", "warn");
+      return true;
+    };
+    const choice = (text, one) => h("button.btn.btn--sm", { type: "button", text,
+      "aria-pressed": String(one === onePage), onClick: () => preview(row, one) });
     mount(previewHolder, h("div.stack", null,
+      h("div.row", null, choice("Full report", false), choice("One page for a mechanic", true)),
+      notes?.node,
       h("div.row", null, row.aborted ? pill("Partial", "partial") : null,
         h("button.btn.btn--sm", { type: "button", text: "Print or save as PDF", onClick: () => {
+          if (textMissing()) return;
           try { frame.contentWindow.focus(); frame.contentWindow.print(); }
           catch (error) { toast(`Could not print: ${error.message}`, "warn"); }
         } }),
-        h("a.btn.btn--sm.btn--ghost", { href: documentUrl(row, "html"), target: "_blank",
+        h("a.btn.btn--sm.btn--ghost", { href: url, target: "_blank",
+          onClick: (event) => { if (textMissing()) event.preventDefault(); },
           rel: "noopener",
           text: "Open in a new tab" })), frame));
     previewHolder.scrollIntoView({ block: "nearest" });
+  }
+
+  // What only the owner knows. It is kept with this report until the server stops.
+  function notesForm(row) {
+    const saved = { complaint: "", odometer: "", ...row.notes };
+    const typed = drafts.get(row.id) || saved;
+    const complaint = field({ label: "What do you notice? (optional)", value: typed.complaint,
+      placeholder: "e.g. Shakes when cold, since last week" });
+    const odometer = field({ label: "Odometer (optional)", value: typed.odometer,
+      placeholder: "e.g. 48,200 miles" });
+    control(complaint).maxLength = 300;
+    control(odometer).maxLength = 20;
+    const now = () => ({ complaint: control(complaint).value, odometer: control(odometer).value });
+    for (const node of [complaint, odometer]) {
+      control(node).addEventListener("input", () => drafts.set(row.id, now()));
+    }
+    const button = h("button.btn.btn--sm", { type: "button", text: "Put on the page",
+      onClick: async () => {
+        button.disabled = true;
+        try {
+          const meta = await api.reportNotes(row.id, now());
+          drafts.delete(row.id);
+          if (ctx.alive()) { preview(meta, true); refreshList(); }
+        } catch (error) { toast(plainError(error), "err", 0); button.disabled = false; }
+      } });
+    return {
+      node: h("div.stack", null, h("div.grid.grid--form", null, complaint, odometer),
+        h("div.row", null, button)),
+      unsaved: () => Object.entries(now()).some(([key, text]) => text !== saved[key]),
+    };
+  }
+
+  // From a repair: #/reports?one_page=<report ID>
+  async function openAsked(id) {
+    try {
+      const meta = await api.reportMeta(id);
+      if (ctx.alive()) preview(meta, true);
+    } catch (error) { if (ctx.alive()) mount(previewHolder, errorState(error)); }
   }
 
   async function save(row, kind) {
@@ -271,5 +326,7 @@ export function render(root, ctx) {
 
   refreshList();
   loadSessions();
+  const asked = ctx.params.get("one_page");
+  if (asked) openAsked(asked);
   return {};
 }

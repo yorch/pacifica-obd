@@ -28,7 +28,7 @@ from pacifica_obd import capture, private_files, verdict
 from pacifica_obd import report as report_mod
 from pacifica_obd.adapter import AdapterError
 from pacifica_obd.elm import Elm327Error
-from pacifica_obd.obd_generic import connection_info, read_generic
+from pacifica_obd.obd_generic import connection_info, read_freeze, read_generic
 from pacifica_obd.profiles import normalize_vin
 from pacifica_obd.store import data_dir
 from pacifica_obd.uds import dtc_state, is_counted
@@ -64,6 +64,7 @@ def build_web_dump(ctx, record, *, bus: str = "both", start: int = capture.SCAN_
             conn = ctx.obd()
             info = connection_info(conn)
             engine = read_generic(conn, DEFAULT_LIVE_PIDS)
+            engine["freeze"] = read_freeze(conn)
         except (AdapterError, Elm327Error) as exc:
             failure = exc
             problems.append(f"generic pass: {exc}")
@@ -100,6 +101,7 @@ def build_web_dump(ctx, record, *, bus: str = "both", start: int = capture.SCAN_
     dump = capture.assemble_dump(snapshot=snapshot, generic=engine, adapter=info,
                                  vin=record.vin, aborted="; ".join(problems) or None)
     dump["verdict"] = _verdict(snapshot, engine, start, end)
+    dump["scope"] = {"bus": bus, "start": "%03X" % start, "end": "%03X" % end} if uds else None
     return dump
 
 
@@ -129,14 +131,31 @@ def dump_from_session(store, session_id: int) -> dict:
         raise ApiError("session_not_found", "not_found", f"no session {session_id}")
     dump["session"] = {"id": session_id, **{key: session.get(key) for key in (
         "command", "started_at", "ended_at", "status")}}
-    return mark_demo(dump) if _seeded_by_demo(session) else dump
+    args = _session_args(session)
+    dump["scope"] = _stored_scope(args)
+    return mark_demo(dump) if args.get("demo") is True else dump
 
 
-def _seeded_by_demo(session: dict) -> bool:
+def _session_args(session: dict) -> dict:
     try:
-        return json.loads(session.get("args") or "{}").get("demo") is True
-    except (AttributeError, TypeError, ValueError):
-        return False
+        args = json.loads(session.get("args") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return args if isinstance(args, dict) else {}
+
+
+def _stored_scope(args: dict) -> dict | None:
+    """Which network and addresses a stored scan asked; None if it does not say."""
+    if args.get("bus") not in ("both", "can-c", "can-ihs"):
+        return None
+    module = args.get("module")
+    ends = [args.get(key) if module is None else module for key in ("start", "end")]
+    if None in ends:
+        return None
+    # The command line stores numbers, the web app hex text.
+    start, end = ("%03X" % value if isinstance(value, int) else str(value).upper()
+                  for value in ends)
+    return {"bus": args["bus"], "start": start, "end": end}
 
 
 # --------------------------------------------------------------------------- #
@@ -153,6 +172,9 @@ class StoredReport:
     totals: dict
     aborted: str | None
     dump: dict = field(repr=False, default_factory=dict)
+    #: For the one-page summary only: what the owner typed, and the repair it is about.
+    notes: dict = field(repr=False, default_factory=dict)
+    repair: dict | None = field(repr=False, default=None)
 
     def meta(self) -> dict:
         return {
@@ -163,6 +185,7 @@ class StoredReport:
             "captured_at": self.dump.get("generated_at"),
             "demo": bool(self.dump.get("demo")),
             "past_codes": report_mod.past_codes(self.dump),
+            "notes": self.notes, "repair": (self.repair or {}).get("title"),
         }
 
 
@@ -182,7 +205,8 @@ class ReportRegistry:
         self._order: list[str] = []
         self._limit = limit
 
-    def add(self, dump: dict, formats: list[str], *, source: str) -> StoredReport:
+    def add(self, dump: dict, formats: list[str], *, source: str,
+            repair: dict | None = None) -> StoredReport:
         formats = check_formats(formats)
         rid = uuid.uuid4().hex  # whole: the ID is what protects the document
         # The folder name is not the ID, which must not be readable from a listing.
@@ -194,6 +218,7 @@ class ReportRegistry:
             formats=formats, out_dir=str(out_dir),
             paths={path.suffix.lstrip("."): str(path) for path in paths},
             totals=dump.get("totals", {}), aborted=dump.get("aborted"), dump=dump,
+            repair=repair,
         )
         with self._lock:
             self._reports[rid] = report
@@ -202,6 +227,16 @@ class ReportRegistry:
                 self._reports.pop(stale, None)
             self._order = self._order[-self._limit:]
         return report
+
+    def for_repair(self, repair: dict) -> StoredReport | None:
+        """The report already made of this scan of the repair, brought up to date."""
+        with self._lock:
+            for report in self._reports.values():
+                if report.repair and all(report.repair[key] == repair[key]
+                                         for key in ("id", "session_id")):
+                    report.repair = repair
+                    return report
+        return None
 
     def get(self, report_id: str) -> StoredReport | None:
         with self._lock:
@@ -230,8 +265,12 @@ class ReportRegistry:
 # --------------------------------------------------------------------------- #
 # comparison (structural)
 # --------------------------------------------------------------------------- #
-def codes_by_module(dump: dict) -> dict[tuple, dict[tuple, dict]]:
-    """``{(bus, module): {(code, failure type): record}}`` of what was really read."""
+def codes_by_module(dump: dict, *, partial: bool = False) -> dict[tuple, dict[tuple, dict]]:
+    """``{(bus, module): {(code, failure type): record}}`` of what was really read.
+
+    ``partial`` adds engine lists that one computer did not answer for. They prove that
+    a code is there, but never that one is not.
+    """
     out: dict[tuple, dict[tuple, dict]] = {}
     for module in dump.get("modules") or []:
         if module.get("dtc_status") == "ok":
@@ -241,7 +280,8 @@ def codes_by_module(dump: dict) -> dict[tuple, dict[tuple, dict]]:
                 for dtc in module["dtcs"]}
     codes = (dump.get("generic") or {}).get("dtcs") or {}
     for kind in ("stored", "pending", "permanent"):
-        if codes.get(kind) is not None and (codes.get("read") or {}).get(kind, "ok") == "ok":
+        whole = (codes.get("read") or {}).get(kind, "ok") == "ok"
+        if codes.get(kind) is not None and (whole or partial):
             out[("obd", f"PCM {kind}")] = {
                 (dtc["code"], ""): {**dtc, "state": kind} for dtc in codes[kind]}
     return out
@@ -365,12 +405,12 @@ footer{margin-top:36px;color:var(--mut);font-size:12px;text-align:center}
 """
 
 
-def _e(value) -> str:
+def escape(value) -> str:
     return html.escape("" if value is None else str(value), quote=True)
 
 
 def _status_pill(status: str | None) -> str:
-    text = _e(status or "—")
+    text = escape(status or "—")
     cls = "ok" if status == "ok" else ("bad" if status in ("negative", "wrong_responder") else
                                        "warn" if status in ("no_response", "pending") else "")
     return f'<span class="pill {cls}">{text}</span>'
@@ -385,15 +425,15 @@ _UNREAD_TEXT = {
 
 def _unread(status: str | None, detail: str | None = None) -> str:
     why = detail or _UNREAD_TEXT.get(status or "not_read", status)
-    return f'<p class="empty"><b>Not read:</b> {_e(why)}.</p>'
+    return f'<p class="empty"><b>Not read:</b> {escape(why)}.</p>'
 
 
 def _dtc_table(dtcs: list[dict]) -> str:
     rows = "".join(
-        f'<tr><td class="mono"><b>{_e(dtc.get("code"))}'
-        f'{"-" + _e(dtc["failure_type"]) if dtc.get("failure_type") else ""}</b></td>'
-        f'<td>{_e(dtc.get("description"))}</td><td>{_e(dtc.get("state"))}</td>'
-        f'<td class="mono">{_e(dtc.get("status"))}</td></tr>' for dtc in dtcs)
+        f'<tr><td class="mono"><b>{escape(dtc.get("code"))}'
+        f'{"-" + escape(dtc["failure_type"]) if dtc.get("failure_type") else ""}</b></td>'
+        f'<td>{escape(dtc.get("description"))}</td><td>{escape(dtc.get("state"))}</td>'
+        f'<td class="mono">{escape(dtc.get("status"))}</td></tr>' for dtc in dtcs)
     return ('<table><thead><tr><th>Code</th><th>Description</th><th>State</th>'
             f'<th>Status byte</th></tr></thead><tbody>{rows}</tbody></table>')
 
@@ -424,13 +464,22 @@ def _generic_codes(codes: dict) -> str:
             out.append('<p class="empty">None.</p>')
         else:
             out.append('<table><thead><tr><th>Code</th><th>Description</th></tr></thead><tbody>'
-                       + "".join(f'<tr><td class="mono"><b>{_e(dtc.get("code"))}</b></td>'
-                                 f'<td>{_e(dtc.get("description"))}</td></tr>' for dtc in found)
+                       + "".join(f'<tr><td class="mono"><b>{escape(dtc.get("code"))}</b></td>'
+                                 f'<td>{escape(dtc.get("description"))}</td></tr>' for dtc in found)
                        + "</tbody></table>")
             if status not in (None, "ok"):
                 out.append('<p class="empty"><b>Not complete:</b> another module did not give '
                            "its list, so there may be more codes.</p>")
     return "".join(out)
+
+
+def _freeze_section(freeze: dict | None) -> str:
+    """The values from the moment a fault was set; empty if the car keeps none."""
+    if not (freeze or {}).get("dtc"):
+        return ""
+    rows = "".join(f'<tr><th>{escape(row["name"])}</th><td class="mono">{escape(row["value"])} '
+                   f'{escape(row["unit"])}</td></tr>' for row in freeze.get("params") or [])
+    return f'<h3>Freeze frame of {escape(freeze["dtc"])}</h3><table>{rows}</table>'
 
 
 def render_review_report(dump: dict, *, report_id: str, ai_narrative: str | None = None) -> str:
@@ -441,12 +490,12 @@ def render_review_report(dump: dict, *, report_id: str, ai_narrative: str | None
     modules = dump.get("modules") or []
     totals = dump.get("totals") or {}
     vin = vehicle.get("vin")
-    title_vin = _e(vin) if vin else "VIN not available"
+    title_vin = escape(vin) if vin else "VIN not available"
     past = report_mod.past_codes(dump)
     demo = bool(dump.get("demo"))
 
     cards = "".join(
-        f'<div class="card"><div class="k">{_e(k)}</div><div class="v">{_e(v)}</div></div>'
+        f'<div class="card"><div class="k">{escape(k)}</div><div class="v">{escape(v)}</div></div>'
         for k, v in (("Modules", totals.get("modules", len(modules))),
                      ("Trouble codes", "not read" if totals.get("dtcs") is None
                       else totals["dtcs"]),
@@ -458,18 +507,18 @@ def render_review_report(dump: dict, *, report_id: str, ai_narrative: str | None
     banner = ""
     if dump.get("aborted"):
         banner = (f'<div class="banner"><b>Partial capture.</b> Something could '
-                  f'not be read: {_e(dump["aborted"])}</div>')
+                  f'not be read: {escape(dump["aborted"])}</div>')
     if ai_narrative:
         banner += (f'<div class="banner"><b>AI-generated summary</b> — verify against the '
-                   f'raw rows below.<br>{_e(ai_narrative)}</div>')
+                   f'raw rows below.<br>{escape(ai_narrative)}</div>')
 
     module_blocks = []
     for module in modules:
         ident = module.get("identification") or {}
         ident_rows = "".join(
-            f'<tr><td>{_e(value.get("name") or did)}<br>'
-            f'<span class="sub mono">{_e(did)}</span></td>'
-            f'<td class="mono">{_e(value.get("hex"))}</td><td>{_e(value.get("ascii"))}</td>'
+            f'<tr><td>{escape(value.get("name") or did)}<br>'
+            f'<span class="sub mono">{escape(did)}</span></td>'
+            f'<td class="mono">{escape(value.get("hex"))}</td><td>{escape(value.get("ascii"))}</td>'
             f'<td>{_status_pill(value.get("status"))}</td></tr>'
             for did, value in ident.items()
         )
@@ -477,8 +526,8 @@ def render_review_report(dump: dict, *, report_id: str, ai_narrative: str | None
                        f'<th>Status</th></tr></thead><tbody>{ident_rows}</tbody></table>'
                        if ident_rows else '<p class="empty">No identifiers read.</p>')
         module_blocks.append(
-            f'<details open><summary>{_e(module.get("name") or "Unknown module")} '
-            f'<span class="sub">{_e(module.get("request_id"))} on {_e(module.get("bus"))} '
+            f'<details open><summary>{escape(module.get("name") or "Unknown module")} '
+            f'<span class="sub">{escape(module.get("request_id"))} on {escape(module.get("bus"))} '
             f'· {report_mod.module_label(module)}</span></summary>'
             f'<h3>Trouble codes</h3>{_module_codes(module)}'
             f'<h3>Identification</h3>{ident_table}</details>'
@@ -487,21 +536,21 @@ def render_review_report(dump: dict, *, report_id: str, ai_narrative: str | None
     readiness = generic.get("readiness") or {}
     monitors = readiness.get("monitors") or []
     monitor_rows = "".join(
-        f'<tr><td>{_e(m.get("name"))}</td>'
+        f'<tr><td>{escape(m.get("name"))}</td>'
         f'<td>{_status_pill("ok" if m.get("complete") else "pending")}</td></tr>'
         for m in monitors
     )
     readiness_html = (
-        f'<p>Ignition: <b>{_e(readiness.get("ignition_type"))}</b> · '
+        f'<p>Ignition: <b>{escape(readiness.get("ignition_type"))}</b> · '
         f'Check-engine light: <b>{"ON" if readiness.get("mil") else "off"}</b> · '
-        f'Emissions self-tests: <b>{_e(report_mod.self_tests_text(readiness))}</b></p>'
+        f'Emissions self-tests: <b>{escape(report_mod.self_tests_text(readiness))}</b></p>'
         f'<table><thead><tr><th>Monitor</th><th>Status</th></tr></thead>'
         f'<tbody>{monitor_rows}</tbody></table>'
         if readiness and readiness.get("available", True) else '<p class="empty">Not read.</p>'
     )
     live = generic.get("live") or {}
     live_rows = "".join(
-        f'<tr><th>{_e(k)}</th><td class="mono">{_e(v)}</td></tr>' for k, v in live.items()
+        f'<tr><th>{escape(k)}</th><td class="mono">{escape(v)}</td></tr>' for k, v in live.items()
     )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -512,10 +561,10 @@ def render_review_report(dump: dict, *, report_id: str, ai_narrative: str | None
 <header class="hero">
  <h1>Vehicle diagnostic report</h1>
  <div class="vin">{title_vin}</div>
- <div class="sub">{_e(vehicle.get("year")) or ""} {_e(vehicle.get("make")) or ""}
-  {_e(vehicle.get("model")) or ""} · profile {_e(vehicle.get("profile_id")) or "n/a"}
-  · {"made-up demo data," if demo else "read from the car"} {_e(dump.get("generated_at"))}
-  · report {_e(report_id[:8])}</div>
+ <div class="sub">{escape(vehicle.get("year")) or ""} {escape(vehicle.get("make")) or ""}
+  {escape(vehicle.get("model")) or ""} · profile {escape(vehicle.get("profile_id")) or "n/a"}
+  · {"made-up demo data," if demo else "read from the car"} {escape(dump.get("generated_at"))}
+  · report {escape(report_id[:8])}</div>
  <div class="cards">{cards}</div>
 </header>
 {report_mod.demo_html(dump)}{banner}
@@ -523,7 +572,7 @@ def render_review_report(dump: dict, *, report_id: str, ai_narrative: str | None
 <h2>Generic OBD-II</h2>
 {_generic_codes(generic.get("dtcs") or {})}
 <h3>Emissions self-tests (readiness)</h3>{readiness_html}
-<h3>Live snapshot</h3>
+{_freeze_section(generic.get("freeze"))}<h3>Live snapshot</h3>
 {"<table>" + live_rows + "</table>" if live_rows else '<p class="empty">Not read.</p>'}
 <h2>Modules ({len(modules)})</h2>
 {"".join(module_blocks) if module_blocks else '<p class="empty">No UDS modules responded.</p>'}

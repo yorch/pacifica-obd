@@ -31,7 +31,8 @@ src/pacifica_obd/
   cli.py          argparse subcommands + Rich rendering
   tui.py          interactive Textual UI (run())
   web/            FastAPI app, routes, static JS front end, web/ai/ assistant
-                  (web/repairs.py: before/after comparison; its route holds the only web clear)
+                  (web/repairs.py: before/after comparison; its route holds the only web clear;
+                  web/summary.py: the one-page summary for a mechanic)
   capture.py      whole-vehicle UDS reads shared by every front end
   obd_generic.py  generic OBD-II reads over a python-OBD connection
   obd_link.py     the same reads over an adapter another front end already has open

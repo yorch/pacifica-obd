@@ -191,6 +191,11 @@ def verdict_html(dump: dict) -> str:
             + listed("Could not be checked", "missing"))
 
 
+def words(name: str) -> str:
+    """``FUEL_SYSTEM`` as a person reads it."""
+    return str(name or "").replace("_", " ").lower()
+
+
 def self_tests_text(readiness: dict) -> str:
     """About an emissions inspection only, so it must not read like a drive verdict."""
     done = "all finished" if readiness.get("ready") else "not all finished"

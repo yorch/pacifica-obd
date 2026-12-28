@@ -732,6 +732,9 @@ stays `false` and each DID still wants a hand check in the Raw console.
     token CSS) is used for the "review report" with a summary header, DTC
     table, module table, live snapshot, and (optionally) an **AI narrative**
     (§5.9) with a clear "AI-generated" badge.
+  - **One page for a mechanic** (`web/summary.py`, `?one_page=1`; also from a repair):
+    urgent codes first, codes that do not fit are named below the table, and unread
+    modules are always listed. The owner's notes stay in memory with the report.
   - **Print / Save as PDF** via `window.print()` with `print.css` — no server
     PDF dependency.
   - **Download** the raw `json`/`xml`/`html`, or a **zip** of all formats.
@@ -1046,10 +1049,12 @@ Legend: **R** = read-only, **W** = write/guarded, **S** = streaming.
 | GET | `/api/reports/{id}/html` | inline HTML (used in an iframe) |
 | GET | `/api/reports/{id}/download/{fmt}` | json/xml/html |
 | GET | `/api/reports/{id}/zip` | zip of all formats (stdlib `zipfile`) |
+| POST | `/api/reports/{id}/notes` | the owner's words for the one-page summary |
 | POST | `/api/reports/compare` | two sessions → diff |
 | GET/POST | `/api/repairs` | list repairs / start one (`session_id` adopts a stored scan) |
 | GET | `/api/repairs/{id}` | its steps and the comparison |
 | POST | `/api/repairs/{id}/scan` | `before` or `after` scan |
+| POST | `/api/repairs/{id}/summary` | a report of its newest scan, for the one page |
 | POST | `/api/repairs/{id}/close`, `/reopen` | close or reopen |
 | POST | `/api/writes/clear-codes`, `/confirm` | mode `04`, inside a repair (**W**) |
 

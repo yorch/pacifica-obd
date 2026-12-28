@@ -124,6 +124,13 @@ class ReportFromSessionRequest(BaseModel):
     formats: list[str] = Field(default_factory=lambda: ["json", "html"])
 
 
+class ReportNotesRequest(BaseModel):
+    """What the owner adds to the one-page summary; an empty text takes it off again."""
+
+    complaint: str = Field(default="", max_length=300)
+    odometer: str = Field(default="", max_length=20)
+
+
 class CompareRequest(BaseModel):
     a: int
     b: int

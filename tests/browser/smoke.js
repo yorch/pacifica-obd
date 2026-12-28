@@ -499,6 +499,28 @@ async function reports(page) {
   await page.locator("iframe.report-frame").waitFor({ timeout: 20000 });
   await page.frameLocator("iframe.report-frame").getByText("DEMO.").waitFor();
   check(true, "a new report opens on the screen");
+  await page.getByRole("button", { name: "One page for a mechanic" }).click();
+  await page.getByLabel("What do you notice?").fill("Shakes <b>when</b> cold. ".repeat(12));
+  await page.getByLabel("Odometer").fill("48,200 miles");
+  await page.getByRole("button", { name: "Print or save" }).click();
+  await page.locator(".toast", { hasText: "Put on the page first" }).waitFor();
+  await page.getByRole("button", { name: "Full report" }).click();
+  await page.getByRole("button", { name: "One page for a mechanic" }).click();
+  check(await page.getByLabel("Odometer").inputValue() === "48,200 miles",
+    "typed text survives a look at the full report");
+  await page.getByRole("button", { name: "Put on the page" }).click();
+  await page.frameLocator("iframe.report-frame").getByText("Shakes <b>when</b> cold.").waitFor();
+  // Printing is replaced: a real print dialog cannot be answered here.
+  await page.locator("iframe.report-frame").evaluate((frame) => {
+    frame.contentWindow.print = () => { window.printed = true; };
+  });
+  await page.getByRole("button", { name: "Print or save" }).click();
+  check(await page.evaluate(() => window.printed === true), "text on the page can be printed");
+  const sheet = await page.context().newPage();
+  await sheet.goto(new URL(await page.locator("iframe.report-frame").getAttribute("src"), BASE).href);
+  const pdf = (await sheet.pdf({ format: "Letter" })).toString("latin1");
+  check(pdf.match(/\/Type\s*\/Page\b/g).length === 1, "the summary prints on one page");
+  await sheet.close();
   const pair = await page.getByLabel(/^(Earlier|Later) scan$/).evaluateAll((all) =>
     all.map((node) => node.selectedOptions[0].textContent));
   check(pair.length === 2 && pair.every((text) => !/Engine codes|Choose/.test(text)),

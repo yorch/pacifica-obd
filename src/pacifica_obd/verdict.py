@@ -76,7 +76,7 @@ def safety_system(code, module=None) -> str | None:
                  if any(low <= number <= high for low, high in spans)), None)
 
 
-def _module_name(module) -> str:
+def module_name(module) -> str:
     name = _NAMES.get(module) or (pacifica_data.module_row(module) or {}).get("name")
     return f"{name} ({module})" if name else f"module {module}"
 
@@ -197,7 +197,7 @@ def _assess_modules(dtcs, danger, attention, notes, missing, todo) -> set[str]:
     read: set[str] = set()
     for record in (dtcs or {}).get("modules") or []:
         module = str(record.get("request_id") or "").upper()
-        name = _module_name(module)
+        name = module_name(module)
         status = record.get("status") or "not_read"
         if status != "ok":
             missing.append(f"{name} {_STATUS_TEXT.get(status, 'could not be read')}")
@@ -249,8 +249,8 @@ def _check_coverage(discovery, dtcs, read: set[str], missing, todo) -> None:
         return
     asked = {str(m.get("request_id") or "").upper() for m in dtcs.get("modules") or []}
     for module in sorted(found - asked):
-        missing.append(f"{_module_name(module)} was not read")
-        todo.retry.append(_module_name(module))
+        missing.append(f"{module_name(module)} was not read")
+        todo.retry.append(module_name(module))
     for module, name in REQUIRED.items():
         if module not in found | asked:
             missing.append(f"The {name} ({module}) "

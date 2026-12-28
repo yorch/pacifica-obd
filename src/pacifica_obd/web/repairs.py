@@ -83,11 +83,29 @@ def _items(before: dict, after: dict) -> list[dict]:
     return list(items.values())
 
 
+def current_codes(dump: dict) -> list[dict]:
+    """The codes of one scan, an engine fault once, each with its strongest ``state``."""
+    codes = codes_by_module(dump, partial=True)
+    return [{**{key: item[key] for key in ("bus", "module", "code", "failure_type",
+                                           "description")},
+             "state": _strongest(item["after"].values())} for item in _items({}, codes)]
+
+
 def _untested(item: dict, modules: dict) -> bool:
     """The module lists the code only because its test has not run since the last reset."""
     record = modules.get((item["bus"], item["module"]), {}).get(
         (item["code"], item["failure_type"] or ""))
     return bool(record) and record["state"] == "not_tested"
+
+
+def _missing(item: dict, side: str, modules: dict) -> str | None:
+    """Why a side has no state: ``not_tested``, ``not_read``, or ``not_reported`` (read)."""
+    if item[side]:
+        return None
+    if _untested(item, modules):
+        return "not_tested"
+    other = item["after" if side == "before" else "before"]
+    return "not_reported" if all(source in modules for source in other) else "not_read"
 
 
 def _judge(item: dict, before: dict, after: dict) -> tuple[str, str | None]:
@@ -145,17 +163,21 @@ def assess(before: dict, after: dict, *, readiness: dict | None = None,
     this app cleared codes between the two.
     """
     old, new = codes_by_module(before), codes_by_module(after)
+    # A half-read list can show that a code is there; only a whole one that it is not.
+    seen_old, seen_new = (codes_by_module(dump, partial=True) for dump in (before, after))
     if not set(old) & set(new):
         return {"comparable": False, "tone": "warn", "rows": [], "counts": {},
                 "headline": "These two scans cannot be compared", "not_compared": [],
                 "warnings": ["No module had its trouble codes read in both scans."],
                 "next_steps": ["Turn the ignition on and scan again."], "unfinished": []}
     rows = []
-    for item in _items(old, new):
+    for item in _items(seen_old, seen_new):
         category, note = _judge(item, old, new)
         rows.append({**{key: item[key] for key in (
             "bus", "module", "code", "failure_type", "description")},
             "category": category, "note": note,
+            "before_missing": _missing(item, "before", old),
+            "after_missing": _missing(item, "after", new),
             "before": _strongest(item["before"].values()),
             "after": _strongest(item["after"].values())})
     rows.sort(key=lambda row: (CATEGORIES.index(row["category"]), row["bus"], row["module"],
@@ -165,7 +187,7 @@ def assess(before: dict, after: dict, *, readiness: dict | None = None,
     modules = {(m["bus"], m["request_id"]) for d in (before, after) for m in d["modules"]}
     skipped = sorted(key for key in modules if not (key in old and key in new))
     engine_skipped = any(key[0] == "obd" and not (key in old and key in new)
-                         for key in set(old) | set(new))
+                         for key in set(seen_old) | set(seen_new))
 
     warnings = []
     if same_car is None:
@@ -206,4 +228,4 @@ def _next_steps(counts, unfinished, skipped, untested, cleared) -> list[str]:
     return steps
 
 
-__all__ = ["assess", "CATEGORIES"]
+__all__ = ["assess", "current_codes", "CATEGORIES"]
