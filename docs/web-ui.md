@@ -581,10 +581,15 @@ button that cancels the current job. This mirrors the TUI's status line and
 
 **Built — with one honest gap.** The screen (`#/battery`,
 `routes/battery.py`, `views/battery.js`) is the 14th view: the per-cell bar chart
-with the mean line, min/max markers and a colour band for cells >50 mV from the
+with the mean line, the lowest and highest cell coloured and named, and a colour band for cells >50 mV from the
 mean; the max−min **imbalance** as the hero number with a plain-English verdict;
 pack voltage / SoC / temperature stat cards; a preset editor with an
 "unverified" warning and a record-to-database toggle.
+
+On a phone (below 768 px) the read button is fixed at the bottom, the address set-up is
+folded away, the page moves to the verdict after a read, and the chart is drawn for the
+real width: up to 32 cells per row on one common scale. Values stay on screen, dimmed, while
+the next read runs or if it fails.
 
 The gap is the DID map. The operator's AlfaOBD analysis copy
 (`~/temp/alfa-obd/analysis/alfaobd.db.joined`) enumerates the BPCM/HCP pack

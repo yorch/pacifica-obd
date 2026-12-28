@@ -5,12 +5,15 @@
 // Which identifiers (DIDs) hold those values is not published, so the map ships
 // unverified and the screen says so. The user can search for them and confirm one by
 // hand in the Raw console.
+//
+// It is used standing next to the car, so on a phone the answer comes first, the read
+// button stays under the thumb and the set-up is folded away.
 
 import { h, clear, mount, on } from "../dom.js";
 import { api } from "../api.js";
 import {
   card, kpi, emptyState, errorState, toast, banner, field, select, checkbox, loadingState,
-  verdict, tonePill, dataTable, progressBar, readPill,
+  announce, verdict, tonePill, dataTable, progressBar, readPill,
 } from "../components.js";
 import { escapeControls, numberText, readText, timeOf } from "../format.js";
 import { createTask, scanFraction } from "../jobs.js";
@@ -23,18 +26,25 @@ export function render(root, ctx) {
     sweep: null,
                   record: ["1", "true"].includes(ctx.params.get("record")) };
 
+  root.classList.add("battery");
+  const recordBox = checkbox({ id: "batt-record", label: "Save each reading to the database",
+    checked: state.record, flush: true });
+  on(recordBox.querySelector("input"), "change",
+    (event) => { state.record = event.target.checked; });
+
   const head = h("div.view__head", null,
     h("div", null, h("h1", { text: "Hybrid battery" }),
       h("div.sub", { text: "The high-voltage battery of a plug-in hybrid: how even its cells are, "
         + "its charge and its temperature. Gas models do not have one." })),
-    h("div.row", null,
+    h("div.row.battery__bar", null, recordBox,
       h("button.btn.btn--primary", { type: "button", text: "Read the battery",
         onClick: () => read() })));
 
   const noticeHolder = h("div");
-  const heroHolder = h("div");
+  const heroHolder = h("div.battery__hero");
   const chartHolder = h("div");
   const controlsHolder = h("div");
+  const errorHolder = h("div.battery__error", { role: "alert" });
   const sweepHolder = h("div");
   const sweepResults = h("div.stack");
   const sweepProgress = progressBar();
@@ -49,13 +59,26 @@ export function render(root, ctx) {
     },
   });
 
-  mount(root, head, heroHolder, chartHolder, noticeHolder, controlsHolder, sweepHolder);
+  const setup = h("details.module.battery__setup", { open: !isPhone() },
+    h("summary", null, h("span", { text: "Set up: where each value is read" })),
+    h("div.stack.battery__setup-body", null, controlsHolder, sweepHolder));
+
+  mount(root, head, errorHolder, heroHolder, chartHolder, noticeHolder, setup);
 
   const readButton = head.querySelector(".btn--primary");
+  // The chart is drawn for the width it has, so turning the phone draws it again.
+  let chart = null;
+  const resized = new ResizeObserver(() => chart?.fit());
+  resized.observe(chartHolder);
+  // The top bar has one to three rows; what is scrolled to must land below it.
+  const topbar = document.querySelector(".topbar");
+  const barSized = new ResizeObserver(() => root.style.setProperty(
+    "--bar-height", `${topbar.offsetHeight}px`));
+  if (topbar) barSized.observe(topbar);
 
   load();
 
-  return {};
+  return { dispose() { resized.disconnect(); barSized.disconnect(); } };
 
   /* -------------------------------------------------------------- schema */
 
@@ -69,10 +92,23 @@ export function render(root, ctx) {
       renderControls();
       renderSweep();
       renderEmpty();
+      if (!hasAddress()) setup.open = true;
     } catch (error) {
       mount(heroHolder, card({ title: "Could not load this screen",
         body: errorState(error, { onRetry: load }) }));
     }
+  }
+
+  function hasAddress() {
+    const preset = state.preset || {};
+    return ["cells_did", "pack_voltage_did", "soc_did", "temp_did", "current_did"]
+      .some((key) => preset[key]);
+  }
+
+  function openSetup() {
+    setup.open = true;
+    setup.scrollIntoView({ block: "start" });
+    document.getElementById("batt-cells-did")?.focus({ preventScroll: true });
   }
 
   function renderNotice() {
@@ -140,11 +176,6 @@ export function render(root, ctx) {
       value: preset.soc_module || schema.module?.hcp || "7E2" });
     const timeoutField = field({ id: "batt-timeout", label: "Timeout (ms)", mono: true,
       type: "number", value: "100" });
-    const recordBox = checkbox({ id: "batt-record", label: "Save each reading to the database",
-      checked: state.record });
-    on(recordBox.querySelector("input"), "change",
-      (event) => { state.record = event.target.checked; });
-
     const saveButton = h("button.btn", { type: "button", text: "Save these addresses",
       onClick: () => savePreset() });
 
@@ -156,8 +187,7 @@ export function render(root, ctx) {
         h("div.grid.grid--form", null, packDid, packScale, socDid, socScale, tempDid, tempScale,
           currentDid, currentScale),
         currentSigned,
-        h("div.grid.grid--form", null, moduleField, socModuleField, timeoutField),
-        recordBox),
+        h("div.grid.grid--form", null, moduleField, socModuleField, timeoutField)),
     }));
   }
 
@@ -413,22 +443,39 @@ export function render(root, ctx) {
     if (state.busy) { return; }
     state.busy = true;
     readButton.disabled = true;
-    state.readAt = new Date().toISOString();
+    readButton.textContent = "Reading…";
+    clear(errorHolder);
     const body = { preset: currentPreset(), store: state.record,
       timeout_ms: Number(document.getElementById("batt-timeout")?.value || 100) };
-    mount(heroHolder, card({ title: "Reading the battery…",
-      body: loadingState("Asking the battery computer…") }));
-    clear(chartHolder);
+    // The last values stay in view, dimmed, so two readings can be compared.
+    const before = state.snapshot;
+    if (before) {
+      for (const holder of [heroHolder, chartHolder]) holder.classList.add("battery--old");
+    } else {
+      mount(heroHolder, card({ title: "Reading the battery…",
+        body: loadingState("Asking the battery computer…") }));
+    }
     try {
-      state.snapshot = await api.batteryRead(body);
+      const snapshot = await api.batteryRead(body);
       if (!ctx.alive()) return;
+      state.snapshot = snapshot;
+      state.readAt = new Date().toISOString();
+      for (const holder of [heroHolder, chartHolder]) holder.classList.remove("battery--old");
       renderSnapshot();
+      if (isPhone()) heroHolder.scrollIntoView({ block: "start" });
+      announce(`Battery read. ${snapshot.verdict?.text || ""}`);
     } catch (error) {
-      if (ctx.alive()) mount(heroHolder, card({ title: "The battery could not be read",
-        body: errorState(error, { onRetry: read }) }));
+      if (!ctx.alive()) return;
+      if (!before) clear(heroHolder);
+      mount(errorHolder, card({ title: "The battery could not be read",
+        body: h("div.stack", null, errorState(error, { onRetry: read }),
+          before ? h("p.sub", { text: `The values below are the earlier ones, from ${
+            timeOf(state.readAt)}.` }) : null) }));
+      errorHolder.scrollIntoView({ block: isPhone() ? "start" : "nearest" });
     } finally {
       state.busy = false;
       readButton.disabled = false;
+      readButton.textContent = "Read the battery";
     }
   }
 
@@ -452,11 +499,12 @@ export function render(root, ctx) {
     const cells = snapshot.cells || {};
     return verdict({
       kind,
-      eyebrow: "Difference between strongest and weakest cell",
+      eyebrow: `Read at ${timeOf(state.readAt)} · difference between strongest and weakest cell`,
       word: imbalance === null || imbalance === undefined ? "Not known"
         : `${numberText(imbalance)} mV`,
-      meta: cells.values_mv?.length ? `across ${cells.values_mv.length} cells (max − min)` : null,
-      body: h("p", { text: pack.text }),
+      meta: cells.values_mv?.length > 1 ? `across ${cells.values_mv.length} cells (max − min)${
+        imbalance ? ` · weakest is cell ${cells.min_index}` : ""}` : null,
+      body: h("div", null, h("p", { text: pack.text }), tonePill("not verified", "untested")),
       aside: pack.note || "Compare it only with the car at rest.",
     });
   }
@@ -469,14 +517,17 @@ export function render(root, ctx) {
     const foot = (item) => {
       const source = item.source === "cells_sum" ? "sum of the cells" : item.did ? `DID ${item.did}`
         : "no address set";
-      return h("span.sub", { text: item.did && item.status && item.status !== "ok"
-        ? `${readText(item.status)} · ${source}` : source });
+      const failed = item.did && item.status && item.status !== "ok";
+      return h("span.sub", {
+        // A phone leaves out a plain address, but never that a value was worked out.
+        class: failed || !item.did || item.source === "cells_sum" ? null : "battery__source",
+        text: failed ? `${readText(item.status)} · ${source}` : source });
     };
     return h("div.grid.grid--kpi", null,
-      kpi({ label: "Pack voltage", value: pack.value, unit: pack.value === null ? "" : "V",
-        foot: foot(pack) }),
       kpi({ label: "Charge", value: soc.value, unit: soc.value === null ? "" : "%",
         foot: foot(soc) }),
+      kpi({ label: "Pack voltage", value: pack.value, unit: pack.value === null ? "" : "V",
+        foot: foot(pack) }),
       kpi({ label: "Coldest cell", value: temps.min_c, unit: temps.min_c === null ? "" : "°C",
         foot: foot(temps) }),
       kpi({ label: "Warmest cell", value: temps.max_c, unit: temps.max_c === null ? "" : "°C",
@@ -501,23 +552,26 @@ export function render(root, ctx) {
         : null);
 
     clear(chartHolder);
+    chart = null;
     if (!cells.values_mv?.length) {
       chartHolder.appendChild(card({
         title: "No cell voltages",
         body: h("div", null,
           banner(cellMissReason(cells), "warn"),
-          h("p.sub", { text: "Enter the address of the cell voltages below, or search for it." })),
+          h("p.sub", { text: "Enter the address of the cell voltages below, or search for it." }),
+          h("button.btn", { type: "button", text: "Set it up", onClick: openSetup })),
       }));
       return;
     }
+    chart = cellChart(cells, () => chartHolder.clientWidth);
     chartHolder.appendChild(card({
       title: "Voltage of each cell (mV)",
-      meta: `${state.readAt ? `read ${timeOf(state.readAt)} · ` : ""}${cells.values_mv.length} `
-        + `cells · average ${numberText(cells.mean_mv)} mV · lowest `
-        + `${numberText(cells.min_mv, 0)} (cell ${cells.min_index}) · highest `
-        + `${numberText(cells.max_mv, 0)} (cell ${cells.max_index})`,
-      body: h("div", null, cellChart(cells)),
+      meta: `average ${numberText(cells.mean_mv)} · lowest ${numberText(cells.min_mv, 0)} `
+        + `(cell ${cells.min_index}) · highest ${numberText(cells.max_mv, 0)} `
+        + `(cell ${cells.max_index})`,
+      body: chart.node,
     }));
+    chart.fit();
   }
 
   function cellMissReason(cells) {
@@ -529,96 +583,132 @@ export function render(root, ctx) {
   }
 }
 
+const isPhone = () => window.matchMedia("(max-width: 767px), (max-height: 500px)").matches;
+
 /* ---------------------------------------------------------------- chart */
 
-// A per-cell bar chart in SVG (no chart dependency needed — uPlot is a
-// time-series engine). One bar per cell in pack order so a weak cell can be
-// located by position; the pack mean is a dashed line; the min and max are
-// marked; and any cell more than `away_mv` from the mean is tinted.
-function cellChart(cells) {
-  const values = cells.values_mv || [];
+const ROW_CELLS = 32;         // on a narrow screen: wide enough to tap, few enough rows
+const NARROW = 600;
+
+// A bar per cell in pack order, so a weak cell can be located by position; the average is
+// a dashed line, the lowest and highest are marked and any cell more than `away_mv` from
+// the average is tinted. On a phone the pack is split into rows with one common scale.
+// Tapping a bar says its value; the list below has them all for the keyboard and a
+// screen reader. `fit()` draws it for the present width.
+function cellChart(cells, cardWidth) {
+  const values = cells.values_mv;
   const index = cells.index || values.map((_, i) => i + 1);
-  const n = values.length;
-  const height = 240;
-  const padL = 44, padR = 16, padT = 18, padB = 30;
-  // As wide as the card, so the labels are drawn at their real size.
-  const width = Math.max(window.innerWidth < 760 ? 380 : 1080, padL + padR + n * 13);
-  const plotW = width - padL - padR;
-  const plotH = height - padT - padB;
-  const mean = cells.mean_mv;
-  const lo = cells.min_mv, hi = cells.max_mv;
-  const span = (hi - lo) || 1;
-  const yLo = lo - span * 0.25;
-  const yHi = hi + span * 0.25;
-  const yAt = (value) => padT + plotH * (1 - (value - yLo) / (yHi - yLo));
-  const xAt = (i) => padL + plotW * ((i + 0.5) / n);
-  const barW = Math.max(3, (plotW / n) * 0.72);
+  const rows = h("div.batt-rows");
+  const readout = h("p.batt-readout", { "aria-live": "polite" });
+  let drawn = 0;
+  let chosen = Math.max(0, index.indexOf(cells.min_index));
 
-  const children = [];
-  // Three horizontal gridlines with mV labels.
-  for (let step = 0; step <= 3; step += 1) {
-    const value = yLo + (yHi - yLo) * (step / 3);
-    const y = yAt(value);
-    children.push(h("line", { class: "batt-grid", x1: padL, y1: y, x2: width - padR, y2: y }));
-    children.push(h("text", { class: "batt-axis", x: padL - 6, y: y + 3, "text-anchor": "end",
-      text: numberText(value, 0) }));
+  const describe = (i) => {
+    const off = Math.round(values[i] - cells.mean_mv);
+    return `Cell ${index[i]}: ${numberText(values[i], 0)} mV, `
+      + (off ? `${Math.abs(off)} ${off < 0 ? "below" : "above"} the average` : "the average");
+  };
+
+  function choose(i) {
+    chosen = i;
+    readout.textContent = describe(i);
+    for (const bar of rows.querySelectorAll(".batt-bar")) {
+      bar.classList.toggle("batt-bar--chosen", Number(bar.dataset.cell) === i);
+    }
   }
-  // Bars. A tiny column is drawn as a rounded path so a value exactly on the
-  // baseline is still visible.
-  values.forEach((value, i) => {
-    const x = xAt(i) - barW / 2;
-    const y = yAt(Math.min(value, yHi));
-    const barH = Math.max(2, (yAt(yLo) - y));
-    const away = Math.abs(value - mean) > cells.away_mv;
-    let cls = "batt-bar";
-    if (away) cls += " batt-bar--away";
-    if (index[i] === cells.min_index) cls += " batt-bar--min";
-    if (index[i] === cells.max_index) cls += " batt-bar--max";
-    children.push(h("path", {
-      class: cls,
-      d: `M ${x.toFixed(1)} ${(y + barH).toFixed(1)} h ${barW.toFixed(1)} v ${(-barH).toFixed(1)} `
-        + `h ${(-barW).toFixed(1)} z`,
-    }));
-  });
-  // The mean line, drawn last so it sits above the bars.
-  if (mean !== null && mean !== undefined) {
-    const y = yAt(mean);
-    children.push(h("line", { class: "batt-mean", x1: padL, y1: y, x2: width - padR, y2: y }));
-    children.push(h("text", { class: "batt-mean-label", x: padL + 2, y: padT - 5,
-      "text-anchor": "start", text: `average ${numberText(mean)}` }));
+
+  function fit() {
+    const width = Math.max(240, Math.floor(rows.clientWidth || cardWidth() - 40));
+    if (Math.abs(width - drawn) < 2) return;
+    drawn = width;
+    const count = width < NARROW ? Math.ceil(values.length / ROW_CELLS) : 1;
+    const perRow = Math.ceil(values.length / count);
+    const height = count > 1 ? 150 : 230;
+    mount(rows, ...Array.from({ length: count }, (_, row) => cellRow(cells, index, {
+      from: row * perRow, slots: perRow, width, height, choose })));
+    choose(chosen);
   }
-  // Min / max markers (the numbers are in the card caption, so a label can
-  // never sit on the bar it describes).
-  for (const [key, value] of [["min", cells.min_mv], ["max", cells.max_mv]]) {
-    const i = key === "min" ? index.indexOf(cells.min_index) : index.indexOf(cells.max_index);
-    if (i < 0) continue;
-    children.push(h("circle", { class: `batt-mark batt-mark--${key}`, cx: xAt(i), cy: yAt(value),
-      r: 3.4 }));
-  }
-  // Cell-index axis: a label every few cells so the axis never turns to soup.
-  const every = Math.max(1, Math.ceil(n / 12));
-  values.forEach((_, i) => {
-    if ((i + 1) % every && i !== n - 1) return;
-    children.push(h("text", { class: "batt-axis", x: xAt(i), y: height - 10,
-      "text-anchor": "middle",
-      text: String(index[i]) }));
+
+  const table = dataTable({
+    columns: [
+      { label: "Cell", render: (row) => String(row.cell) },
+      { label: "Voltage", render: (row) => `${numberText(row.value, 0)} mV` },
+      { label: "From the average", render: (row) => {
+        const off = Math.round(row.value - cells.mean_mv);
+        return `${off > 0 ? "+" : off < 0 ? "−" : ""}${Math.abs(off)} mV`;
+      } },
+    ],
+    rows: values.map((value, i) => ({ cell: index[i], value }))
+      .sort((a, b) => a.value - b.value),
   });
 
-  const svg = h("svg", { class: "batt-chart", viewBox: `0 0 ${width} ${height}`,
-    preserveAspectRatio: "xMidYMid meet", role: "img",
-    "aria-label": `Per-cell voltages: ${n} cells, mean ${numberText(mean)} mV, min `
-      + `${numberText(lo)} mV, max ${numberText(hi)} mV.` },
-    ...children);
-
-  return h("div", null,
-    svg,
+  const node = h("div", null, readout, rows,
     h("div.batt-legend", null,
-      h("span.batt-legend__item", null, h("span.batt-swatch"), h("span", { text: "cell" })),
       h("span.batt-legend__item", null, h("span.batt-swatch.batt-swatch--away"),
         h("span", { text: `more than ${cells.away_mv} mV from the average` })),
       h("span.batt-legend__item", null, h("span.batt-swatch.batt-swatch--min"),
         h("span", { text: "lowest" })),
       h("span.batt-legend__item", null, h("span.batt-swatch.batt-swatch--max"),
         h("span", { text: "highest" })),
-      h("span.sub", { text: "in pack order, so a weak cell can be located" })));
+      h("span.sub", { text: "In pack order. Choose a bar to see its value." })),
+    h("details.module", null,
+      h("summary", null, h("span", { text: "All cells as a list, weakest first" })), table));
+  return { node, fit };
+}
+
+function cellRow(cells, index, { from, slots, width, height, choose }) {
+  const values = cells.values_mv.slice(from, from + slots);
+  const padL = 40, padR = 8, padT = 18, padB = 22;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+  const slotW = plotW / slots;
+  const barW = Math.max(2, slotW * 0.74);
+  const span = (cells.max_mv - cells.min_mv) || 1;
+  const yLo = cells.min_mv - span * 0.25;
+  const yHi = cells.max_mv + span * 0.25;
+  const yAt = (value) => padT + plotH * (1 - (value - yLo) / (yHi - yLo));
+  const xAt = (i) => padL + slotW * (i + 0.5);
+  const children = [];
+
+  const lines = height > 200 ? 3 : 2;
+  for (let step = 0; step <= lines; step += 1) {
+    const value = yLo + (yHi - yLo) * (step / lines);
+    const y = yAt(value);
+    children.push(h("line", { class: "batt-grid", x1: padL, y1: y, x2: width - padR, y2: y }));
+    children.push(h("text", { class: "batt-axis", x: padL - 6, y: y + 3, "text-anchor": "end",
+      text: numberText(value, 0) }));
+  }
+  values.forEach((value, i) => {
+    const cell = index[from + i];
+    const y = yAt(value);
+    let cls = "batt-bar";
+    if (Math.abs(value - cells.mean_mv) > cells.away_mv) cls += " batt-bar--away";
+    if (cell === cells.min_index) cls += " batt-bar--min";
+    if (cell === cells.max_index) cls += " batt-bar--max";
+    children.push(h("rect", { class: cls, "data-cell": from + i, x: (xAt(i) - barW / 2).toFixed(1),
+      y: y.toFixed(1), width: barW.toFixed(1), height: Math.max(2, yAt(yLo) - y).toFixed(1) }));
+  });
+  const mean = yAt(cells.mean_mv);
+  children.push(h("line", { class: "batt-mean", x1: padL, y1: mean, x2: width - padR, y2: mean }));
+  children.push(h("text", { class: "batt-mean-label", x: padL + 2, y: padT - 6,
+    text: `cells ${index[from]}–${index[from + values.length - 1]} · pack average ${
+      numberText(cells.mean_mv)}` }));
+  // A label every few cells, and never two that touch.
+  const every = Math.max(1, Math.ceil(34 / slotW));
+  values.forEach((_, i) => {
+    if (i % every) return;
+    children.push(h("text", { class: "batt-axis", x: xAt(i), y: height - 6,
+      "text-anchor": "middle", text: String(index[from + i]) }));
+  });
+
+  const svg = h("svg", { class: "batt-chart", viewBox: `0 0 ${width} ${height}`, role: "img",
+    "aria-label": `Voltages of cells ${index[from]} to ${index[from + values.length - 1]}. `
+      + "The list below has every value." }, ...children);
+  // The whole column answers, not only the bar: a finger is wider than one.
+  on(svg, "click", (event) => {
+    const box = svg.getBoundingClientRect();
+    const x = (event.clientX - box.left) * (width / box.width) - padL;
+    choose(from + Math.min(values.length - 1, Math.max(0, Math.floor(x / slotW))));
+  });
+  return svg;
 }

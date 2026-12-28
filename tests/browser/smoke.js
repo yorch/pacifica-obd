@@ -123,6 +123,75 @@ async function dashboard(page) {
   check(verdict.trim().length > 0, `the pre-trip check gives a verdict: ${verdict.split("\n")[0]}`);
 }
 
+// Standing at the car with a phone: the answer, the button and the chart all have to fit.
+async function phoneBattery(browser) {
+  const page = await newPage(browser, { viewport: { width: 360, height: 740 }, isMobile: true,
+    hasTouch: true });
+  let fail = false;
+  await page.route("**/api/battery/read", async (route) => {
+    if (fail) return route.fulfill({ status: 503, contentType: "application/json",
+      body: JSON.stringify({ error: { kind: "adapter", message: "The adapter is gone." } }) });
+    const body = await (await route.fetch()).json();
+    const values = Array.from({ length: 96 }, (_, i) => (i === 70 ? 3740 : 3800));
+    Object.assign(body.pack_voltage, { source: "cells_sum" });
+    Object.assign(body.cells, { values_mv: values, index: values.map((_, i) => i + 1),
+      min_mv: 3740, max_mv: 3800, mean_mv: 3799.4, min_index: 71, max_index: 1 });
+    return route.fulfill({ json: body });
+  });
+  await page.open("/battery");
+  const button = page.getByRole("button", { name: "Read the battery" });
+  const box = await button.boundingBox();
+  check(box.height >= 44 && box.y + box.height <= 740 && box.y > 600,
+    "phone: the read button is big and under the thumb");
+  check(!(await page.locator("#batt-cells-did").isVisible()), "phone: the set-up is folded away");
+  await button.tap();
+  await page.locator(".batt-chart").first().waitFor();
+  await page.waitForTimeout(200);
+  const answer = await page.locator(".verdict__word").boundingBox();
+  const top = await page.locator(".topbar").boundingBox();
+  check(answer.y >= top.y + top.height && answer.y < 400, "phone: the answer is in view after a read");
+  check(await page.locator(".batt-chart").count() === 3, "phone: 96 cells are split into three rows");
+  check(/^Cell 71: 3740 mV/.test(await page.locator(".batt-readout").innerText()),
+    "phone: the weakest cell is named first");
+  check(await page.getByText("sum of the cells").isVisible(),
+    "phone: a pack voltage that was worked out says so");
+  const row = page.locator(".batt-chart").nth(1);
+  await row.scrollIntoViewIfNeeded();
+  await row.tap({ position: { x: 44, y: 60 } });
+  check(/^Cell 33: 3800 mV/.test(await page.locator(".batt-readout").innerText()),
+    "phone: a tap says what a cell is");
+
+  fail = true;
+  await button.tap();
+  await page.getByText("The values below are the earlier ones").waitFor();
+  const belowBar = (selector) => page.evaluate((name) =>
+    document.querySelector(name).getBoundingClientRect().top
+      >= document.querySelector(".topbar").getBoundingClientRect().bottom, selector);
+  check(await belowBar(".battery__error h2"), "phone: the error is not under the top bar");
+  check(await page.locator(".battery--old .verdict__word").count() === 1,
+    "phone: a failed read keeps the earlier values, marked as old");
+  fail = false;
+  await button.tap();
+  await page.locator(".battery--old").first().waitFor({ state: "detached" });
+  check(await page.getByText("The values below are the earlier ones").count() === 0,
+    "phone: a good read clears the error");
+
+  await page.setViewportSize({ width: 844, height: 390 });
+  await page.waitForFunction(() => document.querySelectorAll(".batt-chart").length === 1);
+  check(true, "phone: turning it draws the chart again");
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.waitForFunction(() => document.querySelectorAll(".batt-chart").length === 3);
+  check(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+    "phone: a 320 px screen does not scroll sideways");
+  await button.tap();
+  await page.locator(".battery--old").first().waitFor({ state: "detached" });
+  await page.waitForTimeout(200);
+  check(await belowBar(".verdict .eyebrow"), "phone: at 320 px the time of the read is in view");
+  const errors = page.problems.filter((text) => !/503/.test(text));
+  check(!errors.length, `phone: no console errors ${errors.join("; ")}`);
+  await page.context().close();
+}
+
 async function modules(browser) {
   const page = await newPage(browser);    // the Dashboard's check would fill this list
   await page.open("/modules");
@@ -579,6 +648,7 @@ async function focus(browser) {
       stoppedWithoutVin, unplugged]) {
       await step(run.name, () => run(browser));
     }
+    await step("phone battery", () => phoneBattery(browser));
     await step("phone stop", () => phoneStop(browser));
     await step("focus", () => focus(browser));
     await Promise.all([[1440, false], [1440, true], [390, false], [390, true]].map(([width, dark]) =>
