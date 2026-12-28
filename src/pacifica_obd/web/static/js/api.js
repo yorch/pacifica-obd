@@ -147,7 +147,9 @@ export const api = {
   reports: () => get("/api/reports"),
   reportDump: (body) => post("/api/reports/dump", body),
   reportFromSession: (body) => post("/api/reports/from-session", body),
-  reportMeta: (id) => get(`/api/reports/${id}`),
+  reportMeta: (id) => get(`/api/reports/${encodeURIComponent(id)}`),
+  reportNotes: (id, body) => post(`/api/reports/${id}/notes`, body),
+  repairSummary: (id) => post(`/api/repairs/${id}/summary`, {}),
   reportCompare: (a, b) => post("/api/reports/compare", { a, b }),
 
   repairs: () => get("/api/repairs"),

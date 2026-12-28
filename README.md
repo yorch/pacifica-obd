@@ -116,6 +116,13 @@ diagnostic session. This is **experimental and has not been verified on a
 vehicle**. A wrong key or value can lock or damage a module, and this tool cannot
 undo a write.
 
+### One page for a mechanic
+
+**Reports** and each repair in the web UI can make a one-page summary to print: the VIN,
+the codes with the most urgent first, the freeze frame, the self-tests, what a repair
+changed, and what could not be read. You can add what you notice and the odometer reading.
+It is about the scan it was made from, and it contains the VIN.
+
 ### Before and after a repair
 
 The web UI's **Repairs** screen scans the car before you start, keeps the repair open

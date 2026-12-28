@@ -29,6 +29,7 @@ from pacifica_obd.elm import Elm327Error
 from pacifica_obd.profiles import normalize_vin
 from pacifica_obd.web import audit, deps, errors, repairs, service
 from pacifica_obd.web import reports as reports_mod
+from pacifica_obd.web import summary as one_page
 from pacifica_obd.web.confirm import ConfirmError
 from pacifica_obd.web.routes.uds import car_vin
 from pacifica_obd.web.schemas import (
@@ -124,6 +125,12 @@ def _stage(store, repair: dict) -> str:
     return "checked"
 
 
+def _read_at(store, step: dict) -> str:
+    """When the car was read; an earlier scan was added to the repair later than that."""
+    session = store.session(step["session_id"]) if step["session_id"] else None
+    return (session or {}).get("started_at") or step["ts"]
+
+
 def _view(store, repair: dict) -> dict:
     """The repair as the screen shows it, with the comparison if there is one."""
     before, after = _last(repair, "before"), _last(repair, "after")
@@ -138,7 +145,8 @@ def _view(store, repair: dict) -> dict:
                         for step in _cleared_since(steps, before["session_id"])),
             same_car=_same_car(_vins(before), _vins(after)))
         result["outdated"] = bool(outdated)
-    return {**repair, "stage": _stage(store, repair), "result": result,
+    shown = [{**step, "read_at": _read_at(store, step)} for step in repair["steps"]]
+    return {**repair, "steps": shown, "stage": _stage(store, repair), "result": result,
             "may_clear_again": not _unchecked_clear(steps)}
 
 
@@ -228,6 +236,53 @@ async def close_repair(request: Request, repair_id: int):
     return await _shown(request, repair_id)
 
 
+@router.post("/repairs/{repair_id}/summary", summary="A report of the newest scan, for one page")
+async def summary(request: Request, repair_id: int):
+    store = _store(request)
+    demo = deps.get_settings(request).demo
+    registry = request.app.state.reports
+
+    def make():
+        repair = _find(store, repair_id)
+        first, after = _last(repair, "before"), _last(repair, "after")
+        if first is None:
+            raise _refused("Scan the car first.", "no_before")
+        latest = after or first
+        dump = reports_mod.dump_from_session(store, latest["session_id"])
+        # A stored session has no self-tests or freeze frame; the repair kept them.
+        dump["generic"] = {**dump["generic"], "readiness": latest["detail"].get("readiness"),
+                           "freeze": latest["detail"].get("freeze")}
+        if demo and not dump.get("demo"):
+            dump = reports_mod.mark_demo(dump)
+        about = _for_summary(store, repair, first, after)
+        # The same page again, so what the owner typed on it stays.
+        report = registry.for_repair(about) or registry.add(
+            dump, ["html", "json"], source="session", repair=about)
+        return report.meta()
+
+    return await asyncio.to_thread(make)
+
+
+def _for_summary(store, repair: dict, first: dict, after: dict | None) -> dict:
+    """What the page says about the repair. Clears are told, because they erase evidence."""
+    steps, notes = _car_steps(store, repair), []
+    latest = after or first
+    for step in _cleared_since(steps, first["session_id"]):
+        sure = step["detail"].get("status") == "ok"
+        text = (f"Engine codes {'were' if sure else 'may have been'} cleared on "
+                f"{one_page.when(step['ts'])}")
+        notes.append(text + (", after the scan on this page." if step["session_id"]
+                             > latest["session_id"] else "."))
+    # The newest scan often has none, because clearing erased it: then the older one counts.
+    kept = next((step for step in (latest, first)
+                 if (step["detail"].get("freeze") or {}).get("dtc")), None)
+    return {"id": repair["id"], "session_id": latest["session_id"], "title": repair["title"],
+            "result": _view(store, repair)["result"], "notes": notes,
+            "before_at": _read_at(store, first), "after_at": after and _read_at(store, after),
+            "freeze": kept and kept["detail"]["freeze"],
+            "freeze_from": " (from the first scan)" if kept is first and after else ""}
+
+
 @router.post("/repairs/{repair_id}/reopen", summary="Open a closed repair again")
 async def reopen_repair(request: Request, repair_id: int):
     store = _store(request)
@@ -267,13 +322,12 @@ async def scan(request: Request, repair_id: int, body: RepairScanRequest):
         known = _vins(before)
         with ctx.session("repair-scan", {**scope, "repair_id": repair_id,
                                          "kind": body.kind}) as record:
-            early = freeze = None
+            early = None
             try:
                 conn = ctx.obd()
                 early = obd_generic.read_vin(conn)
                 if _same_car(known, {early} if early else set()) is False:
                     raise _other_car(known, {early})  # before a scan of minutes
-                freeze = obd_generic.read_freeze(conn)
             except (AdapterError, Elm327Error):
                 pass  # the scan below reads what it can and says what it could not
             dump = reports_mod.build_web_dump(
@@ -291,7 +345,7 @@ async def scan(request: Request, repair_id: int, body: RepairScanRequest):
             _may_scan(_find(store, repair_id), body.kind)  # it may have been closed meanwhile
             readiness = dump["generic"].get("readiness")
             step = store.add_repair_step(repair_id, body.kind, record.id, {
-                "scope": scope, "vins": vins, "freeze": freeze,
+                "scope": scope, "vins": vins, "freeze": dump["generic"].get("freeze"),
                 "readiness": readiness if (readiness or {}).get("available") else None,
                 "engine_read": _engine_read(dump),
                 "whole": all(scope[key] == WHOLE_CAR[key] for key in ("bus", "start", "end")),

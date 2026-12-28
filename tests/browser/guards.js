@@ -146,6 +146,10 @@ async function repair(browser) {
   check(/still there/.test(text) && /Self-tests not finished/i.test(text) && !/fixed/i.test(text),
     "the result names what is left and does not say fixed");
   if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/repair.png`, fullPage: true });
+  await page.getByRole("button", { name: "One page for a mechanic" }).click();
+  await page.frameLocator("iframe.report-frame").getByText("Repair: Misfire <b>").waitFor();
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/page.png`, fullPage: true });
+  await page.goBack();
   await page.getByRole("button", { name: "Close repair" }).click();
   await page.locator(".modal").getByRole("button", { name: "Close repair" }).click();
   await page.getByRole("button", { name: "Open again" }).waitFor();

@@ -15,9 +15,14 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 
 from pacifica_obd import report as report_mod
 from pacifica_obd.store import Store
-from pacifica_obd.web import deps, errors
+from pacifica_obd.web import deps, errors, summary
 from pacifica_obd.web import reports as reports_mod
-from pacifica_obd.web.schemas import CompareRequest, ReportDumpRequest, ReportFromSessionRequest
+from pacifica_obd.web.schemas import (
+    CompareRequest,
+    ReportDumpRequest,
+    ReportFromSessionRequest,
+    ReportNotesRequest,
+)
 
 router = APIRouter()
 
@@ -104,10 +109,21 @@ async def report_meta(request: Request, report_id: str):
     return _report(request, report_id).meta()
 
 
-@router.get("/reports/{report_id}/html", summary="Report HTML (review template, or raw)")
-async def report_html(request: Request, report_id: str, raw: int = Query(default=0)):
+@router.post("/reports/{report_id}/notes", summary="What the owner adds to the one-page summary")
+async def report_notes(request: Request, report_id: str, body: ReportNotesRequest):
     found = _report(request, report_id)
-    if raw:
+    found.notes = {key: text for key, value in body.model_dump().items()
+                   if (text := " ".join(value.split()))}
+    return found.meta()
+
+
+@router.get("/reports/{report_id}/html", summary="Report HTML (review template, raw, or one page)")
+async def report_html(request: Request, report_id: str, raw: int = Query(default=0),
+                      one_page: int = Query(default=0)):
+    found = _report(request, report_id)
+    if one_page:
+        body = summary.render(found.dump, notes=found.notes, repair=found.repair)
+    elif raw:
         body = report_mod.dump_to_html(found.dump)
     else:
         body = reports_mod.render_review_report(found.dump, report_id=found.id)

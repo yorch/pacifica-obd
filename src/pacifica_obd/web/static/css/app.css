@@ -723,6 +723,7 @@ a.pill--ghost:hover { border-color: var(--accent); color: var(--accent); text-de
 .verdict--ok { border-left-color: var(--ok-solid); background: var(--ok-bg); }
 .verdict--warn { border-left-color: var(--warn-solid); background: var(--warn-bg); }
 .verdict--crit { border-left-color: var(--danger-solid); background: var(--danger-bg); }
+.btn[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 .verdict--info { border-left-color: var(--accent); }
 .verdict--ok .verdict__word { color: var(--ok-fg); }
 .verdict--warn .verdict__word { color: var(--warn-fg); }
