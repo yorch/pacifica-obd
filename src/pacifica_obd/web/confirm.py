@@ -25,9 +25,11 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from pacifica_obd.guarded import CONFIRM_TTL_S
+
 __all__ = ["ConfirmError", "ConfirmEntry", "ConfirmTokenStore", "DEFAULT_TTL_S"]
 
-DEFAULT_TTL_S = 120.0
+DEFAULT_TTL_S = CONFIRM_TTL_S
 
 
 class ConfirmError(RuntimeError):

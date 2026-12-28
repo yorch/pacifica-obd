@@ -4,7 +4,7 @@ The logic lives in the core modules shared with the CLI and the TUI
 (:mod:`~pacifica_obd.capture`, :mod:`~pacifica_obd.obd_generic`,
 :mod:`~pacifica_obd.diag_session`). What is left here is the input validation for
 text that arrives over HTTP, the result shapes the browser expects, the bounded DID
-sweep, and the two guarded writes. No printing, no argparse, no FastAPI.
+sweep. The guarded writes are in :mod:`~pacifica_obd.guarded`. No printing, no argparse, no FastAPI.
 """
 
 from __future__ import annotations
@@ -14,17 +14,22 @@ import threading
 from typing import Callable, Iterable
 
 from pacifica_obd import capture, didsweep, obd_generic, pacifica_data
-from pacifica_obd.adapter import AdapterError, configure_bus
-from pacifica_obd.diag_session import Session, SessionKeeper
+from pacifica_obd.adapter import configure_bus
+from pacifica_obd.guarded import (
+    OperationCancelled,
+    ensure_live,
+    execute_routine,
+    execute_write_did,
+    preview_routine,
+    preview_write_did,
+)
 from pacifica_obd.obd_generic import jsonable
 from pacifica_obd.obd_guard import command_text, is_read_only_command
 from pacifica_obd.uds import (
     BUS_PROTOCOL,
-    MAX_PAYLOAD_BYTES,
+    MAX_DATA_BYTES,
     read_did,
     read_wait,
-    routine_control,
-    write_did,
 )
 
 __all__ = [
@@ -33,7 +38,7 @@ __all__ = [
     "discover_modules", "read_module_dtcs", "read_dids", "module_info", "sweep_dids",
     "obd_dtcs", "obd_live", "obd_live_rows", "obd_pids", "obd_readiness", "obd_freeze",
     "obd_info", "obd_vin", "require_link",
-    "uds_vin", "dtc_description", "OperationCancelled",
+    "uds_vin", "dtc_description", "OperationCancelled", "ensure_live",
     "preview_write_did", "preview_routine", "execute_write_did", "execute_routine",
 ]
 
@@ -77,10 +82,6 @@ def parse_timeout_ms(text) -> int:
     return value
 
 
-#: Room for data after the longest request header here (``31 <sub> <routine>``).
-MAX_DATA_BYTES = MAX_PAYLOAD_BYTES - 4
-
-
 def parse_hex_payload(text, *, allow_empty: bool = False) -> str:
     """Uppercase, even-length data bytes that fit in one ISO-TP message."""
     value = str(text or "").strip().upper().removeprefix("0X")
@@ -110,21 +111,6 @@ def _request_id(module) -> str:
 
 def _cancelled(cancel: Cancel) -> bool:
     return cancel is not None and cancel.is_set()
-
-
-class OperationCancelled(RuntimeError):
-    """The client went away (or the job timed out) before anything was sent."""
-
-
-def ensure_live(cancel: Cancel) -> None:
-    """Refuse to *begin* an irreversible step once the job is cancelled.
-
-    A job cancelled while blocked in session setup would otherwise still reach
-    ``2E``/``31``/``27 <key>`` after its HTTP response timed out. Checked
-    immediately before the transmit, not only at the start.
-    """
-    if _cancelled(cancel):
-        raise OperationCancelled("cancelled before the operation was sent")
 
 
 # --------------------------------------------------------------------------- #
@@ -286,103 +272,6 @@ def sweep_dids(
         "preset": suggestion,
         "cancelled": _cancelled(cancel),
     }
-
-
-# --------------------------------------------------------------------------- #
-# guarded writes: 0x2E and 0x31 (0x27 is in diag_session)
-# --------------------------------------------------------------------------- #
-def _open(adapter, bus: str, module, timeout_ms: int, cancel: Cancel
-          ) -> tuple[SessionKeeper, Session]:
-    """The module in an extended session, reusing one that is still open.
-
-    A module that was just unlocked is kept that way while the user types the next
-    confirmation; opening a new session would lock it again.
-    """
-    ensure_live(cancel)
-    keeper = SessionKeeper.wrap(adapter)
-    session = keeper.open(bus, _request_id(module), timeout_ms=timeout_ms)
-    if session.unlocked_level is not None:
-        keeper.hold()
-    ensure_live(cancel)
-    return keeper, session
-
-
-def _read_current(keeper, session: Session, did: int, timeout_ms: int) -> tuple[str | None, str]:
-    record = read_did(keeper, did, read_wait(timeout_ms), expect_header=session.response_id)
-    status = record["status"]
-    return (record.get("hex") if status == "ok" else None), status
-
-
-def preview_write_did(adapter, *, bus: str, module, did: int, data: str,
-                      timeout_ms: int = 100, cancel: Cancel = None) -> dict:
-    """The current value and the exact bytes of a ``2E`` write. Writes nothing.
-
-    A DID whose current value cannot be read is **refused**: a transient read
-    failure must not silently disable the check that nothing changed since.
-    """
-    keeper, session = _open(adapter, bus, module, timeout_ms, cancel)
-    current, status = _read_current(keeper, session, did, timeout_ms)
-    if current is None:
-        raise AdapterError(
-            f"could not read the current value of DID {did:04X} on module "
-            f"{session.request_id} ({status}); refusing to preview a blind write")
-    return {"module": session.request_id, "bus": bus, "did": "%04X" % did, "data": data,
-            "request": "2E%04X%s" % (did, data), "service": "2E", "current": current,
-            "current_status": status, "response_id": session.response_id,
-            "unlocked_level": session.unlocked_level, "sent": False}
-
-
-def preview_routine(adapter, *, bus: str, module, rid: int, sub: int, data: str,
-                    timeout_ms: int = 100, cancel: Cancel = None) -> dict:
-    """The exact bytes of a ``31`` routine, on a module proven to answer."""
-    _keeper, session = _open(adapter, bus, module, timeout_ms, cancel)
-    return {"module": session.request_id, "bus": bus, "routine": "%04X" % rid, "sub": sub,
-            "data": data, "request": "31%02X%04X%s" % (sub, rid, data), "service": "31",
-            "current": None, "response_id": session.response_id,
-            "unlocked_level": session.unlocked_level, "sent": False}
-
-
-def execute_write_did(adapter, *, bus: str, module, did: int, data: str, timeout_ms: int = 100,
-                      expected_current: str | None = None, cancel: Cancel = None,
-                      authorize: Callable[[], object] | None = None) -> dict:
-    """Send a reviewed ``2E`` write once; refuses if the current value changed.
-
-    ``authorize`` raises if the confirmation is no longer valid. It is called last,
-    because the setup and the re-read can outlast it.
-
-    The value is re-read in the same job as the write, so nothing can change it
-    between the check and the send.
-    """
-    keeper, session = _open(adapter, bus, module, timeout_ms, cancel)
-    base = {"module": session.request_id, "bus": bus, "did": "%04X" % did,
-            "request": "2E%04X%s" % (did, data), "current": None}
-    if expected_current is not None:
-        base["current"], status = _read_current(keeper, session, did, timeout_ms)
-        if base["current"] != expected_current:
-            changed = base["current"] is not None
-            return {**base, "sent": False, "status": "confirm_stale",
-                    "reason": "the current value changed since the preview" if changed else
-                    f"the current value could not be read again ({status}); nothing was sent"}
-    ensure_live(cancel)
-    if authorize is not None:
-        authorize()
-    result = write_did(keeper, did, data, wait=read_wait(timeout_ms),
-                       expect_header=session.response_id)
-    return {**base, **result, "sent": result["status"] != "not_sent"}
-
-
-def execute_routine(adapter, *, bus: str, module, rid: int, sub: int, data: str,
-                    timeout_ms: int = 100, cancel: Cancel = None,
-                    authorize: Callable[[], object] | None = None) -> dict:
-    """Send a reviewed ``31`` routine control once (``authorize`` as above)."""
-    keeper, session = _open(adapter, bus, module, timeout_ms, cancel)
-    if authorize is not None:
-        authorize()
-    result = routine_control(keeper, rid, sub=sub, data_hex=data, wait=read_wait(timeout_ms),
-                             expect_header=session.response_id)
-    return {"module": session.request_id, "bus": bus,
-            "request": "31%02X%04X%s" % (sub, rid, data), **result,
-            "sent": result["status"] != "not_sent"}
 
 
 # --------------------------------------------------------------------------- #

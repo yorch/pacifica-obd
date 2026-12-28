@@ -31,7 +31,15 @@ from rich.live import Live
 from rich.markup import escape
 from rich.table import Table
 
-from pacifica_obd import capture, fca_keys, obd_generic, pacifica_data, private_files, raw_guard
+from pacifica_obd import (
+    capture,
+    fca_keys,
+    guarded,
+    obd_generic,
+    pacifica_data,
+    private_files,
+    raw_guard,
+)
 from pacifica_obd.adapter import (
     AdapterError,
     ElmAdapter,
@@ -47,7 +55,7 @@ from pacifica_obd.diag_session import (
     confirm_unlock,
     prepare_unlock,
 )
-from pacifica_obd.elm import Elm327Error, OutcomeUnknown
+from pacifica_obd.elm import Elm327Error
 from pacifica_obd.profiles import looks_like_vin, normalize_vin, year_from_vin
 from pacifica_obd.report import check_formats, write_dump
 from pacifica_obd.security import SecurityLeaseStore
@@ -62,14 +70,13 @@ from pacifica_obd.store import Store, data_dir, logging_enabled
 from pacifica_obd.uds import (
     BUS_PROTOCOL,
     DEFAULT_PROBES,
+    MAX_DATA_BYTES,
     did_ascii,
     did_value,
     is_counted,
     read_did,
     read_wait,
-    routine_control,
     security_access,
-    write_did,
 )
 
 console = Console()
@@ -301,6 +308,8 @@ def _hex_data(text) -> str:
     value = str(text).upper()
     if len(value) % 2 or not re.fullmatch(r"[0-9A-F]*", value):
         raise argparse.ArgumentTypeError(f"not whole hex bytes: {text!r}")
+    if len(value) // 2 > MAX_DATA_BYTES:
+        raise argparse.ArgumentTypeError(f"at most {MAX_DATA_BYTES} data bytes fit in one request")
     return value
 
 
@@ -471,6 +480,9 @@ def _codes_read(codes: dict) -> bool:
         status in ("ok", "not_supported") for status in read.values())
 
 
+_NOTHING_TO_CLEAR = "nothing_to_clear"
+
+
 def cmd_dtc(args: argparse.Namespace) -> None:
     if args.clear and args.json and not args.force:
         fail("--json --clear requires --force (no prompt in JSON mode).")
@@ -486,21 +498,19 @@ def cmd_dtc(args: argparse.Namespace) -> None:
         if cleared:
             data["clear"] = cleared
         jdump(data)
-    if (cleared and not cleared["cleared"]) or (not cleared and not _codes_read(codes)):
+    done = not cleared or cleared["cleared"] or cleared["status"] == _NOTHING_TO_CLEAR
+    if not done or (not (cleared and cleared["cleared"]) and not _codes_read(codes)):
         sys.exit(EXIT_INCOMPLETE)
 
 
-def _clear_codes(args: argparse.Namespace, conn, codes: dict) -> dict | None:
-    """Confirm, clear once, and report what the car said (None = nothing to clear)."""
-    if not args.force:
-        if codes["total"] == 0 and _codes_read(codes):
-            console.print("[yellow]Nothing to clear.[/yellow]")
-            return None
-        console.print("\n[bold red]About to CLEAR codes.[/bold red] This erases freeze-frame "
-                      "data and resets readiness monitors.")
-        if not _typed("Type 'yes' to confirm: ", "yes"):
-            fail("Not confirmed; nothing was cleared.")
-    result = obd_generic.clear_codes(conn)
+def _clear_codes(args: argparse.Namespace, conn, codes: dict) -> dict:
+    """Run the clear and say what happened. ``status`` tells why, if nothing was cleared."""
+    try:
+        result = _checked_clear(args, conn, codes)
+    except obd_generic.ClearRefused as exc:
+        _note_clear(args, status=exc.code, sent=False, reason=str(exc))
+        result = {"cleared": False, "status": exc.code, "reason": str(exc), "after": None,
+                  "sent": False, "outcome": "refused"}
     if args.json:
         return result
     if result["cleared"]:
@@ -508,12 +518,70 @@ def _clear_codes(args: argparse.Namespace, conn, codes: dict) -> dict | None:
         if result["after"] is None:
             console.print("[yellow]The connection was lost before the codes could be read "
                           "again.[/yellow]")
-            return result
-        console.print("[bold]Read again after clearing:[/bold]")
-        _render_all_codes(result["after"])
+    elif result["status"] == _NOTHING_TO_CLEAR:
+        console.print(f"[yellow]Nothing to clear.[/yellow] {escape(result['reason'])}")
+    elif result["outcome"] == "unknown":
+        err_console.print(f"[red]Codes may have been cleared.[/red] {escape(result['reason'])} "
+                          "Do not send it again before you have read them.")
     else:
         err_console.print(f"[red]Not cleared.[/red] {escape(result['reason'])}")
+    if result["after"]:
+        console.print("[bold]Read again after clearing:[/bold]")
+        _render_all_codes(result["after"])
     return result
+
+
+def _note_clear(args: argparse.Namespace, **detail) -> int | None:
+    store = _store(args)
+    return store.event(_session(args), "clear-codes", "04", detail) if store else None
+
+
+def _checked_clear(args: argparse.Namespace, conn, codes: dict) -> dict:
+    """Check the car, keep what clearing erases, confirm, and clear once.
+
+    The same checks as the web app; ``--force`` skips only the question.
+    """
+    evidence = obd_generic.clear_evidence(conn, codes)
+    args.discovered_vin = _vin(args) or obd_generic.read_vin(conn)
+    store = _store(args)
+    if store:
+        store.backfill_vin(_session(args), _vin(args))  # the codes were stored before it
+    if args.log_failed or (store and not _note_clear(args, status="previewed", **evidence)):
+        raise obd_generic.ClearRefused(
+            "not_saved", "The codes could not be saved first, so nothing was cleared. Free the "
+            "log database, or use --no-log to clear without a record.")
+    confirmed = guarded.confirmation()
+    if not args.force:
+        console.print("\n[bold red]About to CLEAR codes.[/bold red] This erases freeze-frame "
+                      "data and resets readiness monitors. "
+                      + ("What could be read was saved in the log first." if store else
+                         "Logging is off, so nothing was saved."))
+        if not _typed("Type 'yes' to confirm: ", "yes"):
+            _note_clear(args, status="not_confirmed", sent=False)
+            fail("Not confirmed; nothing was cleared.")
+    sending = False
+
+    def authorize() -> None:
+        nonlocal sending
+        confirmed()
+        sending = True
+
+    try:
+        result = obd_generic.clear_reviewed(conn, evidence, authorize=authorize)
+    except (Exception, KeyboardInterrupt) as exc:
+        if not sending:
+            if not isinstance(exc, obd_generic.ClearRefused):  # noted by the caller
+                _note_clear(args, status="not_sent", sent=False, reason=str(exc))
+            raise
+        _note_clear(args, status="unknown", sent=None, reason=str(exc) or "interrupted")
+        fail("Stopped or disconnected after the request was sent, so the codes may or may not "
+             "have been cleared. Do not send it again; read them first.",
+             EXIT_INTERRUPTED if isinstance(exc, KeyboardInterrupt) else EXIT_FAILED)
+    outcome = obd_generic.clear_status(result)
+    _note_clear(args, status=outcome, sent=True, reason=result["reason"])
+    if store and result["after"]:
+        store.add_generic_codes(_session(args), _vin(args), result["after"])
+    return {**result, "sent": True, "outcome": outcome, "before": evidence}
 
 
 def _typed(prompt: str, expected: str) -> bool:
@@ -1584,21 +1652,28 @@ def cmd_security(args: argparse.Namespace) -> None:
         sys.exit(EXIT_INCOMPLETE)
 
 
-def _record_write(args: argparse.Namespace, session, status: str, reason: str | None) -> None:
-    if _store(args):
-        _store(args).event(_session(args), args.command, session.request_id,
-                           {"bus": session.bus, "status": status, "reason": reason})
+def _note(args: argparse.Namespace, kind: str, status: str, **detail) -> bool:
+    """Log one guarded request; False if logging is on and the entry was lost."""
+    if not _store(args):
+        return not args.log_failed
+    return _store(args).event(_session(args), kind, "%03X" % args.module,
+                              {"bus": args.bus, "status": status, **detail}) is not None
 
 
-def _guarded(args: argparse.Namespace, action: str, send) -> None:
-    """Run one state-changing request, unlocking first in the same session if asked.
+def _guarded(args: argparse.Namespace, action: str, preview, execute, params: dict) -> None:
+    """Review one state-changing request, confirm it and send it once.
 
-    ``send(keeper, wait, expect_header)`` performs it, once.
+    With --unlock the module is unlocked first, in the same session. ``preview`` and
+    ``execute`` are the pair from :mod:`pacifica_obd.guarded`.
     """
-    if not args.confirm:
+    asks = not args.confirm and not args.json and sys.stdin.isatty()
+    if not args.confirm and not asks:
         fail(f"Refusing to {action} without --confirm.")
+    if args.log_failed:
+        raise AdapterError(guarded.NOT_SAVED)
     prepared = _prepare_key(args) if args.unlock else None
     err_console.print(_WRITE_WARNING)
+    params = {"bus": args.bus, "module": args.module, "timeout_ms": args.timeout_ms, **params}
     unlock = None
     with open_elm(args) as elm:
         keeper = SessionKeeper(elm)
@@ -1609,14 +1684,7 @@ def _guarded(args: argparse.Namespace, action: str, send) -> None:
                       "reason": f"The module was not unlocked, so nothing was changed. "
                                 f"{_outcome(unlock)}"}
         else:
-            session = keeper.open(args.bus, args.module, timeout_ms=args.timeout_ms)
-            try:
-                result = send(keeper, read_wait(args.timeout_ms), session.response_id)
-            except OutcomeUnknown as exc:
-                _record_write(args, session, "unknown", str(exc))
-                raise
-            _record_write(args, session, result["status"], result.get("reason"))
-            result["module"] = session.request_id
+            result = _review_and_send(args, action, keeper, preview, execute, params, asks)
     if unlock:
         result["unlock"] = unlock
     if args.json:
@@ -1630,18 +1698,65 @@ def _guarded(args: argparse.Namespace, action: str, send) -> None:
         sys.exit(EXIT_INCOMPLETE)
 
 
+def _review_and_send(args: argparse.Namespace, action: str, keeper: SessionKeeper, preview,
+                     execute, params: dict, asks: bool) -> dict:
+    try:
+        seen = preview(keeper, **params)
+    except (AdapterError, Elm327Error) as exc:
+        _note(args, "write-preview", "refused", reason=str(exc))
+        raise
+    confirmed = guarded.confirmation()
+    if not _note(args, "write-preview", "previewed", request=seen["request"],
+                 current=seen["current"]):
+        raise AdapterError(guarded.NOT_SAVED)
+    params["expected_level"] = seen["unlocked_level"]
+    if seen["current"] is not None:
+        diag(args).print(f"current value: [yellow]{seen['current']}[/yellow]   (keep this: it is "
+                         "what to write back)")
+        params["expected_current"] = seen["current"]
+    diag(args).print(f"will send: [yellow]{seen['request']}[/yellow] to module "
+                     f"{escape(_module_label(seen['module']))} on {args.bus}")
+    if asks:
+        with keeper.keep_alive():
+            limit = HOLD_LIMIT_S if seen["unlocked_level"] is not None else guarded.CONFIRM_TTL_S
+            agreed = _typed(f"Type the module ID {seen['module']} within {limit:.0f} s to "
+                            f"{action}: ", seen["module"])
+        if not agreed:
+            _note(args, args.command, "not_confirmed", request=seen["request"])
+            fail("Not confirmed; nothing was changed.")
+    sending = False
+
+    def authorize() -> None:
+        nonlocal sending
+        confirmed()
+        sending = True
+
+    try:
+        result = execute(keeper, authorize=authorize, **params)
+    except (Exception, KeyboardInterrupt) as exc:
+        _note(args, args.command, "unknown" if sending else "not_sent",
+              request=seen["request"], reason=str(exc) or "interrupted")
+        if sending and isinstance(exc, KeyboardInterrupt):
+            fail("Interrupted after the request was sent, so the outcome is unknown: do not "
+                 "repeat it. Read the value back first.", EXIT_INTERRUPTED)
+        raise
+    _note(args, args.command, result["status"], request=seen["request"],
+          current=seen["current"], nrc=result.get("nrc"), reason=result.get("reason"))
+    return result
+
+
 def cmd_write_did(args: argparse.Namespace) -> None:
     """Write a Data Identifier (UDS 0x2E). Guarded and experimental."""
     if not args.data:
         fail("--data must be non-empty, even-length hex.")
-    _guarded(args, f"write DID {args.did:04X}", lambda elm, wait, expected: write_did(
-        elm, args.did, args.data, wait=wait, expect_header=expected))
+    _guarded(args, f"write DID {args.did:04X}", guarded.preview_write_did,
+             guarded.execute_write_did, {"did": args.did, "data": args.data})
 
 
 def cmd_routine(args: argparse.Namespace) -> None:
     """Run a UDS routine (0x31, e.g. activations/calibrations). Guarded/experimental."""
-    _guarded(args, f"run routine {args.rid:04X}", lambda elm, wait, expected: routine_control(
-        elm, args.rid, sub=args.sub, data_hex=args.data, wait=wait, expect_header=expected))
+    _guarded(args, f"run routine {args.rid:04X}", guarded.preview_routine,
+             guarded.execute_routine, {"rid": args.rid, "sub": args.sub, "data": args.data})
 
 
 def cmd_seedkey_brute(args: argparse.Namespace) -> None:
@@ -1770,7 +1885,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dtc = command("dtc", cmd_dtc, "read (optionally clear) trouble codes")
     p_dtc.add_argument("--clear", action="store_true", help="clear codes after reading")
-    p_dtc.add_argument("--force", action="store_true", help="skip the confirmation prompt")
+    p_dtc.add_argument("--force", action="store_true",
+                       help="skip the confirmation prompt (never the checks before clearing)")
 
     command("live", cmd_live, "dump current value of all supported PIDs")
 
@@ -1919,7 +2035,8 @@ def build_parser() -> argparse.ArgumentParser:
                       help="identifier to write (4 hex)")
     p_wd.add_argument("--data", type=_hex_data, required=True, metavar="HEX",
                       help="hex payload, e.g. 01")
-    p_wd.add_argument("--confirm", action="store_true", help="required acknowledgement")
+    p_wd.add_argument("--confirm", action="store_true",
+                      help="send without asking; required with --json or without a terminal")
     _add_bus(p_wd)
     _add_unlock_option(p_wd)
 
@@ -1932,7 +2049,8 @@ def build_parser() -> argparse.ArgumentParser:
                       help="1 start, 2 stop, 3 results")
     p_rt.add_argument("--data", type=_hex_data, default="", metavar="HEX",
                       help="hex payload (optional)")
-    p_rt.add_argument("--confirm", action="store_true", help="required acknowledgement")
+    p_rt.add_argument("--confirm", action="store_true",
+                      help="send without asking; required with --json or without a terminal")
     _add_bus(p_rt)
     _add_unlock_option(p_rt)
 
@@ -1992,12 +2110,14 @@ def main(argv: list[str] | None = None) -> None:
     keeps_no_record = args.command in ("history", "show", "vehicles") \
         or getattr(args, "demo", False)
     store = None
+    args.log_failed = False
     if logging_enabled(flag_disabled=args.no_log) and not keeps_no_record:
         store = Store(db_file=args.db or None)
         if not store.available:
             diag(args).print("[yellow]Warning: could not open the log database; continuing "
                              "without persistence.[/yellow]")
             store = None
+            args.log_failed = True
     args.store = store
     args.discovered_vin = normalize_vin(getattr(args, "vin", None))
     args.discovered_powertrain = None

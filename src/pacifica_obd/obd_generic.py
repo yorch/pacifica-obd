@@ -290,6 +290,67 @@ def moving_reason(conn) -> str | None:
     return None
 
 
+class ClearRefused(AdapterError):
+    """Codes must not be cleared now; nothing was sent. ``code`` names the reason."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _require_standing(conn) -> None:
+    reason = moving_reason(conn)
+    if reason:
+        raise ClearRefused("not_standing", reason)
+
+
+def clear_evidence(conn, codes: dict | None = None) -> dict:
+    """``{"codes", "freeze", "readiness"}``: what clearing would erase, read before it.
+
+    Raises :class:`ClearRefused` if clearing now is unsafe, pointless or would leave no
+    record. Save the result before calling :func:`clear_reviewed`. ``codes`` are ones that
+    were read just now.
+    """
+    require_link(conn)
+    _require_standing(conn)
+    codes = codes or read_codes(conn)
+    if codes["read"]["stored"] != OK or codes["read"]["pending"] not in (OK, NOT_SUPPORTED):
+        raise ClearRefused("codes_unread", "The engine's stored and pending codes could not all be "
+                           "read, so there would be no record of what was cleared.")
+    if not codes["stored"] and not codes["pending"]:
+        raise ClearRefused(
+            "nothing_to_clear", "Only permanent codes are left. The car removes those by itself "
+            "after its own tests, and clearing would only start these tests again."
+            if codes["permanent"] else "The engine has no codes to clear.")
+    return {"codes": codes, "freeze": read_freeze(conn), "readiness": read_readiness(conn)}
+
+
+def _codes_key(codes: dict) -> list:
+    return [sorted(row["code"] for row in codes[kind]) if codes.get(kind) is not None else None
+            for kind in CODE_KINDS]
+
+
+def clear_reviewed(conn, evidence: dict, *, authorize=None) -> dict:
+    """:func:`clear_codes`, if the car still stands and still has the reviewed codes."""
+    require_link(conn)
+    _require_standing(conn)
+    now = read_codes(conn)
+    if any(now[kind] is None and evidence["codes"][kind] is not None for kind in CODE_KINDS):
+        raise ClearRefused("codes_changed", "The codes could not be read again, so nothing was "
+                           "cleared. Look at them again.")
+    if _codes_key(now) != _codes_key(evidence["codes"]):
+        raise ClearRefused("codes_changed", "The codes changed since the preview. Nothing was "
+                           "cleared. Look at them again.")
+    return clear_codes(conn, authorize=authorize)
+
+
+def clear_status(result: dict) -> str:
+    """``ok``, ``refused`` or ``unknown``: "only some modules cleared" erased something."""
+    if result["cleared"]:
+        return "ok"
+    return "unknown" if result["status"] == NO_RESPONSE or result["after"] else "refused"
+
+
 def clear_codes(conn, *, authorize=None) -> dict:
     """Send mode 04 **once** and report what the car said, then re-read.
 

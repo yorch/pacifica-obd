@@ -35,6 +35,8 @@ from typing import Callable
 
 from fastapi import APIRouter, Request
 
+from pacifica_obd import guarded
+from pacifica_obd.store import logging_enabled
 from pacifica_obd.web import audit, deps, errors, service
 from pacifica_obd.web.confirm import ConfirmError, ConfirmTokenStore
 from pacifica_obd.web.schemas import (
@@ -80,8 +82,8 @@ async def _preview(request: Request, kind: str, body, params: dict, read: Callab
 
     def job(ctx):
         with ctx.session(f"{kind}-preview", body.model_dump()) as record:
-            def note(name, **detail) -> None:
-                audit.record(ctx.store, record.id, "write-preview", name,
+            def note(name, **detail) -> dict:
+                return audit.record(ctx.store, record.id, "write-preview", name,
                              {"module": str(body.module), "bus": body.bus,
                               "service": service_id, "request": None, **detail})
             try:
@@ -90,13 +92,18 @@ async def _preview(request: Request, kind: str, body, params: dict, read: Callab
                 record.status = "refused"
                 note(None, outcome="refused", error=str(exc)[:200])
                 raise
+            saved = note(result["request"], module=result["module"], request=result["request"],
+                         current=result["current"], outcome="previewed")
+            if logging_enabled() and not saved["stored"]:
+                record.status = "refused"
+                raise errors.ApiError("refused", "refused", guarded.NOT_SAVED, http_status=403,
+                                      status="not_saved")
             entry = _store(request).issue(
                 kind=kind, module=result["module"], bus=body.bus, request=result["request"],
                 params={**params, "module": result["module"], "bus": body.bus,
                         "timeout_ms": body.timeout_ms, "generation": _generation(ctx),
-                        "expected_current": result["current"]})
-            note(result["request"], module=result["module"], request=result["request"],
-                 current=result["current"], outcome="previewed")
+                        "expected_current": result["current"],
+                        "expected_level": result["unlocked_level"]})
             return {**result, "confirm_token": entry.token, "expires_in_s": entry.ttl_s,
                     "acknowledgement": entry.module, "warning": SGWRISK}
 
@@ -170,7 +177,8 @@ async def write_did_confirm(request: Request, body: WriteConfirmRequest):
         lambda adapter, params, **checks: service.execute_write_did(
             adapter, bus=params["bus"], module=params["module"], did=int(params["did"], 16),
             data=params["data"], timeout_ms=params["timeout_ms"],
-            expected_current=params["expected_current"], **checks))
+            expected_current=params["expected_current"],
+            expected_level=params["expected_level"], **checks))
 
 
 @router.post("/writes/routine", summary="Preview a 0x31 routine (sends nothing)")
@@ -194,4 +202,4 @@ async def routine_confirm(request: Request, body: WriteConfirmRequest):
         lambda adapter, params, **checks: service.execute_routine(
             adapter, bus=params["bus"], module=params["module"], rid=int(params["rid"], 16),
             sub=params["sub"], data=params["data"], timeout_ms=params["timeout_ms"],
-            **checks))
+            expected_level=params["expected_level"], **checks))

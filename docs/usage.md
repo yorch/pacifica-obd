@@ -173,9 +173,23 @@ uv run pacifica-obd dtc --clear --json --force   # JSON mode has no prompt
 | Flag | Meaning |
 |---|---|
 | `--clear` | Clear codes after reading. Erases freeze-frame data and resets readiness monitors. |
-| `--force` | Skip the confirmation prompt (required for `--clear` together with `--json`). |
+| `--force` | Skip the confirmation prompt (required for `--clear` together with `--json`). It never skips the checks below. |
 
-The clear is sent once, and the codes are read back to check what happened.
+These checks run every time, as in the web app. Nothing is cleared, and
+`clear.status` in `--json` says why, when:
+
+| `clear.status` | Exit | Meaning |
+|---|---|---|
+| `not_standing` | `3` | The engine runs, the car moves, or neither could be read. Switch the engine off and leave the ignition on. |
+| `codes_unread` | `3` | The stored or pending codes could not be read, so nobody would know what was erased. |
+| `not_saved` | `3` | The log database did not take the codes. Use `--no-log` to clear without a record. |
+| `codes_changed` | `3` | The codes changed between the review and the send. |
+| `nothing_to_clear` | `0` | There are no stored or pending codes. Permanent codes go away by themselves. |
+
+The codes, freeze frame and readiness are saved in the log before the clear (and are
+in `clear.before` with `--json`). `clear.outcome` is `ok`, `refused` or `unknown`;
+after `unknown`, read the codes before you try again. The clear is sent once, and the codes are read back
+to check what happened.
 
 !!! warning "The SGW usually blocks this on a 2021"
 
@@ -442,12 +456,26 @@ also stored as a number, so `monitor` doubles as a poor-man's data logger.
 !!! danger "These commands send write or security services"
 
     `security`, `write-did` and `routine` exist as **experimental escape hatches**,
-    not as features. `write-did` and `routine` refuse to run without `--confirm`,
-    print a write warning, and are **not reversible by this tool**. On a 2021
+    not as features. `write-did` and `routine` ask you to type the module ID (or
+    need `--confirm`), print a write warning, and are **not reversible by this tool**. On a 2021
     Pacifica the **SGW will usually refuse them** unless a 12+8 bypass cable is
     fitted — and with a bypass fitted, a mistake is *more* likely to be accepted
-    by the vehicle. Change one thing at a time, and record the original value
-    first.
+    by the vehicle. Change one thing at a time.
+
+The command line, the terminal UI and the web app make the same checks before they
+send a write or a routine:
+
+1. The module must answer in an extended session.
+2. A write first reads the current value, shows it with the exact bytes, and saves it
+   in the log. If the log is on but cannot save it, nothing is sent (use `--no-log` to
+   go on without a record). If the value cannot be read, the write is **refused**: there would be no
+   way back. With `--unlock` it is read after the unlock.
+3. You confirm by typing the module ID, within two minutes, or within 60 seconds if the
+   module was unlocked. If the unlock ends first, nothing is sent. On the command line,
+   `--confirm` replaces this question, but no other check.
+4. The value is read again right before the write. If it changed, nothing is sent
+   (`confirm_stale`).
+5. The request is sent once and never repeated.
 
 ### Unlock, then write
 
@@ -512,10 +540,11 @@ stops with exit `2` before the adapter is opened.
 
 ## write-did
 
-Write one Data Identifier (UDS `2E`) on a module. Requires an explicit
-acknowledgement.
+Write one Data Identifier (UDS `2E`) on a module, after the
+[checks above](#guarded-write-path). The previous value is `current` in `--json`.
 
 ```sh
+uv run pacifica-obd write-did --module 7E0 --did F190 --data 01      # shows it, then asks
 uv run pacifica-obd write-did --module 7E0 --did F190 --data 01 --confirm --json
 ```
 
@@ -524,7 +553,7 @@ uv run pacifica-obd write-did --module 7E0 --did F190 --data 01 --confirm --json
 | `--module ID` | **required** | Request ID of the target module. |
 | `--did HEX` | **required** | 4-hex Data Identifier to write. |
 | `--data HEX` | **required** | Even-length hex payload. |
-| `--confirm` | off | **Required.** Without it the command exits `2`. |
+| `--confirm` | off | Send without asking. Without it, `--json` or no terminal exits `2`. |
 | `--unlock` | off | Unlock first, in the same session (experimental). |
 | `--level`, `--provider`, `--ecu`, `--device-id`, `--variant`, `--supplier` | as `security` | Choose the key for `--unlock`. |
 | `--bus`, `--timeout-ms` | `can-c`, `100` | Bus and per-request timeout. |
@@ -547,7 +576,7 @@ uv run pacifica-obd routine --module 7E0 --rid 0203 --sub 3 --confirm --json
 | `--rid HEX` | **required** | Routine identifier (4 hex). |
 | `--sub N` | `1` | `1` start, `2` stop, `3` request results. |
 | `--data HEX` | — | Optional even-length hex payload. |
-| `--confirm` | off | **Required.** Without it the command exits `2`. |
+| `--confirm` | off | Send without asking. Without it, `--json` or no terminal exits `2`. |
 | `--unlock` | off | As for `write-did`, with the same key options. |
 | `--bus`, `--timeout-ms` | `can-c`, `100` | Bus and per-request timeout. |
 
