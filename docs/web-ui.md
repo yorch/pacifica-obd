@@ -788,11 +788,16 @@ stays `false` and each DID still wants a hand check in the Raw console.
   - A **model + provider selector**, a **cost meter** (tokens in/out +
     estimated USD), a **Stop** button, and a **"What will be sent"** preview
     before the first request of a conversation.
+  - **Saved conversations** lists what was saved, to open, continue or delete.
+    An opened one shows when each message was written and what stood beside each
+    answer (the computed verdict, safety flags, the "more reassuring than the
+    check" warning), because the text alone could pass for a clean bill of health.
+    Opening never contacts a provider.
   - **Read-only badge**, always visible: "This assistant can read; it cannot
     write."
 - **Endpoints:** `POST /api/ai/chat` (SSE), `GET /api/ai/providers`,
   `GET/PUT /api/ai/config`, `POST /api/ai/keys`,
-  `GET /api/ai/conversations`, `GET /api/ai/conversations/{id}`,
+  `GET/DELETE /api/ai/conversations`, `GET/DELETE /api/ai/conversations/{id}`,
   and the convenience task endpoints `POST /api/ai/tasks/{diagnose|explain|
   report|compare|pretrip}`.
 - **States:**

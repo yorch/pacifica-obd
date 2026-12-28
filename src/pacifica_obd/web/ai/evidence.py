@@ -9,6 +9,7 @@ never 0.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -116,6 +117,23 @@ def _age(value) -> str:
 def _when(value) -> str:
     moment = _time(value)
     return f"{moment.astimezone():%d %b %Y %H:%M} ({_age(value)})" if moment else "unknown date"
+
+
+def without_ages(value):
+    """``value`` without the "(2 hours ago)" that :func:`_when` puts after a date, for what
+    is kept: read again later it would be wrong. The date itself stays."""
+    if isinstance(value, str):
+        return _DATED_AGE.sub(r"\1", value)
+    if isinstance(value, dict):
+        return {key: without_ages(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [without_ages(item) for item in value]
+    return value
+
+
+_DATED_AGE = re.compile(r"(\d{2} \S+ \d{4} \d{2}:\d{2}) \([^()]*\)")
+#: How the note on old reads ends; it is about the moment of the answer only.
+AGE_NOTE = ". Scan again to see how the car is now."
 
 
 def _agree(vins: set[str]) -> bool:
@@ -424,6 +442,7 @@ def settle(earlier: dict | None, current: dict | None) -> dict | None:
     The worse of the two, unless the later one is from a scan of the whole car: a
     narrower look cannot take back a fault that was found.
     """
+    earlier = without_ages(earlier)
     if not earlier or not current or earlier["level"] == current["level"]:
         return current or earlier
     before, now = _time(earlier.get("at")), _time(current.get("at"))
@@ -573,7 +592,7 @@ def gather(backend, store, task: str | None, *, session_id: int | None = None, s
     if old:
         sources.notes.append("The " + " and the ".join(
             f"{row['what'].lower()} were read {row['age']}" for row in old)
-            + ". Scan again to see how the car is now.")
+            + AGE_NOTE)
 
     pack.add("E1", "Adapter/connection status", "get_adapter_status",
              backend.call("get_adapter_status", {}))

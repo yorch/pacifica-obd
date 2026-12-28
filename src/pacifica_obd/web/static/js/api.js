@@ -196,6 +196,8 @@ export const api = {
   // config, and a saved key for a hosted provider).
   aiModels: (params, options) => get(`/api/ai/models${query(params)}`, options),
   aiConversations: () => get("/api/ai/conversations"),
+  aiConversation: (id) => get(`/api/ai/conversations/${encodeURIComponent(id)}`),
+  aiDeleteConversation: (id) => del(`/api/ai/conversations/${encodeURIComponent(id)}`),
   aiDeleteConversations: () => del("/api/ai/conversations"),
   // Takes the body that sending takes, plus the task; nothing goes to a provider.
   aiWhatWillBeSent: (body) => post("/api/ai/what-will-be-sent", body),

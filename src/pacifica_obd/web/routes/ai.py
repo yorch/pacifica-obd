@@ -17,6 +17,7 @@ import asyncio
 import json
 from contextlib import aclosing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -99,6 +100,12 @@ def _scrubber(config, store: ai_keys.KeyStore):
     """``str -> str`` for anything shown, stored or sent: keys always, VINs if set."""
     keys, vins = store.literals(), bool(config.redact_vin)
     return lambda text: ai_redact.scrub(text, keys=keys, enabled=vins)
+
+
+def _object_scrubber(config, store: ai_keys.KeyStore):
+    """The same for every string in a JSON-shaped value."""
+    keys, vins = store.literals(), bool(config.redact_vin)
+    return lambda value: ai_redact.scrub_obj(value, keys=keys, enabled=vins)
 
 
 def _memory(request: Request) -> ConversationMemory:
@@ -879,8 +886,13 @@ async def conversations(limit: int = 50):
 
 
 @router.get("/ai/conversations/{conversation_id}", summary="One stored conversation")
-async def conversation(conversation_id: str):
-    scrub = _scrubber(_load_config(), _keystore())
+async def conversation(request: Request, conversation_id: str):
+    config, keys = _load_config(), _keystore()
+    scrub, scrub_all = _scrubber(config, keys), _object_scrubber(config, keys)
+
+    # What this run still knows of it is what the next question continues, so that is
+    # shown, with any turn that was made while saving was off.
+    known = _memory(request).get(conversation_id)
 
     def load():
         with ai_backend.open_store() as store:
@@ -894,29 +906,55 @@ async def conversation(conversation_id: str):
             ai_backend.register_stored_vins(store)
             return {"conversation": {**found["conversation"],
                                      "title": scrub(found["conversation"]["title"])},
-                    "messages": [{**row, "content": scrub(row["content"])}
-                                 for row in found["messages"]]}
+                    "messages": [{**row, "content": scrub(row["content"]),
+                                  "meta": scrub_all(row.get("meta")),
+                                  "unsaved": bool(row.get("unsaved"))}
+                                 for row in (known.messages if known and known.messages
+                                             else found["messages"])]}
 
     return await asyncio.to_thread(load)
 
 
+@router.delete("/ai/conversations/{conversation_id}", summary="Delete one stored conversation")
+async def delete_conversation(request: Request, conversation_id: str):
+    memory = _memory(request)
+    return await _delete_stored(
+        lambda store: store.ai_delete_conversation(conversation_id),
+        lambda store: store.ai_get_conversation(conversation_id) is None,
+        lambda: memory.forget(conversation_id))
+
+
 @router.delete("/ai/conversations", summary="Delete all stored conversations")
 async def delete_conversations(request: Request):
-    _memory(request).clear()
+    return await _delete_stored(lambda store: store.ai_delete_conversations(),
+                                lambda store: not store.ai_list_conversations(1),
+                                _memory(request).clear)
 
-    def clear():
-        # Also with recording off: forgetting is not recording. Only never create one.
-        if not db_path().exists():
-            return {"deleted": True}
+
+async def _delete_stored(delete, is_gone, forget) -> dict:
+    """Delete from the database, then from memory, then what a turn saved in between.
+
+    In that order a delete that fails takes nothing away from a turn that is running.
+    The store never raises, so ``is_gone(store)`` says whether it worked.
+    """
+    def run():
         store = Store()
         try:
-            if store.available:
-                store.ai_delete_conversations()
-            return {"deleted": True}
+            delete(store)
+            return store.available and is_gone(store)
         finally:
             store.close()
 
-    return await asyncio.to_thread(clear)
+    async def gone() -> bool:
+        # Also with recording off: forgetting is not recording. Only never create one.
+        return not db_path().exists() or await asyncio.to_thread(run)
+
+    if await gone():
+        forget()
+        if await gone():
+            return {"deleted": True}
+    raise errors.ApiError("db_unavailable", "adapter", "the database could not be changed; "
+                          "the conversations are still there", http_status=503)
 
 
 # --------------------------------------------------------------------------- #
@@ -968,6 +1006,12 @@ class _Turn:
     withheld: bool = False   # earlier turns exist, but may not go to this provider
 
 
+def _danger(verdict: dict) -> tuple:
+    """What tells one danger from another: the reasons, and the read they are from."""
+    return verdict.get("session_id"), tuple(
+        ai_evidence.without_ages(verdict.get("reasons") or []))
+
+
 def _may_send_vehicle_data(config) -> bool:
     return config.is_local() or bool(config.send_bus_data_to_remote)
 
@@ -977,13 +1021,15 @@ async def _prepare(request: Request, config, store: ai_keys.KeyStore, asked: _Qu
     """Load the conversation, gather the evidence and build the engine for one turn."""
     worker, run = _runner(request)
     allow_bus = _may_send_vehicle_data(config)
-    known = _memory(request).get(asked.conversation_id)
+    memory = _memory(request)
+    known, cleared = memory.get(asked.conversation_id), memory.cleared
 
     def load():
         with ai_backend.open_store() as db:
             ai_backend.register_stored_vins(db)
             found = known
-            if found is None and asked.conversation_id and config.persist_conversations:
+            # Also when saving is off now: the user reopened one that was saved before.
+            if found is None and asked.conversation_id:
                 stored = db.ai_get_conversation(asked.conversation_id)
                 if stored:
                     found = ConversationMemory.from_stored(asked.conversation_id,
@@ -999,6 +1045,8 @@ async def _prepare(request: Request, config, store: ai_keys.KeyStore, asked: _Qu
             return found, pack
 
     conversation, evidence = await asyncio.to_thread(load)
+    if memory.cleared != cleared:
+        memory.forget(conversation.id)       # everything was deleted meanwhile
     verdict = evidence.verdict if evidence else conversation.verdict
     # The tool backend is only wired when bus data is allowed; with consent off it is
     # None, so the engine cannot dispatch even if asked. It is pinned to the sessions
@@ -1020,7 +1068,7 @@ async def _prepare(request: Request, config, store: ai_keys.KeyStore, asked: _Qu
                  allow_bus=allow_bus, withheld=withheld, verdict=verdict,
                  show_verdict=bool(verdict) and (asked.task == "pretrip" or (
                      verdict["level"] == DO_NOT_DRIVE
-                     and (conversation.verdict or {}).get("level") != DO_NOT_DRIVE)),
+                     and conversation.shown != _danger(verdict))),
                  reset=bool(asked.conversation_id) and conversation.id != asked.conversation_id)
     if evidence:
         turn.pack, ids = _render(evidence, config, store, engine.fence.nonce)
@@ -1128,6 +1176,8 @@ async def _chat_stream(request: Request, asked: _Question, *, collect: bool = Fa
     # Before the stream starts, so that "no such session" is an ordinary error.
     turn = await _prepare(request, config, store, asked, provider,
                           _rate_limiter(request, config))
+    if not _memory(request).is_deleted(turn.conversation):
+        _memory(request).keep(turn.conversation)     # so that deleting it reaches this turn
     events = _run_turn(request, config, store, asked, turn)
 
     if collect:
@@ -1153,10 +1203,11 @@ async def _run_turn(request: Request, config, store: ai_keys.KeyStore, asked: _Q
                     turn: _Turn):
     """Yield ``(event, data)`` for one answer; the first is ``meta``, the last ``done``."""
     engine, conversation = turn.engine, turn.conversation
-    scrub = _scrubber(config, store)
+    scrub, scrub_all = _scrubber(config, store), _object_scrubber(config, store)
     evidence = turn.evidence
     cancel = asyncio.Event()
     answer: list[str] = []
+    asked_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     finished = False
     try:
         yield "meta", {"provider": engine.provider.id, "model": scrub(effective_model(config)),
@@ -1189,9 +1240,12 @@ async def _run_turn(request: Request, config, store: ai_keys.KeyStore, asked: _Q
                 if event["event"] == "done":
                     event["data"]["conversation_id"] = conversation.id
                     # Kept before the client hears that it is done: it may ask again at once.
-                    _remember(request, turn, asked, "".join(answer))
+                    _remember(request, turn, asked, "".join(answer), asked_at, scrub_all,
+                              truncated=event["data"]["truncated"],
+                              invalid=event["data"].get("invalid_citations"))
                     finished = True
-                    await asyncio.to_thread(_record, config, engine, conversation, scrub)
+                    await asyncio.to_thread(_record, request, config, engine,
+                                            conversation, scrub)
                 yield event["event"], event["data"]
     except Exception as exc:  # noqa: BLE001 - never leak a raw traceback
         yield "error", {"code": "internal", "message": scrub(str(exc))[:300],
@@ -1202,24 +1256,47 @@ async def _run_turn(request: Request, config, store: ai_keys.KeyStore, asked: _Q
         if not finished:
             # The user pressed Stop or left. It was still paid for, and a follow-up
             # refers to what was on the screen. Nothing may be awaited here first.
-            _remember(request, turn, asked, "".join(answer))
-            _record(config, engine, conversation, scrub)
+            _remember(request, turn, asked, "".join(answer), asked_at, scrub_all,
+                      truncated=True)
+            _record(request, config, engine, conversation, scrub)
         await engine.provider.aclose()
 
 
-def _remember(request: Request, turn: _Turn, asked: _Question, answer: str) -> None:
-    conversation = turn.conversation
+def _remember(request: Request, turn: _Turn, asked: _Question, answer: str, asked_at: str,
+              scrub_all, *, truncated: bool, invalid: list | None = None) -> None:
+    conversation, evidence = turn.conversation, turn.evidence
+    if _memory(request).is_deleted(conversation):
+        return
     conversation.tokens = turn.engine.meter.conversation_tokens
     conversation.verdict = turn.verdict
     # A failed request is not a turn: the user will ask the same again.
     if turn.engine.answered and answer.strip():
-        conversation.add_turn(turn.question, answer)
+        # What stood beside the answer: reopened without it, an answer that plays a fault
+        # down would look like the last word.
+        conflict = next((event["data"] for event in turn.engine.conflict(answer)), None)
+        scope = evidence.scope if evidence else None
+        if scope:
+            scope = {**scope, "notes": [note for note in scope["notes"]
+                                        if not note.endswith(ai_evidence.AGE_NOTE)]}
+        config = turn.engine.config
+        conversation.add_turn(
+            turn.question, ai_evidence.without_ages(answer), asked_at=asked_at,
+            unsaved=not (config.persist_conversations and logging_enabled()),
+            meta=scrub_all(ai_evidence.without_ages({
+                "verdict": turn.verdict, "show_verdict": turn.show_verdict,
+                "safety_flags": list(evidence.flags) if evidence else [],
+                "conflict": conflict and {name: conflict[name] for name in ("level", "reasons")},
+                "evidence": scope, "withheld": turn.pack is None, "truncated": truncated,
+                "invalid_citations": list(invalid or [])})))
+        if turn.show_verdict:
+            conversation.shown = _danger(turn.verdict)
         conversation.vehicle_data |= turn.pack is not None
         conversation.session_id = asked.session_id or conversation.session_id
     _memory(request).keep(conversation)
 
 
-def _record(config, engine: ChatEngine, conversation: Conversation, scrub) -> None:
+def _record(request: Request, config, engine: ChatEngine, conversation: Conversation,
+            scrub) -> None:
     """Best-effort usage + opt-in conversation persistence; never raises."""
     usage = engine.meter
     if not usage.total_tokens:
@@ -1230,9 +1307,14 @@ def _record(config, engine: ChatEngine, conversation: Conversation, scrub) -> No
     try:
         store.ai_record_usage(engine.provider.id, scrub(effective_model(config)),
                               usage.input_tokens, usage.output_tokens, usage.usd_estimate)
-        if config.persist_conversations and conversation.messages:
-            store.ai_save_conversation(conversation.id, conversation.messages,
-                                       title=conversation.messages[0]["content"][:60])
+        kept = [item for item in conversation.messages if not item.get("unsaved")]
+        memory = _memory(request)
+        if config.persist_conversations and kept and not memory.is_deleted(conversation):
+            # Hide VINs before cutting: part of one would not be recognised any more.
+            title = ai_redact.scrub(scrub(kept[0]["content"]), enabled=True)[:60]
+            store.ai_save_conversation(conversation.id, kept, title=title)
+            if memory.is_deleted(conversation):      # deleted while it was being saved
+                store.ai_delete_conversation(conversation.id)
     except Exception:  # noqa: BLE001
         pass
     finally:

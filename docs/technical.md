@@ -198,7 +198,7 @@ Two local artifacts, written for every non-trivial run:
 | `dtc_reads` | Which module/bus combinations were read and with what status, so "no codes" and "not read" are told apart later |
 | `readings` | DID values: hex + ASCII, status, raw payload, category (`did`, `module-info`) |
 | `samples` | `monitor` and live-recording time series: numeric value where the DID is short enough to be one |
-| `ai_usage`, `ai_conversations`, `ai_messages` | The assistant's spend counters and, only when the user opts in, saved conversations — never sent to a provider |
+| `ai_usage`, `ai_conversations`, `ai_messages` | The assistant's spend counters and, only when the user opts in, saved conversations with the verdict and warnings shown beside each answer. Nothing is uploaded on its own; continuing a conversation sends its latest messages to the chosen provider |
 
 Location is resolved in this order:
 

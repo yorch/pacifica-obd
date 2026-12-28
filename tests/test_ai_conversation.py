@@ -6,11 +6,13 @@ The provider is an in-process stand-in, so these checks see exactly what is sent
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import sqlite3
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -118,6 +120,197 @@ def test_a_stored_conversation_is_kept_whole_and_continues_after_a_restart():
         assert meta["conversation_reset"] is True and meta["history_messages"] == 0
 
     support.run(support.make_app(), later)
+
+
+def test_a_reopened_conversation_keeps_its_dates_and_what_stood_beside_an_answer():
+    app = _start(lambda request: support.openai_text("Your car is safe to drive."),
+                 persist_conversations=True)
+    scan({"747": [("C0031", "8B")]})
+    found = {}
+
+    async def first(client):
+        meta, _done, _answer, events = await ask(client, message="Is it fine?")
+        assert any(event["data"].get("code") == "verdict_conflict" for event in events)
+        found["id"] = meta["conversation_id"]
+        with sqlite3.connect(db_path()) as conn:
+            conn.execute("UPDATE ai_messages SET ts = '2020-01-01T00:00:00+00:00'")
+            conn.execute("UPDATE ai_conversations SET title = 'My title'")
+
+    support.run(app, first)
+
+    async def later(client):
+        AIConfig(provider="openai_compat", model="m", base_url=LOCAL,
+                 persist_conversations=True).save()
+        path = f"/api/ai/conversations/{found['id']}"
+        await ask(client, message="And now?", conversation_id=found["id"])
+        stored = (await client.get(path)).json()
+        assert [row["ts"][:4] == "2020" for row in stored["messages"]] == [True, True, False, False]
+        assert stored["conversation"]["title"] == "My title"
+        beside = stored["messages"][1]["meta"]
+        assert beside["verdict"]["level"] == "DO_NOT_DRIVE" and beside["show_verdict"] is True
+        assert beside["conflict"]["level"] == "DO_NOT_DRIVE" and beside["truncated"] is False
+        assert beside["evidence"]["sources"] and VIN not in json.dumps(stored)
+        assert stored["messages"][0]["meta"] is None
+
+        # Saving is off now: it can still be continued, and nothing is added to it.
+        AIConfig(provider="openai_compat", model="m", base_url=LOCAL).save()
+        app_now = await ask(client, message="Not saved", conversation_id=found["id"])
+        assert app_now[0]["conversation_reset"] is False
+        # The next question would continue that turn too, so it is shown, as not saved.
+        shown = (await client.get(path)).json()["messages"]
+        assert [row["unsaved"] for row in shown] == [False] * 4 + [True] * 2
+        AIConfig(provider="openai_compat", model="m", base_url=LOCAL,
+                 persist_conversations=True).save()
+        await ask(client, message="Saved again", conversation_id=found["id"])
+        store = Store()
+        kept = [row["content"] for row in store.ai_get_conversation(found["id"])["messages"]]
+        store.close()
+        assert len(kept) == 6 and "Not saved" not in kept and "Saved again" in kept
+
+    support.run(support.make_app(), later)
+
+    async def saving_off(client):
+        meta, *_rest = await ask(client, message="Again", conversation_id=found["id"])
+        assert meta["conversation_reset"] is False and meta["history_messages"] == 6
+        # After a restart it is not known what the user saw, so the danger is shown again.
+        assert meta["verdict"]["level"] == "DO_NOT_DRIVE" and meta["show_verdict"] is True
+
+    support.run(support.make_app(), saving_off)
+
+
+def test_one_conversation_can_be_deleted_for_good():
+    app = _start(persist_conversations=True)
+
+    async def body(client):
+        ids = [(await ask(client, message=text))[0]["conversation_id"] for text in ("A", "B")]
+
+        async def listed():
+            rows = (await client.get("/api/ai/conversations")).json()["conversations"]
+            return {row["id"] for row in rows}
+
+        # While an answer is being written: that turn must not bring it back.
+        def answer(request):
+            memory = app.state.ai_memory
+            running.append(memory.get(ids[0]))
+            memory.forget(ids[0])
+            store = Store()
+            store.ai_delete_conversation(ids[0])
+            store.close()
+            return support.openai_text("Late.")
+
+        running = []
+        support.serve(answer)
+        await ask(client, message="More", conversation_id=ids[0])
+        assert running[0] and await listed() == {ids[1]}
+
+        gone = await client.delete(f"/api/ai/conversations/{ids[1]}", headers=support.HEADERS)
+        assert gone.status_code == 200 and await listed() == set()
+        assert (await client.get(f"/api/ai/conversations/{ids[1]}")).status_code == 404
+        store = Store()
+        assert store.query("SELECT * FROM ai_messages") == []
+        store.close()
+
+    support.run(app, body)
+
+
+def test_a_delete_reaches_a_turn_that_is_starting():
+    from pacifica_obd.web.ai import evidence
+
+    app = _start(persist_conversations=True)
+    gather = evidence.gather
+
+    async def body(client):
+        first = (await ask(client, message="A"))[0]["conversation_id"]
+        app.state.ai_memory = None                          # as after a restart
+        path = f"/api/ai/conversations/{first}"
+        for target, payload in ((path, {"conversation_id": first}),
+                                ("/api/ai/conversations", {})):
+            waiting = asyncio.Event()
+            loop = asyncio.get_running_loop()
+
+            def slow(*args, loop=loop, waiting=waiting, **kwargs):
+                loop.call_soon_threadsafe(waiting.set)
+                time.sleep(0.4)
+                return gather(*args, **kwargs)
+
+            evidence.gather = slow
+            turn = asyncio.ensure_future(ask(client, message="B", **payload))
+            await waiting.wait()
+            assert (await client.delete(target, headers=support.HEADERS)).status_code == 200
+            await turn
+            listing = (await client.get("/api/ai/conversations")).json()
+            assert listing["conversations"] == [], target
+
+    try:
+        support.run(app, body)
+    finally:
+        evidence.gather = gather
+
+
+def test_a_danger_is_shown_until_an_answer_with_it_was_kept():
+    app = _start(lambda request: httpx.Response(400, json={"error": {"message": "no"}}),
+                 persist_conversations=True)
+    scan({"747": [("C0031", "8B")]})
+
+    async def body(client):
+        meta, *_rest = await ask(client, message="Fine?")
+        assert meta["show_verdict"] is True
+        again = {"conversation_id": meta["conversation_id"]}
+        support.serve(lambda request: support.openai_text("See the codes [E99]."))
+        assert (await ask(client, message="Fine?", **again))[0]["show_verdict"] is True
+        assert (await ask(client, message="Sure?", **again))[0]["show_verdict"] is False
+        stored = (await client.get(f"/api/ai/conversations/{again['conversation_id']}")).json()
+        beside = stored["messages"][1]["meta"]
+        assert beside["show_verdict"] is True and beside["invalid_citations"] == ["E99"]
+        assert "ago)" not in json.dumps([row["content"] for row in stored["messages"]]
+                                        + [beside["verdict"]]), stored
+        # Another car with another danger is news.
+        scan({"747": [("C0040", "8B")]}, vin=OTHER_VIN)
+        meta, *_rest = await ask(client, message="And this one?", **again)
+        assert meta["show_verdict"] is True and "C0040" in json.dumps(meta["verdict"])
+
+    support.run(app, body)
+
+
+def test_a_failed_delete_takes_nothing_away_and_a_title_holds_no_part_of_a_vin():
+    app = _start(persist_conversations=True, redact_vin=False)
+
+    async def body(client):
+        meta, *_rest = await ask(client, message="x" * 50 + " " + VIN)
+        found = meta["conversation_id"]
+        listing = (await client.get("/api/ai/conversations")).json()["conversations"]
+        assert VIN[:6] not in listing[0]["title"], listing
+        remove, Store.ai_delete_conversation = Store.ai_delete_conversation, lambda *_args: None
+        try:
+            failed = await client.delete(f"/api/ai/conversations/{found}", headers=support.HEADERS)
+        finally:
+            Store.ai_delete_conversation = remove
+        assert failed.status_code == 503
+        meta, *_rest = await ask(client, message="More", conversation_id=found)
+        assert meta["conversation_reset"] is False
+        assert len((await client.get(f"/api/ai/conversations/{found}")).json()["messages"]) == 4
+
+    support.run(app, body)
+
+
+def test_a_conversation_of_an_older_version_still_opens():
+    app = _start()
+    Store().close()
+    with sqlite3.connect(db_path()) as conn:
+        conn.execute("ALTER TABLE ai_messages DROP COLUMN meta")
+        conn.execute("INSERT INTO ai_conversations VALUES ('old', '2024', '2024', 'Hello')")
+        conn.executemany("INSERT INTO ai_messages (conversation_id, ts, role, content)"
+                         " VALUES ('old', '2024', ?, ?)",
+                         [("user", "Hello"), ("assistant", "Hi.")])
+
+    async def body(client):
+        stored = (await client.get("/api/ai/conversations/old")).json()
+        assert [row["content"] for row in stored["messages"]] == ["Hello", "Hi."]
+        assert stored["messages"][1]["meta"] is None
+        meta, *_rest = await ask(client, message="Go on", conversation_id="old")
+        assert meta["history_messages"] == 2
+
+    support.run(app, body)
 
 
 def test_earlier_answers_about_the_car_need_the_same_consent_as_its_data():
@@ -552,9 +745,9 @@ def test_a_safety_flag_outweighs_a_ready_verdict():
 
     engine = ChatEngine(FakeProvider(), config=AIConfig(provider="fake", model="fake-1"),
                         verdict={"level": "READY", "reasons": []}, flags=["brake fault"])
-    assert engine._conflict("Your car is safe to drive.")
+    assert engine.conflict("Your car is safe to drive.")
     engine.flags = []
-    assert not engine._conflict("Your car is safe to drive.")
+    assert not engine.conflict("Your car is safe to drive.")
 
 
 def test_a_check_and_a_scan_are_judged_by_their_dates():

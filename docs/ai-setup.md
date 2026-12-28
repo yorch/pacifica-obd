@@ -123,7 +123,7 @@ copies an environment override into the file: `PACIFICA_OBD_AI_PROVIDER`,
 | Send bus data to a remote model | off | Required before any vehicle data can reach a non-local provider. |
 | Redact VIN before egress | on | Replaces the VIN (ASCII and F190 hex) with a stable pseudonym. |
 | Allow the assistant to read the live bus | off | Live reads need this **and** an idle bus and a per-turn cap. |
-| Save conversations locally (opt-in) | off | Persists turns to the local SQLite DB (never to a provider). |
+| Save conversations locally (opt-in) | off | Persists turns to the local SQLite DB. See [Saved conversations](#saved-conversations). |
 | Local models only | off | Refuses any remote provider outright. |
 
 ## Endpoints
@@ -140,6 +140,7 @@ copies an environment override into the file: `PACIFICA_OBD_AI_PROVIDER`,
 | GET | `/api/ai/models` | Model list for the configured (or a candidate) provider. |
 | GET | `/api/ai/conversations` | Stored conversations (opt-in only; empty otherwise). |
 | GET | `/api/ai/conversations/{conversation_id}` | One stored conversation. |
+| DELETE | `/api/ai/conversations/{conversation_id}` | Delete one stored conversation. |
 | DELETE | `/api/ai/conversations` | Delete every stored conversation. |
 | GET | `/api/ai/what-will-be-sent` | Exactly what the next request would send, from query parameters. Nothing is sent. |
 | POST | `/api/ai/what-will-be-sent` | The same from a JSON body shaped like the send request, including `checks` (a pre-trip check's results), plus `task` and `context`. Nothing is sent. |
@@ -156,6 +157,25 @@ token.
 With `--no-log` (or `PACIFICA_OBD_NO_LOG=1`) the assistant still works, but
 neither its token usage nor its conversations are saved, even if saving
 conversations is turned on. Deleting stored conversations still works.
+
+## Saved conversations
+
+Turn on **Save conversations on this computer** in Settings. From then on
+**Saved conversations** on the Assistant screen lists them, newest first, to open,
+continue or delete.
+
+- Opening one only reads this computer's database. Asking the next question sends
+  its latest messages to the chosen provider again, as in any conversation; with
+  car data off for a remote provider they are left out, because they may repeat it.
+- Each message shows when it was written. What this tool showed beside an answer,
+  its own verdict and any warning about the answer, is saved and shown again,
+  without words such as "2 hours ago" that would no longer be true.
+  Conversations saved by an older version have only the text.
+- The car may have changed since: the next question uses the newest scan.
+- Saving can be turned off again. What is already saved can still be opened and
+  continued. The new messages are not saved, also not if saving is turned on
+  later; until the server stops they still belong to the conversation, and are
+  marked "Not saved" when it is opened.
 
 ## Base-URL rules
 
