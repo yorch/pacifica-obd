@@ -85,6 +85,7 @@ NAV: list[dict[str, Any]] = [
         "items": [
             ("Home", "docs/index.md"),
             ("Getting started", "docs/getting-started.md"),
+            ("Screenshots", "docs/screenshots.md"),
             ("Command reference", "docs/usage.md"),
         ],
     },

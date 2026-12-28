@@ -25,9 +25,10 @@ uv sync --extra web     # also the web UI
 
 ## Web UI
 
-![pacifica-obd web UI in demo mode, showing the Live data screen with five gauges](docs/images/web-ui.png)
+[![Dashboard of the web UI in demo mode, with the result of a pre-trip check](docs/images/dashboard.webp)](docs/screenshots.md)
 
-*The Live data screen in demo mode — synthetic adapter, no car attached.*
+*The Dashboard in demo mode: a made-up car, no adapter attached.
+**[See all screenshots](docs/screenshots.md)**, including phone and terminal UI.*
 
 Try it with no car and no adapter:
 
@@ -162,6 +163,7 @@ uv run ruff check
 uv run python tests/run_all.py          # every tests/test_*.py, in parallel
 node tests/browser/smoke.js             # web UI in a real browser (needs playwright)
 node tests/browser/guards.js            # expert screens: nothing stale is ever sent
+node tools/screenshots/take.js          # take the pictures in docs/images/ again
 ```
 
 ## Layout
@@ -179,7 +181,7 @@ src/pacifica_obd/
   store.py  report.py  private_files.py  didsweep.py
 docs/                        documentation, published by tools/build_site.py
 tests/                       standalone test scripts, run_all.py, browser/
-tools/                       site builder and code generators
+tools/                       site builder, screenshots and code generators
 ```
 
 See [`AGENTS.md`](AGENTS.md) for conventions and hardware facts, and

@@ -62,6 +62,8 @@ docs/
   enhanced-diagnostics.md  roadmap P0–P6 toward manufacturer-aware UDS
   vehicle-support.md       cross-year/hybrid support matrix + profile design
   web-ui.md                web UI + AI layer design record
+  screenshots.md           gallery of docs/images/*.webp; after a visible UI change run
+                           `node tools/screenshots/take.js` (demo data only, never a real car)
 ```
 
 ## Architecture / separation of concerns
