@@ -112,6 +112,46 @@ async function expiredWrite(browser) {
   check(!page.sent.length, "an expired write is not sent");
 }
 
+// The whole repair: first scan, clear, second scan, result. Leaves the screen meanwhile.
+async function repair(browser) {
+  const page = await open(browser, "/repairs");
+  page.setDefaultTimeout(30000);
+  await page.getByLabel("What are you repairing?").fill("Misfire <b>");
+  await page.getByRole("button", { name: "Start the repair" }).click();
+  await page.locator("h1", { hasText: "Misfire <b>" }).waitFor();
+  await page.goto(`${BASE}/#/help`);
+  await page.goto(`${BASE}/#/`);
+  await page.locator(".banner", { hasText: "Repair in progress" }).getByText("Open").click();
+  await page.getByRole("button", { name: "Check the result" }).waitFor();
+  check(true, "the first scan goes on while another screen is open");
+
+  await page.locator("summary", { hasText: "Clear the engine codes" }).click();
+  await page.getByRole("button", { name: "Review the codes to clear" }).click();
+  await page.getByText("This is what would be erased").waitFor();
+  check(/P0300/.test(await cardOf(page, "2. Do the work").innerText()), "the codes are listed first");
+  check(!page.sent.length, "reviewing clears nothing");
+  await page.getByRole("button", { name: "Confirm and send" }).click();
+  const commit = page.locator(".modal .btn--commit");
+  check(await commit.isDisabled(), "clearing needs a typed confirmation");
+  await page.locator(".modal input").fill("CLEAR");
+  await commit.click();
+  await page.getByText("The car confirmed that it cleared").waitFor();
+  check(page.sent.length === 1, "the clear is sent exactly once");
+  check(!(await page.getByRole("button", { name: "Review the codes to clear" }).count()),
+    "it cannot be cleared again before the result is checked");
+
+  await page.getByRole("button", { name: "Check the result" }).click();
+  await page.locator(".card .verdict__word").waitFor();
+  const text = await cardOf(page, "Result").first().innerText();
+  check(/still there/.test(text) && /Self-tests not finished/i.test(text) && !/fixed/i.test(text),
+    "the result names what is left and does not say fixed");
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/repair.png`, fullPage: true });
+  await page.getByRole("button", { name: "Close repair" }).click();
+  await page.locator(".modal").getByRole("button", { name: "Close repair" }).click();
+  await page.getByRole("button", { name: "Open again" }).waitFor();
+  check(!page.problems.length, `a repair works from start to end ${page.problems.join("; ")}`);
+}
+
 async function batteryGuesses(browser) {
   const page = await open(browser, "/battery");
   const value = (id) => page.locator(`#${id}`).inputValue();
@@ -152,12 +192,14 @@ async function batteryGuesses(browser) {
   const server = await startServer(home);
   const browser = await chromium.launch();
   try {
-    await Promise.all(Object.entries({ lockout, staleKey, ignoredIds, expiredWrite, batteryGuesses })
-      .map(async ([name, run]) => {
-        try { await run(browser); } catch (error) {
-          check(false, `${name}: ${error.message.split("\n")[0]}`);
-        }
-      }));
+    const step = async ([name, run]) => {
+      try { await run(browser); } catch (error) {
+        check(false, `${name}: ${error.message.split("\n")[0]}`);
+      }
+    };
+    await Promise.all(Object.entries({ lockout, staleKey, ignoredIds, expiredWrite,
+      batteryGuesses }).map(step));
+    await step(["repair", repair]);     // needs the adapter for itself
   } finally {
     await browser.close();
     server.kill();

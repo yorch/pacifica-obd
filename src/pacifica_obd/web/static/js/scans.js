@@ -18,7 +18,9 @@ const NOTHING = { check: null, checkError: null, codes: null, modules: null, ide
 
 export const scans = {
   ...NOTHING,
-  running: null,       // {kind: "check" | "scan", text, fraction, started, options}
+  running: null,       // {kind: "check" | "scan" | "repair", text, fraction, started, options,
+                       //  repair: its ID}
+  repair: null,        // how the last scan of a repair ended: {id, added, cancelled, error}
   log: [],             // the module scan's log: {at, text, status}
   // check:    {at, verdict, scan, readiness, problems, engineKey, earlier}
   // codes:    {at, rows, last}; every row says when it was read
@@ -114,17 +116,17 @@ export function cancelScan() { return task.cancel(); }
 // check or a scan is using it.
 export function blockedByScan() {
   if (!scans.running) return false;
-  const what = scans.running.kind === "check" ? "The pre-trip check on the Dashboard"
-    : "The scan on Modules & codes";
+  const what = { check: "The pre-trip check on the Dashboard", repair: "The scan of a repair",
+    scan: "The scan on Modules & codes" }[scans.running.kind];
   toast(`${what} is still running. Wait for it, or press Stop at the top of the page.`, "warn");
   return true;
 }
 
-function begin(kind, text, options = null) {
+function begin(kind, text, options = null, repair = null) {
   if (blockedByScan()) return false;
   noteReconnect();
   task.begin();
-  scans.running = { kind, text, fraction: 0, started: Date.now(), options };
+  scans.running = { kind, text, fraction: 0, started: Date.now(), options, repair };
   tell();
   return true;
 }
@@ -242,6 +244,45 @@ export async function runCheck() {
   } finally {
     finish();
   }
+}
+
+/* ------------------------------------------------------ the scans of a repair */
+
+// The server stores the result with the repair; the screen reads it from there.
+export async function runRepairScan(id, kind) {
+  if (!begin("repair", "Reading the engine…", null, id)) return;
+  scans.repair = null;
+  const { started } = scans.running;
+  onEvent = (event, job) => {
+    if (waiting(job)) { show(WAITING, 0); return; }
+    // A repair can start from an older scan of one network; the bar is then only rough.
+    const inside = scanFraction(event, { buses: ["can-c", "can-ihs"], readsAfter: true });
+    if (event.request_id) {
+      show(`Reading the car's modules (${busLabel(event.bus)}, ${event.request_id})…`,
+        0.05 + 0.95 * (inside ?? 0));
+    }
+  };
+  announce("The scan has started.");
+  let outcome = null;
+  try {
+    const result = await task.step("repair-scan", () => api.repairScan(id, kind));
+    outcome = { id, added: Boolean(result?.added), cancelled: task.cancelled };
+    learnVins([result?.repair?.vin], started);
+    announce(outcome.added ? "The scan has finished and is saved with the repair."
+      : "The scan ended without a result.");
+  } catch (error) {
+    outcome = { id, added: false, cancelled: false, error };
+    announce(`The scan failed. ${plainError(error)}`);
+  } finally {
+    scans.repair = outcome;
+    finish();
+  }
+}
+
+// After codes were cleared: nothing read before says how the car is now.
+export function forgetResults() {
+  forget();
+  tell();
 }
 
 // What was read since the last check and does not agree with it, as sentences.

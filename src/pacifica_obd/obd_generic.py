@@ -269,23 +269,47 @@ def unread_codes() -> dict:
             "read": {kind: NOT_READ for kind in CODE_KINDS}, "total": None}
 
 
-def clear_codes(conn) -> dict:
+def moving_reason(conn) -> str | None:
+    """Why codes must not be cleared now, or None if the car stands with the engine off.
+
+    Not being able to tell is a reason too. The vehicle speed counts because a hybrid
+    drives with its engine off.
+    """
+    for name, request, size, moving in (
+            ("ENGINE_SPEED_CHECK", "010C", 2, "The engine is running. Switch it off, but leave "
+             "the ignition on."),
+            ("VEHICLE_SPEED_CHECK", "010D", 1, "The car is moving. Stop it first.")):
+        _status, payloads, _value = _ask(conn, _raw_command(name, name, request))
+        values = [data[2:2 + size] for data in payloads
+                  if len(data) >= 2 + size and data[1] == int(request[2:], 16)]
+        if not values:
+            return ("It could not be confirmed that the car is standing still with the engine "
+                    "off. Leave the ignition on and try again.")
+        if any(any(value) for value in values):
+            return moving
+    return None
+
+
+def clear_codes(conn, *, authorize=None) -> dict:
     """Send mode 04 **once** and report what the car said, then re-read.
 
     ``{"cleared": bool, "status", "reason", "after": read_codes|None}``. ``cleared``
     is True only for a positive reply from every module that answered. Callers own
-    the confirmation; nothing here asks.
+    the confirmation; nothing here asks. ``authorize()`` is called right before the
+    request goes out and raises to stop it.
     """
     import obd
 
     require_link(conn)
+    if authorize is not None:
+        authorize()
     response = conn.query(obd.commands.CLEAR_DTC, force=True)
     payloads, lost = _payloads(getattr(response, "messages", None) or [])
     accepted = [data for data in payloads if data[:1] == b"\x44"]
     refused = [data for data in payloads if data[:1] == b"\x7f" and data[2:3] != b"\x78"]
     result = {"cleared": bool(accepted) and not refused and not lost, "status": OK, "reason": None,
               "after": None}
-    if refused:
+    if refused and not lost:
         nrc = "%02X" % refused[0][2] if len(refused[0]) > 2 else None
         result["status"] = NEGATIVE
         result["reason"] = (
@@ -298,7 +322,10 @@ def clear_codes(conn) -> dict:
         result["reason"] = ("The car did not confirm the request, so the codes may still be "
                             "there. Read them again to check.")
     if accepted:
-        result["after"] = read_codes(conn)
+        try:
+            result["after"] = read_codes(conn)
+        except AdapterError:  # what the car confirmed stays true
+            pass
     return result
 
 

@@ -116,6 +116,19 @@ diagnostic session. This is **experimental and has not been verified on a
 vehicle**. A wrong key or value can lock or damage a module, and this tool cannot
 undo a write.
 
+### Before and after a repair
+
+The web UI's **Repairs** screen scans the car before you start, keeps the repair open
+while you work, scans the same modules again afterwards and shows what changed. A code
+that is gone is reported as gone, not as fixed: it may have been cleared, or its test may
+not have run again yet.
+
+With `--allow-writes`, a repair can also clear the **engine's** codes (as `dtc --clear`
+does). It is offered only after a finished first scan of the same car, with the engine
+off, and after you review the codes and type `CLEAR`. The codes, freeze frame and
+self-tests are saved with the repair first. Brake, airbag and body modules keep their
+codes. This has not been verified on a vehicle.
+
 ## Local storage and privacy
 
 Runs are logged to a SQLite database (`pacifica.db`) and a JSONL log

@@ -21,13 +21,15 @@ from datetime import datetime, timedelta, timezone
 from pacifica_obd.profiles import year_from_vin
 from pacifica_obd.store import Store
 from pacifica_obd.uds import DTC_STATUS_BITS, dtc_state
-from pacifica_obd.web.bus import FAKE_VIN, FakeAdapter, FakeBackend, FakeOBD, FakeStatus
+from pacifica_obd.web.bus import (
+    FAKE_VIN, FakeAdapter, FakeBackend, FakeOBD, FakeStatus, _FakeResp)
 
 # One honest signpost for screenshots and for a user poking at the API.
 DEMO_VIN = FAKE_VIN
 
 #: Trouble-code replies: ``5902FF`` then code, failure type and status byte.
 _P0300_ACTIVE = "5902FF" "0300" "00" "8B"      # failing now, confirmed, lamp on
+_P0300_UNTESTED = "5902FF" "0300" "00" "50"    # just cleared: its test has not run yet
 _U0100_HISTORY = "5902FF" "C100" "00" "20"     # failed since the last clear, fine now
 _NO_CODES = "5902FF"
 
@@ -102,6 +104,34 @@ def _demo_battery_dids() -> dict[str, dict[int, str]]:
     }
 
 
+class DemoOBD(FakeOBD):
+    """The demo engine: codes can be cleared, and it then behaves like a car that was.
+
+    The live values show a running engine. The two checks before clearing find it off,
+    or that step could never be tried here.
+    """
+
+    def __init__(self, adapter: FakeAdapter, **kwargs):
+        super().__init__(**kwargs)
+        self._adapter = adapter
+
+    def query(self, command, force: bool = False):
+        name = getattr(command, "name", "")
+        fixed = {"ENGINE_SPEED_CHECK": "410C0000", "VEHICLE_SPEED_CHECK": "410D00",
+                 "CLEAR_DTC": "44"}.get(name)
+        if fixed is None:
+            return super().query(command, force)
+        self.queried.append(name)
+        if name == "CLEAR_DTC":
+            # The permanent code stays until the engine has tested itself again.
+            self.values.update(STATUS=FakeStatus(), GET_DTC=[])
+            self.values["STATUS"].DTC_count = 0
+            self.values["STATUS"].misfire.complete = False
+            self.replies = {"020200": "4202000000"}
+            self._adapter.dtcs["7E0"] = _P0300_UNTESTED
+        return _FakeResp(None, fixed)
+
+
 def demo_backend() -> FakeBackend:
     """The synthetic adapter used by ``--demo`` (and by the tests).
 
@@ -118,7 +148,7 @@ def demo_backend() -> FakeBackend:
         require_unlock=True,
     )
     misfire = [("P0300", "Random/Multiple Cylinder Misfire Detected")]
-    conn = FakeOBD(vin=DEMO_VIN, values={
+    conn = DemoOBD(adapter, vin=DEMO_VIN, values={
         "STATUS": FakeStatus(mil=True), "GET_DTC": misfire, "GET_PERMANENT_DTC": misfire,
     }, replies={  # the freeze frame stored with P0300: 1,726 rpm at 50 km/h, warm engine
         "020200": "4202000300", "020400": "42040066", "020500": "4205007B",

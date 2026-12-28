@@ -425,6 +425,7 @@ READ
   Dashboard        #/
   Live data        #/live
   Modules & DTCs   #/modules
+  Repairs          #/repairs          (before/after, see §3.16)
   DIDs / ID block  #/dids
   HV battery       #/battery          (PHEV-focused; see §8)
 GUARDED
@@ -529,15 +530,12 @@ button that cancels the current job. This mirrors the TUI's status line and
   - Per-DTC: the code, failure type, status, flags as pills, the bundled
     description from `pacifica_data.dtc_text`, and an **Explain with AI** button
     (§5.9).
-  - **Clear DTCs** for the generic PCM path — behind the guarded confirm (§4.5)
-    and clearly labelled with the freeze-frame/readiness warning the CLI prints.
   - **Module map** view (offline, no adapter) from `pacifica_data` + an optional
     external ECU DB.
 - **Endpoints:** `POST /api/uds/modules`, `POST /api/uds/dtc-all`,
   `GET /api/uds/module-map`, `GET /api/obd/dtc`, `GET /api/db/dtcs`.
-  (`POST /api/obd/dtc/clear` was drafted here; it does not exist —
-  `routes/obd.py` deliberately has no clear route, so clearing stays a CLI/TUI
-  action.)
+  (`POST /api/obd/dtc/clear` was drafted here; it does not exist. In the web UI,
+  codes are cleared only as a guarded step of a repair, §3.16.)
 - **States:**
   - *Empty:* "No modules responded." + the CLI's diagnostic hint (ignition on?
     bus correct? SGW?).
@@ -866,6 +864,25 @@ stays `false` and each DID still wants a hand check in the Raw console.
   cancel semantics. Fully offline. Contextual links are reachable from every
   error state ("why did this refuse?").
 
+### 3.16 Repairs — `#/repairs`
+
+- **Purpose:** answer "did the repair work?" without overclaiming.
+- **Flow:** name the repair → first scan (or adopt a stored one) → do the work, days if
+  needed → optionally clear the engine's codes → second scan of the same range → result.
+  "After" can be repeated; the first scan is fixed once an "after" or a clear exists.
+- **Result** (`web/repairs.py`, pure): each code is *still there*, *new*, *cannot tell*
+  (a module was unread on one side, or the code's test has not run again), *not active now*, or *gone*. The generic engine lists
+  and the engine module are merged, so one fault is one row. "Fixed" is never used.
+- **One car:** a scan from a car with another VIN is refused; a missing VIN is a warning.
+- **Clearing** (`clear_router` in `routes/repairs.py`, registered only with
+  `--allow-writes`): needs a finished first scan, a VIN that matches, engine speed and
+  vehicle speed 0, a single-use token and the typed word `CLEAR`. Car, engine and codes are
+  checked again right before the one transmit, and the evidence is stored before it. After
+  a clear that worked or was unclear, every repair of that car refuses another one until a
+  scan has read the engine's list. Permanent codes alone are not offered. Module codes (UDS `14`) are out of
+  scope: they usually need the Security Gateway bypass and one confirmation per module.
+- **Stored in** `repairs` and `repair_steps`; the scans are ordinary sessions.
+
 ---
 
 ## 4. HTTP + streaming API
@@ -937,7 +954,6 @@ Legend: **R** = read-only, **W** = write/guarded, **S** = streaming.
 | Method | Path | Wraps |
 |---|---|---|
 | GET | `/api/obd/dtc` | `dtc` |
-| POST | `/api/obd/dtc/clear` | `dtc --clear` (**W**) |
 | GET | `/api/obd/live` | `live` |
 | GET | `/api/obd/pids` | supported PIDs (picker) |
 | GET | `/api/obd/readiness` | `readiness` |
@@ -1031,6 +1047,11 @@ Legend: **R** = read-only, **W** = write/guarded, **S** = streaming.
 | GET | `/api/reports/{id}/download/{fmt}` | json/xml/html |
 | GET | `/api/reports/{id}/zip` | zip of all formats (stdlib `zipfile`) |
 | POST | `/api/reports/compare` | two sessions → diff |
+| GET/POST | `/api/repairs` | list repairs / start one (`session_id` adopts a stored scan) |
+| GET | `/api/repairs/{id}` | its steps and the comparison |
+| POST | `/api/repairs/{id}/scan` | `before` or `after` scan |
+| POST | `/api/repairs/{id}/close`, `/reopen` | close or reopen |
+| POST | `/api/writes/clear-codes`, `/confirm` | mode `04`, inside a repair (**W**) |
 
 **Settings / dataset / AI**
 

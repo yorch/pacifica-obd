@@ -275,6 +275,7 @@ def create_app(settings: Settings | None = None, *, worker: BusWorker | None = N
     from pacifica_obd.web.routes import live as live_routes
     from pacifica_obd.web.routes import obd as obd_routes
     from pacifica_obd.web.routes import raw as raw_routes
+    from pacifica_obd.web.routes import repairs as repair_routes
     from pacifica_obd.web.routes import reports as report_routes
     from pacifica_obd.web.routes import security as security_routes
     from pacifica_obd.web.routes import settings as settings_routes
@@ -291,6 +292,7 @@ def create_app(settings: Settings | None = None, *, worker: BusWorker | None = N
     app.include_router(battery_routes.router, prefix="/api")
     app.include_router(db_routes.router, prefix="/api")
     app.include_router(report_routes.router, prefix="/api")
+    app.include_router(repair_routes.router, prefix="/api")
     app.include_router(settings_routes.router, prefix="/api")
     app.include_router(ai_routes.router, prefix="/api")
     # Security explain/seed/preview are reads of the bus; always available.
@@ -330,6 +332,7 @@ def create_app(settings: Settings | None = None, *, worker: BusWorker | None = N
     else:
         app.include_router(security_routes.unlock_router, prefix="/api")
         app.include_router(write_routes.router, prefix="/api")
+        app.include_router(repair_routes.clear_router, prefix="/api")
 
     # Any unmatched /api path is a documented 404 envelope, for every method: the
     # static mount below would otherwise answer a stray POST with a bare 405.

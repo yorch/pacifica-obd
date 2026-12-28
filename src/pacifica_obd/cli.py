@@ -505,6 +505,10 @@ def _clear_codes(args: argparse.Namespace, conn, codes: dict) -> dict | None:
         return result
     if result["cleared"]:
         console.print("[green]The car confirmed that it cleared its codes.[/green]")
+        if result["after"] is None:
+            console.print("[yellow]The connection was lost before the codes could be read "
+                          "again.[/yellow]")
+            return result
         console.print("[bold]Read again after clearing:[/bold]")
         _render_all_codes(result["after"])
     else:
