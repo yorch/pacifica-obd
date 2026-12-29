@@ -673,6 +673,58 @@ async function live(page) {
   check(true, "a stored session replays, and says it is a replay");
 }
 
+// Miles and Fahrenheit: a choice of this browser that every measured value follows.
+async function usUnits(browser) {
+  const page = await newPage(browser);
+  await page.open("/settings");
+  await page.locator("#units").selectOption("us");
+  await page.locator("#units-save").click();
+  await page.open("/settings");
+  check(await page.locator("#units").inputValue() === "us", "the units are kept after a reload");
+  const shown = await page.evaluate(async () => {
+    const { measured, measuredText } = await import("/js/format.js");
+    const { rangeFor } = await import("/js/vehicle.js");
+    return JSON.stringify([measured(0, "degC"), measured(-40, "|C"), measured(100, "kph"),
+      measured(160.9344, "kilometer"), measured(null, "degC"), measured(12.4, "volt"),
+      measuredText(101, "kPa"), rangeFor("SPEED"), rangeFor("COOLANT_TEMP", "°F"),
+      rangeFor("RPM")]);
+  });
+  check(shown === JSON.stringify([{ value: 32, unit: "°F" }, { value: -40, unit: "°F" },
+    { value: 62.14, unit: "mph" }, { value: 100, unit: "mi" }, { value: null, unit: "°F" },
+    { value: 12.4, unit: "V" }, "101 kPa", { min: 0, max: 150, unit: "mph", warn: 81 },
+    { min: -40, max: 270, unit: "°F", warn: 212, redline: 226 },
+    { min: 0, max: 7000, warn: 5500, redline: 6200, unit: "rpm" }]),
+  `values and scales are converted, and only those (${shown})`);
+  await page.open("/live");
+  await page.locator("#live-start").click();
+  const speed = page.locator('[data-signal="SPEED"] svg[aria-label*="mph"]');
+  const coolant = page.locator('[data-signal="COOLANT_TEMP"] svg[aria-label*="°F"]');
+  await page.waitForFunction(() => /: 1[6-9]\d/.test(document
+    .querySelector('[data-signal="COOLANT_TEMP"] [aria-label]')?.getAttribute("aria-label") || ""),
+  null, { timeout: 15000 });
+  check(await speed.count() + await coolant.count() === 2,
+    "the live gauges show mph and °F, and the coolant is near 190 °F");
+  const saving = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Export CSV" }).click();
+  const csv = require("fs").readFileSync(await (await saving).path(), "utf8").split("\n")[0];
+  check(/\(mph\)/.test(csv) && /\(°F\)/.test(csv), `the export names the units (${csv})`);
+  await page.locator("#record-bar button", { hasText: "Stop" }).click();
+  await page.locator("#live-start").waitFor();
+  await page.open("/");
+  await page.locator("#check-run").click();
+  await page.getByRole("button", { name: "Show the conditions when it was stored" })
+    .click({ timeout: 30000 });
+  await page.getByText("31.07 mph").waitFor();
+  check(!/km\/h|°C/.test(await page.locator("#view").innerText()), "the freeze frame is in mph");
+  await page.open("/battery");
+  await page.getByRole("button", { name: "Read the battery" }).click();
+  await page.getByText("Coldest cell").waitFor({ timeout: 15000 });
+  const battery = await page.locator(".grid--kpi").innerText();
+  check(/°F/.test(battery) && !/°C/.test(battery), "the battery temperatures are in °F");
+  check(!page.problems.length, `the units raise no error ${page.problems.join("; ")}`);
+  await page.context().close();
+}
+
 async function assistant(page) {
   await page.open("/assistant");
   const box = await page.locator("#assistant-message").boundingBox();
@@ -873,7 +925,7 @@ async function focus(browser) {
     check(!page.problems.length, `no console errors while using it ${page.problems.join("; ")}`);
     for (const run of [modules, scanProgress, reconnected, leaveDuringCheck, leaveDuringScan,
       leaveDuringCapture, oneLatestScan,
-      stoppedWithoutVin, radioWithoutCodes, unplugged]) {
+      stoppedWithoutVin, radioWithoutCodes, usUnits, unplugged]) {
       await step(run.name, () => run(browser));
     }
     await step("phone battery", () => phoneBattery(browser));

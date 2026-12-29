@@ -99,13 +99,46 @@ const UNIT_TEXT = {
   percent: "%", revolutions_per_minute: "rpm", kph: "km/h", kilometer_per_hour: "km/h",
   "kilometer / hour": "km/h", volt: "V", volts: "V", ampere: "A", kilopascal: "kPa",
   grams_per_second: "g/s", gps: "g/s", second: "s", minute: "min", kilometer: "km",
-  degree: "°", liters_per_hour: "L/h", count: "",
+  "km/h": "km/h", km: "km", degree: "°", liters_per_hour: "L/h", count: "",
 };
 
 export function unitText(unit) {
   if (unit === null || unit === undefined) return "";
   const known = UNIT_TEXT[String(unit).toLowerCase()];
   return known === undefined ? String(unit) : known;
+}
+
+// Miles and Fahrenheit, if chosen in Settings. Only what a screen shows is converted:
+// the server and the database stay metric.
+const UNITS_KEY = "pacifica-obd.units";
+const US_UNITS = {
+  "°C": ["°F", (value) => value * 9 / 5 + 32],
+  "km/h": ["mph", (value) => value / 1.609344],
+  km: ["mi", (value) => value / 1.609344],
+};
+let units = "metric";
+try { if (localStorage.getItem(UNITS_KEY) === "us") units = "us"; } catch { /* no storage */ }
+
+// Read once per page: another tab must not change the unit under a running chart.
+export const unitChoice = () => units;
+
+export function setUnitChoice(choice) {
+  units = choice === "us" ? "us" : "metric";
+  localStorage.setItem(UNITS_KEY, units);
+}
+
+// A value of the server in the units to show: {value, unit}.
+export function measured(value, unit) {
+  const name = unitText(unit);
+  const to = units === "us" ? US_UNITS[name] : null;
+  if (!to) return { value, unit: name };
+  return { value: typeof value === "number" ? Math.round(to[1](value) * 100) / 100 : value,
+           unit: to[0] };
+}
+
+export function measuredText(value, unit) {
+  const shown = measured(value, unit);
+  return `${valueText(shown.value)} ${shown.unit}`.trim();
 }
 
 export function unitOf(value) {

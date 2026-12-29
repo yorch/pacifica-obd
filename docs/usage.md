@@ -748,6 +748,11 @@ and can be stopped from the Live screen. Asking to record when nothing could be
 saved (`--no-log`, or the database cannot be written) fails with
 `recording_unavailable`; turn saving off to only watch.
 
+**Units.** Speeds, distances and temperatures are shown in km/h, km and °C. Under
+Settings → Units you can choose mph, miles and °F instead. The choice is kept in that
+browser and covers live data (with its CSV export), freeze frames and the hybrid
+battery. The database, reports, the assistant and the CLI stay metric.
+
 **On a phone.** The computer stays plugged into the car and the phone shows the
 screens. Both must be on the same Wi-Fi:
 

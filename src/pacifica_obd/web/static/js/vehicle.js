@@ -4,6 +4,7 @@
 // beside them, so this is the one place that wording lives.
 
 import { api } from "./api.js";
+import { measured } from "./format.js";
 
 /* ----------------------------------------------------------------- buses */
 
@@ -131,10 +132,24 @@ const RANGES = {
   ELM_VOLTAGE: { min: 8, max: 16, unit: "V" },
 };
 
+// What a known value is measured in when the server does not say.
+export const metricUnit = (name) => RANGES[name]?.unit;
+
 // `values` widens an unknown signal's scale so it is never pegged at a made-up end.
 export function rangeFor(name, unit, values = []) {
   const known = RANGES[name];
-  if (known) return { ...known, unit: unit || known.unit };
+  if (known) {
+    const shown = measured(null, known.unit).unit;
+    if (shown === known.unit) return { ...known, unit: unit || shown };
+    // Round ends, a little outside the converted ones.
+    const at = (value) => measured(value, known.unit).value;
+    const range = { min: Math.floor(at(known.min) / 10) * 10,
+      max: Math.ceil(at(known.max) / 10) * 10, unit: unit || shown };
+    for (const zone of ["warn", "redline"]) {
+      if (known[zone] !== undefined) range[zone] = Math.round(at(known[zone]));
+    }
+    return range;
+  }
   const numbers = values.filter((v) => typeof v === "number" && Number.isFinite(v));
   const low = Math.min(0, ...numbers);
   const high = Math.max(100, ...numbers);

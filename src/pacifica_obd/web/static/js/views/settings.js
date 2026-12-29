@@ -8,7 +8,7 @@ import {
   field, keyValues, loadingState, tonePill, dataTable, confirmDialog,
 } from "../components.js";
 import { article, configState, providerShort, savedProviders } from "../ai.js";
-import { readText } from "../format.js";
+import { readText, setUnitChoice, unitChoice } from "../format.js";
 import { busOptions } from "../vehicle.js";
 
 // Permission to send car data was given for one provider. When the server turned it off
@@ -41,10 +41,29 @@ export function render(root, ctx) {
       h("button.btn.btn--sm.btn--ghost", { type: "button", text: "Disconnect",
         onClick: () => connect(false) })),
       body: adapterHolder }),
+    card({ title: "Units", body: unitsForm() }),
     card({ title: "Default network", body: busHolder }),
     card({ title: "Serial ports on this computer", body: portsHolder }),
     card({ eyebrow: "Dataset", title: "Bundled pacifica.json", body: datasetHolder }),
     card({ eyebrow: "Data", title: "Local files", body: dataHolder }));
+
+  /* --------------------------------------------------------------- units */
+
+  function unitsForm() {
+    const choice = select({ id: "units", label: "Show speed, distance and temperature in",
+      value: unitChoice(), options: [{ value: "metric", label: "km/h, km and °C" },
+        { value: "us", label: "mph, miles and °F" }] });
+    return h("div.stack", null, h("div.row", null, choice,
+      h("button.btn", { type: "button", id: "units-save", text: "Save", onClick: () => {
+        try {
+          setUnitChoice(choice.querySelector("select").value);
+          toast("Units saved");
+        } catch { toast("This browser does not keep settings, so the units go back to metric "
+          + "when the page is reloaded.", "warn", 0); }
+      } })),
+    h("p.sub", { text: "For the values on the screens, in this browser. Saved data, reports and "
+      + "the assistant's answers stay in km/h, km and °C." }));
+  }
 
   /* -------------------------------------------------------------- safety */
 

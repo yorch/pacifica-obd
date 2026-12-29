@@ -10,7 +10,7 @@ import {
   banner, card, confirmDialog, dataTable, dtcList, emptyState, errorState, field, keyValues,
   loadingState, progressBar, select, stateText, toast, tonePill, verdict,
 } from "../components.js";
-import { dateTimeOf, plainError, sessionLabel, valueText, whenOf } from "../format.js";
+import { dateTimeOf, measuredText, plainError, sessionLabel, whenOf } from "../format.js";
 import { confirmSend } from "../outcome.js";
 import { navigate } from "../router.js";
 import { blockedByScan, cancelScan, forgetResults, runRepairScan, scans,
@@ -240,7 +240,7 @@ function oneRepair(root, ctx, id) {
     return h("details.module", null,
       h("summary", null, h("span", { text: `Freeze frame saved with ${freeze.dtc}` })),
       h("div.module-body", null, keyValues((freeze.params || []).map((row) =>
-        [row.name, `${valueText(row.value)} ${row.unit}`]))));
+        [row.name, measuredText(row.value, row.unit)]))));
   }
 
   /* ------------------------------------------------------------- result */
