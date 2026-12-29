@@ -273,9 +273,8 @@ async function leaveDuringCheck(browser) {
   check(true, "a check that finished on another screen is announced, and there on return");
   check(/What to do next[\s\S]*towed/.test(await page.locator(".verdict").innerText()),
     "the verdict says what to do next");
-  await held.end();
 
-  held = await holdScan(page);
+  held = await holdScan(page);       // replaces the first, which stays: see leaveDuringCapture
   // This time the engine has nothing to say, so only the earlier check knows the fault.
   await page.route("**/api/obd/dtc", (route) => route.fulfill({ json: { stored: [], pending: [],
     permanent: [], total: 0, read: { stored: "ok", pending: "ok", permanent: "ok" } } }));
@@ -301,6 +300,14 @@ async function leaveDuringCheck(browser) {
 // return. `hold` keeps the request open until it is let go.
 async function leaveDuringCapture(browser) {
   const page = await newPage(browser);
+  // One route for the whole test. Taking routes away while a status poll is on its way can
+  // leave a route that is added next without effect.
+  let statusVin = null;
+  await page.route("**/api/status", async (route) => {
+    const json = await (await route.fetch()).json();
+    if (statusVin) json.adapter.vin = statusVin;
+    await route.fulfill({ json });
+  });
   const hold = async (url, name) => {
     let letGo;
     const gate = new Promise((resolve) => { letGo = resolve; });
@@ -332,7 +339,6 @@ async function leaveDuringCapture(browser) {
   await go(page, "/help");
   letGo();
   await told(page, "The capture has finished");
-  await page.unrouteAll({ behavior: "wait" });
   await go(page, "/capture");
   await page.getByRole("link", { name: "Make a report" }).waitFor();
   check(/Capture complete/.test(await page.locator("#view").innerText()),
@@ -345,7 +351,6 @@ async function leaveDuringCapture(browser) {
   await go(page, "/help");
   letGo();
   await told(page, "The report is ready");
-  await page.unrouteAll({ behavior: "wait" });
   await go(page, "/reports");
   await page.locator("iframe.report-frame").waitFor();
   check(true, "a report that finished on another screen is open on return");
@@ -361,12 +366,8 @@ async function leaveDuringCapture(browser) {
     "the open page and the comparison are there after another screen");
 
   // The plug moves to another car, but the status still has the VIN read at connecting.
-  const statusVin = "2C4RC1BG0MR000001";
-  await page.route("**/api/status", async (route) => {
-    const json = await (await route.fetch()).json();
-    json.adapter.vin = statusVin;
-    await route.fulfill({ json });
-  });
+  const first = "2C4RC1BG0MR000001";
+  statusVin = first;
   await page.waitForResponse("**/api/status");
   const second = "2C4RC1BG0MR000009";
   await page.route("**/api/uds/capture", async (route) => {
@@ -385,7 +386,7 @@ async function leaveDuringCapture(browser) {
   await page.getByText("No report open").waitFor();
   check(true, "the report of the first car does not open by itself any more");
   await go(page, "/capture");
-  await page.getByLabel("VIN (optional)").fill(statusVin);
+  await page.getByLabel("VIN (optional)").fill(first);
   await page.getByRole("button", { name: "Start capture" }).click();
   await page.getByRole("button", { name: "Use the VIN I typed" }).waitFor();
   await go(page, "/help");
@@ -395,20 +396,16 @@ async function leaveDuringCapture(browser) {
   "the question which VIN is right is still there on return, and the typed VIN is not reused");
   const again = page.waitForRequest("**/api/uds/capture");
   await page.getByRole("button", { name: "Use the VIN I typed" }).click();
-  check((await again).postDataJSON().vin === statusVin, "its answer still sends the typed VIN");
+  check((await again).postDataJSON().vin === first, "its answer still sends the typed VIN");
   await page.locator(".progress").waitFor({ state: "hidden" });
-  await page.unrouteAll({ behavior: "wait" });
 
   // Another car: what was captured from the first one must not look like this one's.
-  await page.route("**/api/status", async (route) => {
-    const json = await (await route.fetch()).json();
-    json.adapter.vin = "2C4RC1BG0MR000002";
-    await route.fulfill({ json });
-  });
+  statusVin = "2C4RC1BG0MR000002";
   await go(page, "/capture");
   await page.getByText("Nothing captured yet").waitFor({ timeout: 10000 });
   check(true, "a capture of another car is dropped from the screen");
   check(!page.problems.length, `leaving a capture raises no error ${page.problems.join("; ")}`);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
   await page.context().close();
 }
 
@@ -752,7 +749,8 @@ async function assistant(page) {
   await page.locator(".bubble .verdict").waitFor();
   check(true, "the computed verdict is shown above the answer");
 
-  await send.waitFor();
+  // Send stays visible while the answer still arrives, but does nothing until it is done.
+  await page.locator("form [type=submit]:enabled", { hasText: "Send" }).waitFor();
   const event = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
   await page.route("**/api/ai/chat", (route) => route.fulfill({ contentType: "text/event-stream",
     body: event("meta", { context: "included", verdict: null, safety_flags: ["Active misfire"] })
