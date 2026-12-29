@@ -1,5 +1,6 @@
 // Reports (#/reports): make a report from the car or from a saved session, look at it,
-// print or download it, and compare two saved code scans.
+// print or download it, and compare two saved code scans. A report from the car is made in
+// scans.js, so leaving the screen does not stop it.
 
 import { h, mount, downloadBlob } from "../dom.js";
 import { api, rawResponse } from "../api.js";
@@ -8,35 +9,45 @@ import {
   checkbox, loadingState, progressBar, vinConflict,
   stateText,
 } from "../components.js";
-import { countText, dateTimeOf, plainError, sessionLabel, whenOf } from "../format.js";
-import { createTask, scanFraction } from "../jobs.js";
-import { blockedByScan } from "../scans.js";
+import { clockOf, countText, dateTimeOf, plainError, sessionLabel, whenOf } from "../format.js";
+import { cancelScan, runReport, scans, subscribe } from "../scans.js";
 import { busOptions, didLabel, moduleNamer } from "../vehicle.js";
 
 const FORMATS = ["html", "json", "xml"];
 // Text typed for a summary and not put on its page yet, by report ID.
 const drafts = new Map();
+const saving = new Map();       // text on its way to the server, by report ID
+// The last comparison: {a, b, diff}. Like an open report, it is there on return.
+let compared = null;
 
 export function render(root, ctx) {
   const control = (node) => node.querySelector("select, input");
-  const busField = select({ label: "Network", value: "both", options: busOptions({ both: true }) });
-  const startField = field({ label: "First address", value: "700", mono: true });
-  const endField = field({ label: "Last address", value: "7FF", mono: true });
-  const timeoutField = field({ label: "Wait per address (ms)", value: "100", mono: true,
-    type: "number" });
-  const genericBox = checkbox({ label: "Engine codes and self-tests (OBD-II)", checked: true });
-  const udsBox = checkbox({ label: "Every module (UDS)", checked: true });
-  const formatBoxes = FORMATS.map((format) => checkbox({ label: format.toUpperCase(), checked: true,
-    flush: true }));
+  const making = () => scans.running?.kind === "report";
+  const given = (making() ? scans.running : scans.report)?.options || {};
+  const busField = select({ label: "Network", value: given.bus || "both",
+    options: busOptions({ both: true }) });
+  const startField = field({ label: "First address", value: given.start || "700", mono: true });
+  const endField = field({ label: "Last address", value: given.end || "7FF", mono: true });
+  const timeoutField = field({ label: "Wait per address (ms)", mono: true,
+    value: String(given.timeout_ms || 100), type: "number" });
+  const genericBox = checkbox({ label: "Engine codes and self-tests (OBD-II)",
+    checked: given.generic ?? true });
+  const udsBox = checkbox({ label: "Every module (UDS)", checked: given.uds ?? true });
+  const formatBoxes = FORMATS.map((format) => checkbox({ label: format.toUpperCase(),
+    checked: given.formats?.includes(format) ?? true, flush: true }));
+  // Settings of the last report must not work unseen.
+  const special = (given.start || "700") !== "700" || (given.end || "7FF") !== "7FF"
+    || (given.timeout_ms || 100) !== 100 || (making() && Boolean(given.vin))
+    || (given.formats?.length ?? FORMATS.length) !== FORMATS.length;
   const progress = progressBar();
   const progressBox = h("div", { hidden: true }, progress);
-  const vinField = field({ label: "VIN (optional)", mono: true,
+  const vinField = field({ label: "VIN (optional)", mono: true, value: (making() && given.vin) || "",
     placeholder: "Read from the car if empty" });
   const generateNote = h("div");
   const generateButton = h("button.btn.btn--primary", { type: "button", text: "Make the report",
     onClick: () => generate() });
   const cancelButton = h("button.btn.btn--danger", { type: "button", text: "Cancel", disabled: true,
-    onClick: () => task.cancel() });
+    onClick: cancelScan });
 
   const waiting = [{ value: "", label: "Loading…" }];
   const sessionField = select({ label: "Saved session", value: "", options: waiting });
@@ -57,7 +68,7 @@ export function render(root, ctx) {
         + "mechanic. It contains the car's VIN. Reports stay on this computer." }))),
     card({ title: "New report from the car", body: h("div.stack", null,
       h("div.row", null, busField, genericBox, udsBox, generateButton, cancelButton),
-      h("details.module", null, h("summary", null, h("span",
+      h("details.module", { open: special }, h("summary", null, h("span",
         { text: "File types, address range, timing and VIN" })),
         h("div.module-body", null, h("div.row", null, formatBoxes),
           h("div.row", null, startField, endField, timeoutField, vinField))),
@@ -87,9 +98,9 @@ export function render(root, ctx) {
         { label: "Complete", render: (row) => (row.aborted ? pill("Partial", "partial")
           : tonePill("Yes", "ok")) },
         { label: "", render: (row) => h("span.row", null,
-          h("button.btn.btn--sm", { type: "button", text: "Open", onClick: () => preview(row) }),
+          h("button.btn.btn--sm", { type: "button", text: "Open", onClick: () => choose(row) }),
           h("button.btn.btn--sm", { type: "button", text: "One page",
-            onClick: () => preview(row, true) }),
+            onClick: () => choose(row, true) }),
           ...FORMATS.filter((format) => row.formats.includes(format))
             .map((format) => small(format.toUpperCase(), () => save(row, format))),
           small("ZIP", () => save(row, "zip"))) },
@@ -109,51 +120,58 @@ export function render(root, ctx) {
 
   /* ------------------------------------------------------------ generate */
 
-  const task = createTask(ctx, {
-    onProgress(event) {
-      const bus = control(busField).value;
-      const done = scanFraction(event, { start: control(startField).value,
-        end: control(endField).value,
-        buses: bus === "both" ? ["can-c", "can-ihs"] : [bus] });
-      if (done !== null) progress.update(done);
-    },
-  });
-
-  async function generate({ allowMismatch = false } = {}) {
-    if (task.running || blockedByScan()) return;
+  function generate({ vin = control(vinField).value.trim() || null, allowMismatch = false } = {}) {
     const formats = FORMATS.filter((_, index) => control(formatBoxes[index]).checked);
-    if (!formats.length) { toast("Choose at least one file type", "warn"); return; }
-    task.begin();
-    generateButton.disabled = true;
-    cancelButton.disabled = false;
-    progress.update(0);
-    progressBox.hidden = false;
-    mount(generateNote, loadingState("Reading the car. This can take several minutes."));
-    try {
-      const meta = await task.step("reports-dump", () => api.reportDump({
-        bus: control(busField).value, start: control(startField).value,
-          end: control(endField).value,
-        timeout_ms: Number(control(timeoutField).value) || 100,
-        generic: control(genericBox).checked, uds: control(udsBox).checked, formats,
-        vin: control(vinField).value.trim() || null, allow_vin_mismatch: allowMismatch,
-      }));
-      if (!ctx.alive()) return;
-      mount(generateNote, !meta ? banner("Stopped. No report was made.", "warn")
-        : meta.aborted ? banner(`The report is partial: ${
-          plainError(meta.aborted).replace(/\.$/, "")}.`, "warn") : null);
-      if (meta) { preview(meta); refreshList(); loadSessions(); }
-    } catch (error) {
-      if (!ctx.alive()) return;
-      mount(generateNote, error.code === "vin_mismatch" ? vinConflict(error.detail, {
-        useCar: () => { control(vinField).value = ""; generate(); },
-        useTyped: () => generate({ allowMismatch: true }),
-      }) : errorState(error, { onRetry: () => generate() }));
-    } finally {
-      task.end();
-      generateButton.disabled = false;
-      cancelButton.disabled = true;
-      progressBox.hidden = true;
+    if (!formats.length) { toast("Choose at least one file type", "warn"); return false; }
+    return runReport({
+      bus: control(busField).value, start: control(startField).value, end: control(endField).value,
+      timeout_ms: Number(control(timeoutField).value) || 100,
+      generic: control(genericBox).checked, uds: control(udsBox).checked, formats,
+      vin, allow_vin_mismatch: allowMismatch,
+    });
+  }
+
+  let shown;                   // redrawn only when it changed: it can have buttons
+  function renderMaking() {
+    generateButton.disabled = making();
+    cancelButton.disabled = !making();
+    progressBox.hidden = !making();
+    if (making()) progress.update(scans.running.fraction);
+    const now = making() ? "making" : scans.report;
+    if (now === shown) return;
+    shown = now;
+    if (making()) {
+      mount(generateNote, loadingState("Reading the car. This can take several minutes. You can "
+        + "use the other screens meanwhile."));
+    } else mount(generateNote, scans.report ? outcome(scans.report) : null);
+  }
+
+  function outcome({ at, meta, error, dismissed }) {
+    if (dismissed) return null;
+    const said = (text) => banner(`${text} (${clockOf(at)})`, "warn");
+    if (error?.code === "vin_mismatch") {
+      const { entered } = error.detail;
+      return vinConflict(error.detail, {
+        useCar: () => { if (generate({ vin: null })) control(vinField).value = ""; },
+        useTyped: () => generate({ vin: entered, allowMismatch: true }),
+      });
     }
+    if (error) {
+      return h("div.stack", null, h("p.sub", { text: `Tried at ${clockOf(at)}.` }),
+        errorState(error, { onRetry: () => generate() }));
+    }
+    if (!meta) return said("Stopped. No report was made.");
+    return meta.aborted ? said(`The report is partial: ${
+      plainError(meta.aborted).replace(/\.$/, "")}.`) : null;
+  }
+
+  // The user turned to a report: what is said about another one is over.
+  function choose(row, onePage = false) {
+    if (scans.report && scans.report.meta?.id !== row.id && !making()) {
+      scans.report = { ...scans.report, dismissed: true };
+      renderMaking();
+    }
+    preview(row, onePage);
   }
 
   async function fromSession() {
@@ -162,7 +180,7 @@ export function render(root, ctx) {
     try {
       const meta = await api.reportFromSession({ session_id: Number(id), formats: FORMATS });
       if (!ctx.alive()) return;
-      preview(meta);
+      choose(meta);
       refreshList();
     } catch (error) { toast(error.message, "err", 0); }
   }
@@ -174,7 +192,9 @@ export function render(root, ctx) {
     return `/api/reports/${row.id}/${kind === "zip" || kind === "html" ? kind : `download/${kind}`}`;
   }
 
-  function preview(row, onePage = false) {
+  function preview(row, onePage = false, { scroll = true } = {}) {
+    opening += 1;
+    scans.openReport = { id: row.id, onePage };
     const url = documentUrl(row, "html") + (onePage ? "?one_page=1" : "");
     const frame = h("iframe", { title: onePage ? "One-page summary" : "Report",
       class: "report-frame", src: url });
@@ -199,7 +219,7 @@ export function render(root, ctx) {
           onClick: (event) => { if (textMissing()) event.preventDefault(); },
           rel: "noopener",
           text: "Open in a new tab" })), frame));
-    previewHolder.scrollIntoView({ block: "nearest" });
+    if (scroll) previewHolder.scrollIntoView({ block: "nearest" });
   }
 
   // What only the owner knows. It is kept with this report until the server stops.
@@ -219,11 +239,14 @@ export function render(root, ctx) {
     const button = h("button.btn.btn--sm", { type: "button", text: "Put on the page",
       onClick: async () => {
         button.disabled = true;
+        const request = api.reportNotes(row.id, now());
+        saving.set(row.id, request);
         try {
-          const meta = await api.reportNotes(row.id, now());
+          const meta = await request;
           drafts.delete(row.id);
           if (ctx.alive()) { preview(meta, true); refreshList(); }
         } catch (error) { toast(plainError(error), "err", 0); button.disabled = false; }
+        finally { if (saving.get(row.id) === request) saving.delete(row.id); }
       } });
     return {
       node: h("div.stack", null, h("div.grid.grid--form", null, complaint, odometer),
@@ -232,12 +255,21 @@ export function render(root, ctx) {
     };
   }
 
-  // From a repair: #/reports?one_page=<report ID>
-  async function openAsked(id) {
+  let opening = 0;             // the newest report asked for; a slower one must not win
+
+  // From a repair (#/reports?one_page=<report ID>), or the one that was open before.
+  async function openById({ id, onePage }, { asked = false } = {}) {
+    const mine = (opening += 1);
     try {
+      await saving.get(id)?.catch(() => {});      // its own message says so if it failed
       const meta = await api.reportMeta(id);
-      if (ctx.alive()) preview(meta, true);
-    } catch (error) { if (ctx.alive()) mount(previewHolder, errorState(error)); }
+      if (ctx.alive() && mine === opening) preview(meta, onePage, { scroll: asked });
+    } catch (error) {
+      if (!ctx.alive() || mine !== opening) return;
+      // The server keeps the newest 50, until it stops.
+      if (!asked && error.code === "report_not_found") scans.openReport = null;
+      else mount(previewHolder, errorState(error));
+    }
   }
 
   async function save(row, kind) {
@@ -251,13 +283,13 @@ export function render(root, ctx) {
 
   /* ------------------------------------------------------------- compare */
 
-  async function loadSessions() {
+  async function loadSessions({ restore = false } = {}) {
     let rows = [];
     try { ({ rows } = await api.dbTable("sessions", { limit: 200, order: "id", dir: "desc" })); }
     catch { /* the pickers say there is nothing to choose */ }
     // Only a session that read the modules' codes can say a code is gone; the engine's own
     // list cannot be compared with a scan of the modules.
-    const scans = rows.filter((row) => row.read_module_codes ?? row.read_codes
+    const readable = rows.filter((row) => row.read_module_codes ?? row.read_codes
       ?? /^(dtc-all|capture|dump|scan)$/.test(row.command));
     const fill = (node, list, chosen) => {
       mount(control(node), h("option", { value: "", text: list.length ? "Choose…"
@@ -266,16 +298,23 @@ export function render(root, ctx) {
       control(node).value = String(chosen ?? "");
     };
     fill(sessionField, rows, null);
-    const comparable = scans.length > 1;
-    fill(compareA, scans, comparable ? scans[1].id : null);
-    fill(compareB, scans, comparable ? scans[0].id : null);
+    const comparable = readable.length > 1;
+    fill(compareA, readable, comparable ? readable[1].id : null);
+    fill(compareB, readable, comparable ? readable[0].id : null);
     compareButton.disabled = !comparable;
     mount(compareHolder, comparable ? null
       : h("p.sub", { text: "Needs two saved sessions in which trouble codes were read." }));
+    if (restore && compared && [compared.a, compared.b]
+      .every((id) => readable.some((row) => String(row.id) === id))) {
+      control(compareA).value = compared.a;
+      control(compareB).value = compared.b;
+      renderDiff(compared.diff);
+    }
   }
 
   let nameOf = (_bus, id) => id;
-  moduleNamer().then((lookup) => { nameOf = lookup; }).catch(() => {});
+  const naming = moduleNamer().then((lookup) => { nameOf = lookup; })
+    .catch(() => {});
 
   async function compare() {
     const a = control(compareA).value;
@@ -284,6 +323,7 @@ export function render(root, ctx) {
     mount(compareHolder, loadingState("Comparing…"));
     try {
       const diff = await api.reportCompare(Number(a), Number(b));
+      compared = { a, b, diff };
       if (ctx.alive()) renderDiff(diff);
     } catch (error) { mount(compareHolder, errorState(error, { onRetry: compare })); }
   }
@@ -324,9 +364,22 @@ export function render(root, ctx) {
         rows: changed })) : null);
   }
 
+  let running = making();
+  const unsubscribe = subscribe((what) => {
+    renderMaking();
+    if (what === "progress") return;
+    if (running && !making() && scans.report?.meta) {
+      preview(scans.report.meta);
+      refreshList();
+      loadSessions();
+    }
+    running = making();
+  });
+  renderMaking();
   refreshList();
-  loadSessions();
+  naming.then(() => loadSessions({ restore: true }));
   const asked = ctx.params.get("one_page");
-  if (asked) openAsked(asked);
-  return {};
+  if (asked) openById({ id: asked, onePage: true }, { asked: true });
+  else if (scans.openReport) openById(scans.openReport);
+  return { dispose: unsubscribe };
 }

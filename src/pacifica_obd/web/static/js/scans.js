@@ -1,6 +1,7 @@
-// The pre-trip check and the module scan: the one that is running and what the last
-// ones found. Both take minutes, so they belong to the page and not to a screen: a
-// screen subscribes while it is shown, and finds everything here when it comes back.
+// The long reads of the car (pre-trip check, module scan, capture, report): the one that
+// is running and what the last ones found. They take minutes, so they belong to the page and
+// not to a screen: a screen subscribes while it is shown, and finds everything here when it
+// comes back.
 //
 // Results are kept for one car. When the VIN turns out to be another one, what was
 // read before is dropped; when it cannot be told, `unconfirmed` says so.
@@ -11,17 +12,24 @@ import { clockOf, countText, plainError } from "./format.js";
 import { createTask, scanFraction } from "./jobs.js";
 import { busLabel, lastPretrip } from "./vehicle.js";
 
+export const RECONNECTED = "The adapter was reconnected, or the car did not say which one it is, "
+  + "so it is not certain that all of this is from the same car. Check the car again.";
+
 const WHOLE_CAR = { bus: "both", start: "700", end: "7FF" };
 const NOTHING = { check: null, checkError: null, codes: null, modules: null, identity: null,
   engine: null, freeze: null, partial: false, silent: false, scanError: null,
-  unconfirmed: false };
+  unconfirmed: false, capture: null, report: null };
 
 export const scans = {
   ...NOTHING,
-  running: null,       // {kind: "check" | "scan" | "repair", text, fraction, started, options,
-                       //  repair: its ID}
+  running: null,       // {kind: "check" | "scan" | "repair" | "capture" | "report", text,
+                       //  fraction, started, options, repair: its ID}
   repair: null,        // how the last scan of a repair ended: {id, added, cancelled, error}
   log: [],             // the module scan's log: {at, text, status}
+  captureLog: [],      // the same for the capture
+  openReport: null,    // the report on the Reports screen: {id, onePage}
+  // capture:  {at, options, result} or {at, options, error}
+  // report:   {at, options, meta} or {at, options, error}; meta is null if it was stopped
   // check:    {at, verdict, scan, readiness, problems, engineKey, earlier}
   // codes:    {at, rows, last}; every row says when it was read
   // modules, identity: {at, bus, rows}; engine: {at, answer}
@@ -47,16 +55,20 @@ let vins = new Set();       // what this car called itself; a used module can di
 let adapterGone = false;
 let mixed = false;          // rows of two scans are in one list without proof it is one car
 
+const ABOUT_THE_CAR = ["check", "codes", "modules", "identity", "engine", "capture"];
+
 function forget(before = Infinity) {
   const old = (item) => item && item.at < before;
-  for (const name of ["check", "codes", "modules", "identity", "engine"]) {
+  for (const name of [...ABOUT_THE_CAR, "report"]) {
     if (old(scans[name])) scans[name] = null;
   }
   if (scans.codes) scans.codes.rows = scans.codes.rows.filter((row) => row.at >= before);
   if (scans.check?.earlier && scans.check.earlier.at < before) scans.check.earlier = null;
   if (!scans.engine) scans.freeze = null;
   if (!scans.check) lastPretrip.checks = null;
-  scans.log = scans.log.filter((line) => line.at >= before);
+  for (const name of ["log", "captureLog"]) {
+    scans[name] = scans[name].filter((line) => line.at >= before);
+  }
   if (before === Infinity) Object.assign(scans, NOTHING);
   mixed = false;
   scans.unconfirmed = false;
@@ -70,6 +82,7 @@ function learnVins(found, since) {
   if (vins.size && !seen.some((vin) => vins.has(vin))) {
     forget(since);
     vins = new Set();
+    scans.openReport = null;      // it is about the other car; it stays in the list
   }
   for (const vin of seen) vins.add(vin);
   // Knowing the car now does not tell which one the rows already on show came from.
@@ -85,20 +98,28 @@ function separate(since) {
 }
 
 function noteReconnect() {
-  if (adapterGone && ["check", "codes", "modules", "identity", "engine"]
-    .some((name) => scans[name])) scans.unconfirmed = true;
+  if (adapterGone && ABOUT_THE_CAR
+    .some((name) => (name === "capture" ? scans.capture?.result : scans[name]))) scans.unconfirmed = true;
   adapterGone = false;
 }
+
+const shown = () => [scans.unconfirmed, scans.report, ...ABOUT_THE_CAR.map((name) => scans[name])];
+
+let statusVin = null;       // the last one the status gave
 
 // The shell reports every status poll. While a job runs the adapter may be closed for a
 // moment to change hands, which is not a disconnect.
 export function noteVehicle(status) {
   if (scans.running || status?.job?.busy) return;
-  const before = [scans.unconfirmed, scans.check, scans.codes, scans.engine];
-  if (!status?.attached) { adapterGone = true; return; }
+  const before = shown();
+  if (!status?.attached) { adapterGone = true; statusVin = null; return; }
   noteReconnect();
-  learnVins([status.adapter?.vin], Infinity);
-  const after = [scans.unconfirmed, scans.check, scans.codes, scans.engine];
+  // The server read it when it connected and repeats it since. Only a new one is news: a
+  // scan may have found another car on the plug meanwhile.
+  const vin = status.adapter?.vin || null;
+  if (vin !== statusVin) learnVins([vin], Infinity);
+  statusVin = vin;
+  const after = shown();
   if (before.some((value, index) => value !== after[index])) tell();
 }
 
@@ -117,7 +138,8 @@ export function cancelScan() { return task.cancel(); }
 export function blockedByScan() {
   if (!scans.running) return false;
   const what = { check: "The pre-trip check on the Dashboard", repair: "The scan of a repair",
-    scan: "The scan on Modules & codes" }[scans.running.kind];
+    scan: "The scan on Modules & codes", capture: "The capture",
+    report: "The report from the car" }[scans.running.kind];
   toast(`${what} is still running. Wait for it, or press Stop at the top of the page.`, "warn");
   return true;
 }
@@ -277,6 +299,80 @@ export async function runRepairScan(id, kind) {
     scans.repair = outcome;
     finish();
   }
+}
+
+/* ------------------------------------------------- capture and report */
+
+// One read that is one job, with its settings. `done` stores what came of it and
+// returns what to announce. The callers return false when something else is running.
+async function runWhole(kind, title, options, job, call, done) {
+  if (!begin(kind, `${title}…`, options)) return;
+  const { started } = scans.running;
+  const buses = options.bus === "both" ? ["can-c", "can-ihs"] : [options.bus];
+  let last = null;
+  onEvent = (event, state) => {
+    if (waiting(state)) { show(WAITING, 0); return; }
+    if (kind === "capture" && event.kind === "module" && event.request_id !== last) {
+      last = event.request_id;
+      scans.captureLog.push({ at: Date.now(), text: `Read module ${last}` });
+    }
+    const inside = scanFraction(event, { start: options.start, end: options.end, buses });
+    show(event.request_id ? `${title}: ${busLabel(event.bus || options.bus)}, `
+      + `${event.request_id}…` : scans.running.text, inside ?? scans.running.fraction);
+  };
+  announce(`${title} has started.`);
+  let outcome = "";
+  try {
+    const result = await task.step(job, call);
+    // A typed VIN is the user's word, not something this car said.
+    learnVins(options.vin
+      ? [result?.vin_mismatch?.reported, ...(result?.modules || []).map((row) => row.vin)]
+      : [result?.vin ?? result?.vehicle?.vin], started);
+    if (kind === "capture" && result) separate(started);
+    outcome = done({ result });
+  } catch (error) {
+    learnVins([error.detail?.reported], started);
+    outcome = done({ error });
+  } finally {
+    finish();
+    announce(outcome);
+  }
+}
+
+export function runCapture(options) {
+  if (blockedByScan()) return false;
+  scans.captureLog = [{ at: Date.now(), text: "Capture started" }];
+  const log = (text, status) => scans.captureLog.push({ at: Date.now(), text, status });
+  runWhole("capture", "Capture", options, "uds-capture", () => api.udsCapture(options),
+    ({ result, error }) => {
+      const at = Date.now();
+      if (error) {
+        scans.capture = { at, options, error };
+        log("Capture failed", "error");
+        return `The capture failed. ${plainError(error)}`;
+      }
+      const whole = result && !result.aborted;
+      // Stopped before it began: what an earlier one read is still there.
+      if (result) scans.capture = { at, options, result };
+      log(whole ? "Capture complete" : "Capture stopped", whole ? "ok" : "partial");
+      return whole ? `The capture has finished: ${countText(result.modules.length, "module")}.`
+        : "The capture stopped before it was complete.";
+    });
+  return true;
+}
+
+export function runReport(options) {
+  if (blockedByScan()) return false;
+  scans.report = null;
+  runWhole("report", "Report", options, "reports-dump", () => api.reportDump(options),
+    ({ result, error }) => {
+      scans.report = { at: Date.now(), options, ...(error ? { error } : { meta: result }) };
+      if (error) return `The report failed. ${plainError(error)}`;
+      if (!result) return "Stopped. No report was made.";
+      scans.openReport = { id: result.id, onePage: false };
+      return result.aborted ? "The report is ready, but it is partial." : "The report is ready.";
+    });
+  return true;
 }
 
 // After codes were cleared: nothing read before says how the car is now.

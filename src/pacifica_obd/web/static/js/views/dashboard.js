@@ -11,11 +11,9 @@ import {
 import { clockOf, commandText, countText, dateTimeOf, plainError, readText, unitText,
          valueText } from "../format.js";
 import { blockedByScan, cancelScan, engineIsOld, newerThanCheck, readCodes, readEngineCodes,
-         runCheck, scans, subscribe } from "../scans.js";
+         RECONNECTED, runCheck, scans, subscribe } from "../scans.js";
 import { busLabel, moduleNamer, pidLabel, powertrainOf, powertrainText } from "../vehicle.js";
 
-const RECONNECTED = "The adapter was reconnected, or the car did not say which one it is, so it is "
-  + "not certain that all of this is from the same car. Check the car again.";
 
 const CODE_KINDS = [["stored", "Stored"], ["pending", "Not confirmed yet"],
   ["permanent", "Permanent"]];

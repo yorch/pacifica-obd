@@ -297,6 +297,121 @@ async function leaveDuringCheck(browser) {
   await page.context().close();
 }
 
+// A capture or a report goes on while another screen is open, and what it made is there on
+// return. `hold` keeps the request open until it is let go.
+async function leaveDuringCapture(browser) {
+  const page = await newPage(browser);
+  const hold = async (url, name) => {
+    let letGo;
+    const gate = new Promise((resolve) => { letGo = resolve; });
+    let waiting = true;
+    await page.route(`**${url}`, async (route) => {
+      await gate;
+      waiting = false;
+      await route.continue();
+    });
+    await page.route("**/api/jobs", (route) => (waiting ? route.fulfill({ json: { jobs: [
+      { id: "held", name, state: "running", holds_bus: false, progress: {
+        kind: "module", request_id: "740", bus: "can-c" } }] } }) : route.continue()));
+    return letGo;
+  };
+  await page.open("/capture");
+  let letGo = await hold("/api/uds/capture", "uds-capture");
+  await page.getByLabel("Network").selectOption("can-c");
+  await page.getByRole("button", { name: "Start capture" }).click();
+  await page.getByText("Read module 740").waitFor();
+  await go(page, "/reports");
+  await page.getByRole("button", { name: "Make the report" }).click();
+  await page.locator(".toast", { hasText: "The capture is still running" }).waitFor();
+  await go(page, "/capture");
+  check(await page.getByText("Read module 740").count() === 1
+    && await page.getByRole("button", { name: "Start capture" }).isDisabled()
+    && await page.getByRole("button", { name: "Cancel" }).isEnabled()
+    && await page.getByLabel("Network").inputValue() === "can-c",
+  "coming back shows the running capture, its log, its settings and Cancel");
+  await go(page, "/help");
+  letGo();
+  await told(page, "The capture has finished");
+  await page.unrouteAll({ behavior: "wait" });
+  await go(page, "/capture");
+  await page.getByRole("link", { name: "Make a report" }).waitFor();
+  check(/Capture complete/.test(await page.locator("#view").innerText()),
+    "a capture that finished on another screen is there on return");
+
+  await go(page, "/reports");
+  letGo = await hold("/api/reports/dump", "reports-dump");
+  await page.getByRole("button", { name: "Make the report" }).click();
+  await page.getByText("You can use the other screens").waitFor();
+  await go(page, "/help");
+  letGo();
+  await told(page, "The report is ready");
+  await page.unrouteAll({ behavior: "wait" });
+  await go(page, "/reports");
+  await page.locator("iframe.report-frame").waitFor();
+  check(true, "a report that finished on another screen is open on return");
+  await page.getByRole("button", { name: "One page for a mechanic" }).click();
+  await page.locator("#compare-run:enabled").click();
+  await page.locator("#compare-result").getByText("the same").waitFor();
+  const pair = await page.getByLabel("Later scan").inputValue();
+  await go(page, "/help");
+  await go(page, "/reports");
+  await page.locator('iframe[title="One-page summary"]').waitFor();
+  await page.locator("#compare-result").getByText("the same").waitFor();
+  check(await page.getByLabel("Later scan").inputValue() === pair,
+    "the open page and the comparison are there after another screen");
+
+  // The plug moves to another car, but the status still has the VIN read at connecting.
+  const statusVin = "2C4RC1BG0MR000001";
+  await page.route("**/api/status", async (route) => {
+    const json = await (await route.fetch()).json();
+    json.adapter.vin = statusVin;
+    await route.fulfill({ json });
+  });
+  await page.waitForResponse("**/api/status");
+  const second = "2C4RC1BG0MR000009";
+  await page.route("**/api/uds/capture", async (route) => {
+    const { vin, ...rest } = route.request().postDataJSON();
+    const json = await (await route.fetch({ postData: rest })).json();
+    await route.fulfill({ json: { ...json, vin: second, ...(vin ? { aborted: "vin_mismatch",
+      vin_mismatch: { entered: vin, reported: second } } : {}) } });
+  });
+  await go(page, "/capture");
+  await page.getByRole("button", { name: "Start capture" }).click();
+  await page.locator("#view").getByText(second).waitFor();
+  await page.waitForTimeout(5000);
+  check(await page.locator("#view").getByText(second).count() === 1,
+    "a capture of a second car stays, although the status still names the first");
+  await go(page, "/reports");
+  await page.getByText("No report open").waitFor();
+  check(true, "the report of the first car does not open by itself any more");
+  await go(page, "/capture");
+  await page.getByLabel("VIN (optional)").fill(statusVin);
+  await page.getByRole("button", { name: "Start capture" }).click();
+  await page.getByRole("button", { name: "Use the VIN I typed" }).waitFor();
+  await go(page, "/help");
+  await go(page, "/capture");
+  check(await page.getByLabel("VIN (optional)").inputValue() === ""
+    && await page.getByRole("button", { name: "Use the VIN I typed" }).isVisible(),
+  "the question which VIN is right is still there on return, and the typed VIN is not reused");
+  const again = page.waitForRequest("**/api/uds/capture");
+  await page.getByRole("button", { name: "Use the VIN I typed" }).click();
+  check((await again).postDataJSON().vin === statusVin, "its answer still sends the typed VIN");
+  await page.locator(".progress").waitFor({ state: "hidden" });
+  await page.unrouteAll({ behavior: "wait" });
+
+  // Another car: what was captured from the first one must not look like this one's.
+  await page.route("**/api/status", async (route) => {
+    const json = await (await route.fetch()).json();
+    json.adapter.vin = "2C4RC1BG0MR000002";
+    await route.fulfill({ json });
+  });
+  await go(page, "/capture");
+  await page.getByText("Nothing captured yet").waitFor({ timeout: 10000 });
+  check(true, "a capture of another car is dropped from the screen");
+  check(!page.problems.length, `leaving a capture raises no error ${page.problems.join("; ")}`);
+  await page.context().close();
+}
+
 async function leaveDuringScan(browser) {
   const page = await newPage(browser);
   await page.open("/modules");
@@ -710,7 +825,8 @@ async function focus(browser) {
       await step(name, () => run(page));
     }
     check(!page.problems.length, `no console errors while using it ${page.problems.join("; ")}`);
-    for (const run of [modules, scanProgress, reconnected, leaveDuringCheck, leaveDuringScan, oneLatestScan,
+    for (const run of [modules, scanProgress, reconnected, leaveDuringCheck, leaveDuringScan,
+      leaveDuringCapture, oneLatestScan,
       stoppedWithoutVin, unplugged]) {
       await step(run.name, () => run(browser));
     }
