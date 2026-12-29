@@ -187,6 +187,7 @@ export function whenOf(ts) {
 }
 
 const COMMAND_TEXT = {
+  check: "Pre-trip check",
   watch: "Live recording", monitor: "Module recording", "dtc-all": "Code scan",
   modules: "Module search", capture: "Full capture", dump: "Report", pids: "Value list",
   dtc: "Engine codes", readiness: "Readiness", freeze: "Freeze frame", scan: "Quick scan",

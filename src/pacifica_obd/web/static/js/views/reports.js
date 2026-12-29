@@ -290,7 +290,7 @@ export function render(root, ctx) {
     // Only a session that read the modules' codes can say a code is gone; the engine's own
     // list cannot be compared with a scan of the modules.
     const readable = rows.filter((row) => row.read_module_codes ?? row.read_codes
-      ?? /^(dtc-all|capture|dump|scan)$/.test(row.command));
+      ?? /^(check|dtc-all|capture|dump|scan)$/.test(row.command));
     const fill = (node, list, chosen) => {
       mount(control(node), h("option", { value: "", text: list.length ? "Choose…"
         : "None saved yet" }),

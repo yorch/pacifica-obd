@@ -138,7 +138,7 @@ const SHOTS = [
     } },
   { name: "settings", screen: "/settings" },
 ];
-const TUI = ["tui-codes", "tui-help"];
+const TUI = ["tui-check", "tui-codes", "tui-help"];
 
 function freePort() {
   return new Promise((resolve, reject) => {

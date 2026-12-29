@@ -141,12 +141,12 @@ def test_a_used_module_does_not_name_the_car():
     from pacifica_obd.web.routes import uds
 
     donor = "2" * 17
-    ctx = SimpleNamespace(uds=lambda: None, cancelled=lambda: False)
+    ctx = SimpleNamespace(uds=lambda: None, cancel=None)
 
     def named(says: dict, agree: int):
-        with mock.patch.object(uds, "configure_bus"), \
+        with mock.patch.object(uds.capture_mod, "configure_bus"), \
                 mock.patch.object(uds.capture_mod, "open_module", lambda _elm, rid, wait: rid), \
-                mock.patch.object(uds, "read_identifier", lambda *_a, expect_header, **_k: {
+                mock.patch.object(uds.capture_mod, "read_did", lambda *_a, expect_header, **_k: {
                     "did": "F190", "status": "ok" if says[expect_header] else "negative",
                     "ascii": says[expect_header]}):
             return uds.car_vin(ctx, [("can-c", rid) for rid in says], 100, agree=agree)

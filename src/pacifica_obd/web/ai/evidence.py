@@ -35,7 +35,7 @@ _FRESH = timedelta(days=1)
 #: An engine read this much older than a scan of the engine computer is outdated by it.
 _SAME_VISIT = timedelta(hours=1)
 #: What starts a scan of the modules, also when nothing came of it.
-_SCAN_COMMANDS = ("dtc-all", "capture", "dump")
+_SCAN_COMMANDS = ("check", "dtc-all", "capture", "dump")
 _NETWORKS = {"can-c": "main", "can-ihs": "comfort"}
 _WHOLE_CAR = ["%03X" % SCAN_START, "%03X" % SCAN_END]
 _SEVERITY = (verdict.READY, verdict.INCOMPLETE, verdict.ATTENTION, verdict.DO_NOT_DRIVE)

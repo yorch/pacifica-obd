@@ -129,8 +129,12 @@ picture: the request is previewed and still needs a typed confirmation.
 
 ## Terminal UI
 
-`uv run pacifica-obd tui`, here after reading the trouble codes of all modules (key `d`),
-against the fake adapter of the test suite:
+`uv run pacifica-obd tui`, against the fake adapter of the test suite. The pre-trip check
+(key `k`) gives the same verdict as the Dashboard, below what it found:
+
+![Terminal UI after a pre-trip check, with the verdict Do not drive](images/tui-check.webp)
+
+After reading the trouble codes of all modules (key `d`):
 
 ![Terminal UI with a table of trouble codes per module](images/tui-codes.webp)
 
