@@ -763,6 +763,9 @@ stays `false` and each DID still wants a hand check in the Raw console.
 - **Sections:**
   - **Adapter:** default port/baud/timeout, check-voltage, current
     protocol snapshot; a "restore protocol" note.
+  - **Units:** km/h, km and °C, or mph, miles and °F. Kept in `localStorage`
+    (`pacifica-obd.units`) and applied by `measured()` in `format.js` when a value is
+    drawn; the server, the database, reports and the assistant stay metric.
   - **Bus defaults:** default bus, default scan range, default timeout.
   - **Dataset:** the bundled `pacifica.json` summary — module count, DID count,
     adaptation count, DTC-text count, whether `seed_key` is present; a link to
@@ -920,7 +923,8 @@ stays `false` and each DID still wants a hand check in the Raw console.
   reads) except the DB browser and dataset reads, which are `GET` and touch no
   hardware.
 - **Money/units:** values are `{value, unit}` objects exactly like the CLI's
-  `to_jsonable` pint handling, so the front end never has to know units.
+  `to_jsonable` pint handling, always metric. The front end only converts what it
+  shows, if the user chose miles and °F (§3.12).
 
 ### 4.2 Error model
 

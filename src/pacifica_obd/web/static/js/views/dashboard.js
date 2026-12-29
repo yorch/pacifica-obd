@@ -8,8 +8,8 @@ import {
   banner, card, cardBody, codesLabel, kpi, pill, emptyState, errorState, toast, dataTable, dtcList,
   isCounted, isPast, verdict, verdictLevel, loadingState, keyValues, progressBar, tonePill,
 } from "../components.js";
-import { clockOf, commandText, countText, dateTimeOf, plainError, readText, unitText,
-         valueText } from "../format.js";
+import { clockOf, commandText, countText, dateTimeOf, measuredText, plainError, readText,
+         unitText } from "../format.js";
 import { blockedByScan, cancelScan, engineIsOld, newerThanCheck, readCodes, readEngineCodes,
          RECONNECTED, runCheck, scans, subscribe } from "../scans.js";
 import { busLabel, moduleNamer, pidLabel, powertrainOf, powertrainText } from "../vehicle.js";
@@ -217,11 +217,10 @@ export function render(root, ctx) {
       return h("p.sub",
         { text: "The car has no stored conditions (freeze frame) for these codes." });
     }
-    const unitOf = (row) => unitText(row.unit ?? row.value?.unit);
     return h("div", null,
       h("h3", { text: `When ${freeze.dtc || "the code"} was stored (freeze frame)` }),
       keyValues(params.map((row) => [pidLabel(row.name),
-        `${valueText(row.value?.value ?? row.value)} ${unitOf(row)}`.trim()])));
+        measuredText(row.value?.value ?? row.value, row.unit ?? row.value?.unit)])));
   }
 
   /* ---------------------------------------------------------- connection */

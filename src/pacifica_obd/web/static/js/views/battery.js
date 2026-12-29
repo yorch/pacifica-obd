@@ -15,7 +15,7 @@ import {
   card, kpi, emptyState, errorState, toast, banner, field, select, checkbox, loadingState,
   announce, verdict, tonePill, dataTable, progressBar, readPill,
 } from "../components.js";
-import { escapeControls, numberText, readText, timeOf } from "../format.js";
+import { escapeControls, measured, numberText, readText, timeOf } from "../format.js";
 import { createTask, scanFraction } from "../jobs.js";
 import { blockedByScan } from "../scans.js";
 import { parseId } from "../target.js";
@@ -513,6 +513,8 @@ export function render(root, ctx) {
     const pack = snapshot.pack_voltage || {};
     const soc = snapshot.soc || {};
     const temps = snapshot.temperature || {};
+    const degrees = (value) => (value === null || value === undefined ? { value: null, unit: "" }
+      : measured(value, "°C"));
     const current = snapshot.current || {};
     const foot = (item) => {
       const source = item.source === "cells_sum" ? "sum of the cells" : item.did ? `DID ${item.did}`
@@ -528,9 +530,9 @@ export function render(root, ctx) {
         foot: foot(soc) }),
       kpi({ label: "Pack voltage", value: pack.value, unit: pack.value === null ? "" : "V",
         foot: foot(pack) }),
-      kpi({ label: "Coldest cell", value: temps.min_c, unit: temps.min_c === null ? "" : "°C",
+      kpi({ label: "Coldest cell", ...degrees(temps.min_c),
         foot: foot(temps) }),
-      kpi({ label: "Warmest cell", value: temps.max_c, unit: temps.max_c === null ? "" : "°C",
+      kpi({ label: "Warmest cell", ...degrees(temps.max_c),
         foot: foot(temps) }),
       current.did ? kpi({ label: "Current", value: current.value, unit: "A", foot: foot(current) })
         : null,

@@ -11,11 +11,11 @@ import {
   card, emptyState, toast, banner, gaugeRadial, gaugeBar, digitalReadout, select, checkbox,
   field, icon, confirmDialog,
 } from "../components.js";
-import { seriesColorValue, sessionLabel, timeOf, unitText, whenOf } from "../format.js";
+import { measured, seriesColorValue, sessionLabel, timeOf, whenOf } from "../format.js";
 import { adapterIdle } from "../jobs.js";
 import { blockedByScan } from "../scans.js";
 import { TimeSeriesChart, smallMultiples } from "../charts.js";
-import { COMMON_PIDS, KNOWN_DIDS, didLabel, pidLabel, rangeFor } from "../vehicle.js";
+import { COMMON_PIDS, KNOWN_DIDS, didLabel, metricUnit, pidLabel, rangeFor } from "../vehicle.js";
 import { targetPicker } from "../target.js";
 
 const DEFAULT_PIDS = ["RPM", "SPEED", "COOLANT_TEMP", "ENGINE_LOAD", "CONTROL_MODULE_VOLTAGE"];
@@ -445,9 +445,9 @@ export function render(root, ctx) {
     for (const [raw, entry] of Object.entries(data.values || {})) {
       // A module's values are keyed "7E0:F190"; the screen shows one module at a time.
       const key = data.source === "did" ? raw.split(":").pop() : raw;
-      values[key] = { value: typeof entry.value === "number" ? entry.value : null,
-                      text: entry.text ?? null, status: entry.status || "ok",
-                      unit: unitText(entry.unit) };
+      values[key] = { ...measured(typeof entry.value === "number" ? entry.value : null,
+                                  entry.unit || metricUnit(key)),
+                      text: entry.text ?? null, status: entry.status || "ok" };
       meta.set(key, { name: key, unit: values[key].unit,
         label: data.source === "did" ? didLabel(key) : pidLabel(key) });
       // Staleness is judged by this computer's clock, not the server's.
@@ -641,13 +641,14 @@ export function render(root, ctx) {
     for (const serie of shown) {
       // Several values can share one identifier (each battery cell), so the name counts too.
       const key = `${serie.id}:${serie.name || ""}`;
-      const unit = unitText(serie.unit);
+      const from = serie.unit || metricUnit(serie.name);
+      const { unit } = measured(null, from);
       const label = serie.module === "PCM" ? pidLabel(serie.name)
         : didLabel(serie.name || serie.did);
       meta.set(key, { name: serie.name, unit, label });
       for (const [at, value] of serie.points) {
         if (!byTime.has(at)) byTime.set(at, { at, values: {} });
-        const entry = { value, text: null, unit, status: "ok" };
+        const entry = { ...measured(value, from), text: null, status: "ok" };
         byTime.get(at).values[key] = entry;
         latest.set(key, { entry, at });
       }
