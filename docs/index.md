@@ -22,6 +22,7 @@ uv run pacifica-obd web --demo --open   # try the web UI with no car attached
 ```
 
 [Get started](getting-started.md){ .md-button .md-button--primary }
+[Screenshots](screenshots.md){ .md-button }
 [Command reference](usage.md){ .md-button }
 
 <small>macOS · Python 3.12+ via uv · MIT · not affiliated with Stellantis</small>
