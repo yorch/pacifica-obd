@@ -4,7 +4,8 @@
                   system, or an active engine misfire
 ``ATTENTION``     any other trouble code or a lit warning lamp
 ``INCOMPLETE``    nothing bad was found, but part of the check could not be read
-``READY``         everything was read and it is clean
+``READY``         everything was read and it is clean. A comfort module that has no
+                  trouble-code service at all does not prevent it, but is named
 
 Missing data never lowers a fault that was found, and is always listed. This is a
 reading of trouble codes, not an inspection: it cannot see tyres or worn brakes.
@@ -40,6 +41,15 @@ _SAFETY_RANGES = {
 #: A related module (occupant classification, brake booster) does not stand in for it.
 REQUIRED = {"744": "airbag controller", "747": "brake controller (ABS)",
             "75A": "power steering controller", "7E0": "engine computer"}
+#: Comfort equipment. If one of these says it has no trouble-code service, no check can
+#: ever read it, and it cannot make the car unsafe: it is named, but is not a gap. A list
+#: of what may be left out, so a module that is unknown or new here stays a gap.
+COMFORT_ECUS = frozenset({
+    "RADIO_PN", "ICS_PN", "AMP_PN", "ANC_PN", "DCSD_PN", "VRM_PN", "EOMR_PN", "EDM_PN",  # media
+    "HVAC_PN", "HVACR_PN",                                                             # climate
+    "MSM_PN", "MSMP_PN", "HSM_PN", "FSM_PN",                                           # seats
+    "DDM_PN", "PDM_PN", "DMRL_PN", "DMRR_PN", "PSDML_PN", "PSDMR_PN", "PLGM_PN",       # doors
+})
 #: Plain names where the dataset's own is long: it lists every engine family for 7E0.
 _NAMES = {"7E0": "Engine computer"}
 _CODE = re.compile(r"[PCBU][0-9A-F]{4}")
@@ -86,13 +96,30 @@ def _code_text(dtc: dict) -> str:
     return f"{dtc.get('code')} ({text})" if text else str(dtc.get("code"))
 
 
+def _never_reports(record: dict) -> bool:
+    """True for comfort equipment that says it has no trouble-code service.
+
+    Only the reply ``7F 19 11`` says so. NRC 12 is not enough: that module has the
+    service, but not this way of asking. Nor is a status without the reply it came from,
+    or an answer on another network than the module is known on: that is some other module.
+    """
+    row = pacifica_data.module_row(record.get("request_id") or "") or {}
+    return (record.get("status") == "not_supported"
+            and record.get("raw") == "7F1911" and not record.get("dtcs")
+            and row.get("ecu") in COMFORT_ECUS and record.get("bus") == row.get("bus"))
+
+
 def assess(discovery: dict | None = None, dtcs: dict | None = None,
            generic: dict | None = None, readiness: dict | None = None) -> dict:
     """``{"level", "reasons", "missing", "next_steps"}`` (lists of text) for one check.
 
+    ``unchecked`` lists the request IDs of the comfort modules that cannot report codes;
+    ``reasons`` names them in words.
+
     ``discovery``  ``{"modules": [{"request_id"}], "cancelled"}``, optionally with the
                    ``buses`` and ``range`` it covered
-    ``dtcs``       ``{"modules": [{"request_id", "status", "dtcs"}], "cancelled"}``
+    ``dtcs``       ``{"modules": [{"bus", "request_id", "status", "raw", "dtcs"}],
+                   "cancelled"}``
     ``generic``    :func:`obd_generic.read_codes`
     ``readiness``  :func:`obd_generic.read_readiness`
 
@@ -109,6 +136,17 @@ def assess(discovery: dict | None = None, dtcs: dict | None = None,
     _assess_generic(generic, dtcs, danger, attention, missing, todo)
     _assess_readiness(readiness, generic, attention, notes, missing, todo)
 
+    unchecked = list(dict.fromkeys(str(record["request_id"]).upper()
+                                   for record in (dtcs or {}).get("modules") or []
+                                   if _never_reports(record)))
+    if unchecked:
+        names = [module_name(module) for module in unchecked]
+        clean = not (danger or attention or missing)
+        notes.append(("Every other module that answered was read and has no trouble code. "
+                      if clean else "")
+                     + "Not checked, because this comfort equipment cannot report trouble codes: "
+                     + _listed(names, len(names)))
+
     if danger:
         level = DO_NOT_DRIVE
     elif attention:
@@ -117,7 +155,7 @@ def assess(discovery: dict | None = None, dtcs: dict | None = None,
         level = INCOMPLETE if missing else READY
     unique = dict.fromkeys
     return {"level": level, "reasons": list(unique(danger + attention + notes)),
-            "missing": list(unique(missing)),
+            "missing": list(unique(missing)), "unchecked": unchecked,
             "next_steps": _next_steps(level, bool(missing), todo)}
 
 
@@ -199,6 +237,8 @@ def _assess_modules(dtcs, danger, attention, notes, missing, todo) -> set[str]:
         module = str(record.get("request_id") or "").upper()
         name = module_name(module)
         status = record.get("status") or "not_read"
+        if _never_reports(record):
+            continue
         if status != "ok":
             missing.append(f"{name} {_STATUS_TEXT.get(status, 'could not be read')}")
             (todo.no_service if status == "not_supported" else todo.retry).append(name)

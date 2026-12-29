@@ -118,7 +118,10 @@ discovery result, a per-module DTC read, a generic OBD-II read and a readiness
 read into `DO_NOT_DRIVE`, `ATTENTION`, `INCOMPLETE` or `READY`, used by the web
 dashboard and the AI pretrip task. It is pure (no I/O) and never downgrades a
 fault it already found because something else could not be read; it lists what
-is missing instead.
+is missing instead. The one thing that is not a gap: a module in `COMFORT_ECUS`
+(radio, climate, seats, doors) that answers `7F 19 11`, service not supported, on its own network. It is
+named in `reasons` and listed in `unchecked`. NRC `12`, any other module, or a status
+without its raw reply stays a gap.
 
 ## Addressing: `+8` versus `−0x280`
 

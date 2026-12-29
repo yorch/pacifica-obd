@@ -768,7 +768,12 @@ read fails, the earlier values stay, dimmed and with their time.
 | Do not drive | An active fault in the airbag, brake or steering system, or an active engine misfire. |
 | Attention | Any other trouble code, or the check-engine light. |
 | Incomplete | Nothing bad found, but part of the check could not be read; the missing parts are listed. |
-| Ready | Everything was read and it is clean. |
+| Ready | Everything was read and it is clean. Comfort equipment that cannot report trouble codes is named as not checked. |
+
+Some modules answer but have no trouble-code service, so no check can ever read them.
+For the radio and screens, climate, seats and doors, that alone does not prevent
+"Ready". For every other module, and for one this tool does not know, it does. So does
+a module that did not answer or refused for another reason.
 
 Missing data never lowers a fault that was found. The verdict is computed from
 trouble codes by the tool, not by the AI. It does **not** cover tyres, brake wear,

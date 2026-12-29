@@ -62,7 +62,8 @@ const VERDICTS = [
     "Read what the check says to do: some can wait, some should be looked at soon."],
   ["Not fully checked", "Nothing bad was found, but something did not answer.",
     "Turn the ignition on and check again. The result names what is missing."],
-  ["Ready to drive", "Every module was read and none has a code.",
+  ["Ready to drive", "Every module was read and none has a code. A radio, seat, door or "
+    + "climate module that cannot report codes is named as not checked.",
     "Look at the tyres, lights and fluids yourself: the check cannot see them."],
 ];
 

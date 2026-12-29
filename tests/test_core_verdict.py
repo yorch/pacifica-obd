@@ -4,7 +4,14 @@
 """
 from __future__ import annotations
 
-from pacifica_obd.verdict import assess, is_misfire, safety_system
+from pacifica_obd import pacifica_data
+from pacifica_obd.verdict import (
+    COMFORT_ECUS,
+    SAFETY_ECUS,
+    assess,
+    is_misfire,
+    safety_system,
+)
 
 SAFETY = ("744", "747", "75A")
 CLEAN_CODES = {"stored": [], "pending": [], "permanent": None, "total": 0,
@@ -127,6 +134,45 @@ def test_a_module_without_a_code_service_is_named_as_such():  # SAFE-10
     result = check(modules=[*SAFETY, "7E0", "753"], status={"753": "not_supported"})
     assert result["level"] == "INCOMPLETE", result
     assert "does not support reading trouble codes" in result["missing"][0], result
+
+
+def with_reply(module, raw, *, status="not_supported", bus="can-ihs", **parts):
+    names = [*SAFETY, "7E0", *([] if module in (*SAFETY, "7E0") else [module])]
+    return check(modules=names, dtcs={"modules": [
+        {"request_id": m, "dtcs": [], **({"status": status, "raw": raw, "bus": bus} if m == module
+                                         else {"status": "ok"})} for m in names]}, **parts)
+
+
+def test_comfort_equipment_without_a_code_service_is_named_but_no_gap():
+    result = with_reply("7BF", "7F1911")
+    assert (result["level"], result["missing"], result["unchecked"]) == ("READY", [], ["7BF"])
+    assert "Not checked" in result["reasons"][0] and "7BF" in result["reasons"][0], result
+    # Another gap or fault counts as before, and the note stays.
+    result = with_reply("7BF", "7F1911", readiness=None)
+    assert result["level"] == "INCOMPLETE" and "7BF" in result["reasons"][0], result
+    result = with_reply("7BF", "7F1911", readiness={**READINESS, "mil": True})
+    assert result["level"] == "ATTENTION" and "7BF" in result["reasons"][-1], result
+
+
+def test_only_that_answer_from_a_known_comfort_module_is_let_off():
+    for module in (*SAFETY, "7E0", "749", "7E2", "7E3", "7E4", "7E7", "75E", "753", "76B", "76E",
+                   "742", "620", "7C8", "7FF"):
+        result = with_reply(module, "7F1911")
+        assert result["level"] == "INCOMPLETE" and not result["unchecked"], (module, result)
+    for raw, status in (("7F1912", "not_supported"), (None, "not_supported"),
+                        ("7F1011", "not_supported"), ("7F2211", "not_supported"),
+                        ("7F1922", "negative"), ("7F197F", "negative"), (None, "no_response"),
+                        (None, "not_read")):
+        result = with_reply("7BF", raw, status=status)
+        assert result["level"] == "INCOMPLETE" and result["missing"], (raw, status, result)
+    for bus in ("can-c", None):
+        assert with_reply("7BF", "7F1911", bus=bus)["level"] == "INCOMPLETE", bus
+
+
+def test_every_comfort_module_is_in_the_dataset_and_none_is_a_safety_one():
+    known = {row["ecu"] for row in pacifica_data.modules()}
+    assert COMFORT_ECUS <= known, COMFORT_ECUS - known
+    assert not COMFORT_ECUS & frozenset().union(*SAFETY_ECUS.values())
 
 
 def test_a_partly_read_list_still_counts_its_codes():  # SAFE-3

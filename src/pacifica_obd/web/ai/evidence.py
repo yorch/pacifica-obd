@@ -268,25 +268,28 @@ def _scan_is_full(session: dict, dump: dict) -> bool:
                     buses=asked.get("buses"), span=asked.get("range"))
 
 
-def _older_findings(store, session: dict, read: set[tuple], *, before: int | None = None
-                    ) -> list[tuple[dict, list[dict]]]:
+def _older_findings(store, session: dict, read: set[tuple], *, before: int | None = None,
+                    unchecked: list[str] = ()) -> list[tuple[dict, list[dict]]]:
     """``[(session, modules)]``: modules with codes that were not read again since.
 
     ``read`` holds the ``(bus, module)`` pairs of the newest scan. A scan of the whole
-    car replaces everything before it, so the search ends there.
+    car replaces everything before it, so the search ends there, except for the
+    ``unchecked`` modules: no scan could read those since.
     """
-    seen, out = set(read), []
+    seen, out, whole = set(read), [], False
     for row in store.sessions_with_codes("modules", _DEPTH):
         if (before is not None and row["id"] >= before) or not _one_car(store, row, session):
             continue
         dump = dump_from_session(store, row["id"])
         modules = [m for m in dump["modules"] if m["dtc_status"] == "ok"
-                   and not {(m["bus"], m["request_id"]), (None, m["request_id"])} & seen]
+                   and not {(m["bus"], m["request_id"]), (None, m["request_id"])} & seen
+                   and (not whole or m["request_id"] in unchecked)]
         seen |= {(m["bus"], m["request_id"]) for m in modules}
         faulty = [m for m in modules if any(d.get("state") != "not_tested" for d in m["dtcs"])]
         if faulty:
             out.append((row, faulty))
-        if _scan_is_full(row, dump):
+        whole = whole or _scan_is_full(row, dump)
+        if whole and set(unchecked) <= {module for _bus, module in seen}:
             break
     return out
 
@@ -423,6 +426,7 @@ def _add_faults(result: dict, other: dict, source: str) -> dict:
     worse = _rank(other) > _rank(result)
     reasons = [f"{source}: {reason}" for reason in other["reasons"]]
     return {**result, **(other if worse else {}), "missing": result["missing"],
+            "unchecked": result["unchecked"],
             "reasons": reasons + result["reasons"] if worse else result["reasons"] + reasons}
 
 
@@ -515,11 +519,14 @@ def _judge(store, pack: Evidence, dump: dict | None, checks: dict | None,
                     + (f"; {', '.join(row['gaps'])}" if row["gaps"] else "")
                     for row in pack.used]
     older = []
-    if sources.main and not sources.chosen and result["level"] != verdict.READY:
+    # READY can leave out a module that cannot report codes; an older scan may have had some.
+    if sources.main and not sources.chosen and (result["level"] != verdict.READY
+                                                or result["unchecked"]):
         read = {(m.get("bus"), str(m.get("request_id") or "").upper()) for m in modules
                 if (m.get("dtc_status") or m.get("status")) == "ok"}
         older = _older_findings(store, sources.main, read,
-                                before=None if checks is not None else sources.main_id)
+                                before=None if checks is not None else sources.main_id,
+                                unchecked=result["unchecked"])
     for session, found in older:
         # The vital modules are filled in, so that only what was found is judged here.
         judged = [{**m, "status": "ok"} for m in found] + [
