@@ -684,7 +684,10 @@ stays `false` and each DID still wants a hand check in the Raw console.
   module count / DTC count / reading count; the result is stored and links to
   the Database and Reports screens. **Partial captures are shown as partial**
   (the CLI exits 3 and writes artifacts anyway; the UI shows the same
-  "Partial capture" banner and the `aborted` reason).
+  "Partial capture" banner and the `aborted` reason). A capture runs in `scans.js`:
+  it goes on while another screen is open, and its result stays until the page is
+  reloaded, another car is found (or may be: a scan without a VIN after a reconnect)
+  or codes are cleared. The database keeps it.
 - **Endpoints:** `POST /api/uds/capture`, `POST /api/reports/dump`,
   `GET /api/jobs/{id}`, `POST /api/jobs/{id}/cancel`.
 - **States:** *Empty*, *Loading* (streamed progress + Cancel), *Partial*,
@@ -744,6 +747,9 @@ stays `false` and each DID still wants a hand check in the Raw console.
     PDF dependency.
   - **Download** the raw `json`/`xml`/`html`, or a **zip** of all formats.
   - **Compare two sessions** (see §5.9) rendered as a diff report.
+  - A report from the car is made while other screens are open. On return the report
+    that was open, the settings of the last one and the last comparison are there again.
+    A typed VIN is not: the next car may be another one.
 - **Endpoints:** `POST /api/reports/dump`, `POST /api/reports/from-session`,
   `GET /api/reports/{id}`, `GET /api/reports/{id}/html`,
   `GET /api/reports/{id}/download/{fmt}`, `GET /api/reports/{id}/zip`,

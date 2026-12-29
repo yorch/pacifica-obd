@@ -167,7 +167,8 @@ const JOB_TEXT = {
   "clear-codes": "clearing codes",
 };
 const SCAN_HOME = { check: () => "#/", scan: () => "#/modules",
-  repair: (running) => `#/repairs?id=${running.repair}` };
+  repair: (running) => `#/repairs?id=${running.repair}`, capture: () => "#/capture",
+  report: () => "#/reports" };
 
 function setText(id, text) {
   const node = document.getElementById(id);

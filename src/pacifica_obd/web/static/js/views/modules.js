@@ -16,7 +16,7 @@ export function render(root, ctx) {
   // The scan and its results live in scans.js: they outlast this screen, and the check
   // on the Dashboard fills the same list. A running scan shows its own settings.
   const state = scans;
-  const given = scans.running?.options || {};
+  const given = (scans.running?.kind === "scan" && scans.running.options) || {};
   const filter = { text: "", bus: "", codes: "", faulty: false };
   let nameOf = (bus, id) => `Module ${id}`;
 
