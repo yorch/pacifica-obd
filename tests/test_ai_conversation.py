@@ -674,6 +674,37 @@ def test_the_pretrip_check_is_never_ready_on_missing_reads():
     support.run(app, body)
 
 
+def test_an_old_code_of_a_module_that_cannot_report_any_more_is_not_forgotten():
+    app = _start()
+    first = scan({**CLEAN, "7BF": [("B1473", "8B")]})
+    _set(first, days=2, args={"bus": "both"})
+    replies = [{"bus": "can-c", "request_id": rid, "status": "ok", "dtcs": []} for rid in CLEAN]
+    radio = {"bus": "can-ihs", "request_id": "7BF", "status": "not_supported", "raw": "7F1911",
+             "dtcs": []}
+    clean = {"generic": {"stored": [], "pending": [], "permanent": []},
+             "readiness": {"available": True, "mil": False, "monitors": []}}
+
+    async def level(client, modules):
+        found = {"modules": modules, "buses": ["can-c", "can-ihs"], "range": ["700", "7FF"]}
+        meta, _done, answer, _events = await ask(client, "/api/ai/tasks/pretrip", checks={
+            **clean, "discovery": found, "dtcs": found},
+            checks_at=datetime.now(timezone.utc).isoformat())
+        return meta["verdict"]["level"], answer
+
+    async def body(client):
+        assert (await level(client, [*replies, {**radio, "status": "ok"}]))[0] == "READY"
+        # The check stores its own scan, which is a whole one, before it is judged.
+        for _ in range(2):
+            found, answer = await level(client, [*replies, radio])
+            assert found == "ATTENTION" and "B1473" in answer, answer
+            _set(scan({**CLEAN, "7BF": "not_supported"}), args={"bus": "both"})
+        # Once the radio was read without a code, the old one is over.
+        _set(scan({**CLEAN, "7BF": []}), args={"bus": "both"})
+        assert (await level(client, [*replies, radio]))[0] == "READY"
+
+    support.run(app, body)
+
+
 def _conflicts(events: list) -> list[dict]:
     return [event["data"] for event in events if event["data"].get("code") == "verdict_conflict"]
 

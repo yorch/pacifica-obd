@@ -12,6 +12,10 @@ import { clockOf, countText, plainError } from "./format.js";
 import { createTask, scanFraction } from "./jobs.js";
 import { busLabel, lastPretrip } from "./vehicle.js";
 
+// The modules of a scan that had a code, now or in the past.
+const withCodes = (scan) => (scan?.modules || []).filter((row) =>
+  (row.dtcs || []).some((dtc) => isCounted(dtc) || isPast(dtc))).map((row) => row.request_id);
+
 export const RECONNECTED = "The adapter was reconnected, or the car did not say which one it is, "
   + "so it is not certain that all of this is from the same car. Check the car again.";
 
@@ -99,7 +103,9 @@ function separate(since) {
 
 function noteReconnect() {
   if (adapterGone && ABOUT_THE_CAR
-    .some((name) => (name === "capture" ? scans.capture?.result : scans[name]))) scans.unconfirmed = true;
+    .some((name) => (name === "capture" ? scans.capture?.result : scans[name]))) {
+    scans.unconfirmed = true;
+  }
   adapterGone = false;
 }
 
@@ -248,13 +254,20 @@ export async function runCheck() {
       storeCodes(scan, WHOLE_CAR, Date.now());
       scans.partial = Boolean(scan.cancelled);
     }
-    const verdict = await api.pretripVerdict(checks);
+    let verdict = await api.pretripVerdict(checks);
     const at = Date.now();
     const last = scans.check;
     // A check that could not read everything does not take back what an earlier one said.
-    const worse = [last && { at: last.at, level: last.verdict.level }, last?.earlier]
-      .find((one) => one && verdict.missing?.length
+    // Nor does one in which a module that had codes then cannot report them any more.
+    const worse = [last && { at: last.at, level: last.verdict.level,
+      modules: withCodes(last.scan) }, last?.earlier].find((one) => one
+        && (verdict.missing?.length || one.modules.some((id) => verdict.unchecked?.includes(id)))
         && severity(one.level) > severity(verdict.level)) || null;
+    if (worse && verdict.level === "READY") {
+      verdict = { ...verdict, level: worse.level, next_steps: [`Have what the check at ${
+        clockOf(worse.at)} found looked at. A module that had a code then cannot report codes `
+        + "now, so this check cannot tell whether it is gone."] };
+    }
     scans.check = { at, verdict, scan, readiness, problems: [...problems],
       engineKey: engineKey(engine), earlier: worse };
     lastPretrip.checks = checks;

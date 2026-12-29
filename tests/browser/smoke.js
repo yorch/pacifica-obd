@@ -572,6 +572,52 @@ async function stoppedWithoutVin(browser) {
   await page.context().close();
 }
 
+// A radio without a trouble-code service does not keep the car from READY, but is named.
+async function radioWithoutCodes(browser) {
+  const page = await newPage(browser);
+  const module = (bus, id, more) => ({ bus, request_id: id, response_id: null, status: "ok",
+    raw: "5902FF", dtcs: [], ...more });
+  await page.route("**/api/obd/dtc", (route) => route.fulfill({ json: { vin: null, stored: [],
+    pending: [], permanent: [], total: 0,
+    read: { stored: "ok", pending: "ok", permanent: "ok" } } }));
+  await page.route("**/api/obd/readiness", (route) => route.fulfill({ json: { available: true,
+    mil: false, dtc_count: 0, monitors: [] } }));
+  await page.route("**/api/uds/dtc-all", (route) => route.fulfill({ json: { vin: null,
+    cancelled: false, incomplete: true, total_dtcs: 0, buses: ["can-c", "can-ihs"],
+    range: ["700", "7FF"], modules: [
+      ...["744", "747", "75A", "7E0"].map((id) => module("can-c", id)),
+      module("can-ihs", "7BF", { status: "not_supported", raw: "7F1911" })] } }));
+  await page.open("/");
+  await page.locator("#check-run").click();
+  const result = page.locator(".verdict");
+  await result.waitFor({ timeout: 30000 });
+  const text = await result.innerText();
+  check(await page.locator(".verdict--ok").count() === 1 && /Not checked, because.*7BF/.test(text)
+    && !(await page.getByText("Could not be checked").count()),
+  "a radio that cannot report codes is named, and does not prevent READY");
+  // But not if it had a code before: this check cannot tell whether that is gone.
+  const again = async (radio) => {
+    await page.route("**/api/uds/dtc-all", (route) => route.fulfill({ json: { vin: null,
+      cancelled: false, incomplete: false, total_dtcs: 0, buses: ["can-c", "can-ihs"],
+      range: ["700", "7FF"], modules: [
+        ...["744", "747", "75A", "7E0"].map((id) => module("can-c", id)),
+        module("can-ihs", "7BF", radio)] } }));
+    const done = page.waitForResponse("**/api/pretrip/verdict");
+    await page.locator("#check-run").click();
+    await done;
+    await page.locator("#check-run:visible").waitFor();
+    return (await page.locator(".verdict__word").innerText()).trim();
+  };
+  const none = { status: "not_supported", raw: "7F1911" };
+  const words = [await again({ dtcs: [{ code: "B1473", state: "active", status: "8B" }] }),
+    await again(none), await again(none)];
+  check(words.every((word) => word === "Needs attention")
+    && await page.getByText("still stands").count() === 1,
+  `a code of a radio that cannot report any more still stands (${words.join(", ")})`);
+  check(await again({}) === "Ready to drive", "until the radio is read without a code");
+  await page.context().close();
+}
+
 async function unplugged(browser) {
   const page = await newPage(browser);
   await page.route("**/api/uds/dtc-all", (route) => route.fulfill({ status: 503, json: { error: {
@@ -827,7 +873,7 @@ async function focus(browser) {
     check(!page.problems.length, `no console errors while using it ${page.problems.join("; ")}`);
     for (const run of [modules, scanProgress, reconnected, leaveDuringCheck, leaveDuringScan,
       leaveDuringCapture, oneLatestScan,
-      stoppedWithoutVin, unplugged]) {
+      stoppedWithoutVin, radioWithoutCodes, unplugged]) {
       await step(run.name, () => run(browser));
     }
     await step("phone battery", () => phoneBattery(browser));
