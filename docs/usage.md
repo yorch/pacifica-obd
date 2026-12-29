@@ -692,15 +692,22 @@ uv run pacifica-obd vehicles --json
 
 ## tui
 
-A terminal interface over the same shared layer: codes, live data, readiness,
-freeze frame, VIN, module scans, DID reads, capture, local history, the raw
-console and guarded writes. Press `?` or F1 for the keys.
+A terminal interface over the same shared layer: the pre-trip check, codes, live
+data, readiness, freeze frame, VIN, module scans, DID reads, capture, local history,
+the raw console and guarded writes. Press `?` or F1 for the keys.
 
 ```sh
 uv run pacifica-obd tui
 uv run pacifica-obd tui --port /dev/cu.usbserial-1420 --db ~/car.db
 uv run pacifica-obd tui --no-log
 ```
+
+**Pre-trip check.** Press `k`, or **Check the car**. It reads the engine codes, the
+emissions self-tests and every module on both networks, whatever bus and range are
+chosen on the left, and only reads. The findings come first and the verdict last, so it is
+on screen when the check ends. The [verdicts](#web) are the same as in the web app. `s`
+stops the check. A stopped check, or one that could not read everything, does not take
+back a worse verdict from an earlier check of the same car, and says so.
 
 Anything that changes the car or the adapter opens a dialog that starts on
 Cancel and shows the exact request; you type the module ID (for a key or write) or

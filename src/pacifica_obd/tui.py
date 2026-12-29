@@ -61,7 +61,7 @@ from textual.widgets import (
     Switch,
 )
 
-from pacifica_obd import capture, guarded, obd_generic, raw_guard
+from pacifica_obd import capture, guarded, obd_generic, raw_guard, verdict
 from pacifica_obd.adapter import (
     AdapterError,
     address_module,
@@ -111,6 +111,16 @@ class _Refused(Exception):
     Raised by ``PacificaTui._exclusive`` so a worker can never accidentally run
     its body without owning the adapter.
     """
+
+
+@dataclass
+class _Check:
+    """What the last pre-trip check said, so that a later one cannot quietly drop it."""
+
+    at: str
+    level: str
+    modules: set[str]
+    vin: str | None
 
 
 class _SearchAborted(Exception):
@@ -170,6 +180,12 @@ _OUTCOME = {
     "unexpected": ("unexpected answer: outcome unknown. Do not repeat it; "
                    "re-read to check", "bold red"),
 }
+
+#: The style of a pre-trip verdict's headline.
+_LEVEL_STYLE = {verdict.READY: "bold white on dark_green",
+                verdict.ATTENTION: "bold black on yellow",
+                verdict.DO_NOT_DRIVE: "bold white on red",
+                verdict.INCOMPLETE: "bold black on yellow"}
 
 #: Why a seed request, or the key computed from it, came to nothing.
 _SEED_TEXT = {
@@ -840,6 +856,7 @@ class PacificaTui(App[None]):
         Binding("s", "stop", "Stop"),
         Binding("question_mark", "help", "Help"),
         Binding("q", "quit", "Quit"),
+        Binding("k", "check", "Check the car"),
         # connection
         Binding("c", "connect", "Connect"),
         Binding("p", "ports", "Choose port"),
@@ -894,6 +911,7 @@ class PacificaTui(App[None]):
         self._car_vin: str | None = None
         self._vin_asked = False
         self._auto_vin: str | None = None
+        self._checks: list[_Check] = []  # those whose faults are not settled; worker thread only
         # Persistence. An injected store belongs to the caller, who also closes it.
         self._store = store
         self._own_store = store is None
@@ -929,6 +947,8 @@ class PacificaTui(App[None]):
                 yield Button("Connect", id="btn-connect", variant="success", classes="narrow")
                 yield Button("Choose port…", id="btn-port", classes="narrow")
                 yield Button("Disconnect", id="btn-disconnect", classes="narrow")
+                yield Button("Check the car (pre-trip)", id="btn-check", variant="primary",
+                             classes="narrow")
                 yield Static("Bus / scan range", classes="panel-title")
                 yield Select(
                     [
@@ -998,11 +1018,12 @@ class PacificaTui(App[None]):
         self._table = self.query_one("#table", DataTable)
         self._status_view = self.query_one("#status", Static)
         self._write(
-            Text("pacifica-obd TUI — press c to connect, then pick an action.", style="bold")
+            Text("pacifica-obd TUI — press c to connect, then k to check the car.", style="bold")
         )
         self._line(
-            "Keys: c connect · p port · i info · v VIN · g OBD DTCs · d UDS DTCs · m modules · "
-            "r read DID · w watch · o monitor · C capture · x raw · s stop · ? all keys",
+            "Keys: c connect · p port · k check the car · i info · v VIN · g OBD DTCs · "
+            "d UDS DTCs · m modules · r read DID · w watch · o monitor · C capture · "
+            "x raw · s stop · ? all keys",
             "dim",
         )
         self._line(
@@ -1529,6 +1550,12 @@ class PacificaTui(App[None]):
     # -- actions: reads ----------------------------------------------------
     # The engine-computer reads (generic OBD-II) are only served on CAN-C, so they do not
     # follow the bus selector; everything about modules does.
+    def action_check(self) -> None:
+        """The pre-trip check: engine codes, self-tests and every module on both networks."""
+        self._start("Check the car", partial(self._do_check, self._typed_vin()), record="check",
+                    details={"bus": "both", "start": "%03X" % capture.SCAN_START,
+                             "end": "%03X" % capture.SCAN_END})
+
     def action_info(self) -> None:
         """Adapter identity, voltage, whether the car answers, and the VIN."""
         self._start("Info", self._do_info, record="info")
@@ -2266,6 +2293,7 @@ class PacificaTui(App[None]):
             "btn-connect": self.action_connect,
             "btn-port": self.action_ports,
             "btn-disconnect": self.action_disconnect,
+            "btn-check": self.action_check,
             "btn-info": self.action_info,
             "btn-vin": self.action_vin,
             "btn-live": self.action_live,
@@ -2370,6 +2398,117 @@ class PacificaTui(App[None]):
         if typed is not None and store is not None and self._session is not None:
             store.upsert_vehicle(typed, year=year_from_vin(typed))
             store.backfill_vin(self._session, typed)
+
+    # -- the pre-trip check ----------------------------------------------------
+    def _do_check(self, typed: str | None, elm: SessionKeeper) -> str | None:
+        """Read everything the verdict needs, then say it. A part that fails is a gap."""
+        self._post(self._section, "Pre-trip check")
+        self._post(self._line, "Reads the trouble codes of the whole car. Nothing is cleared or "
+                               "changed. It can take a few minutes; s stops it.", "dim")
+        problems: list[str] = []
+        lost: list[Elm327Error] = []
+
+        def part(text: str, read: Callable[[], object]) -> object:
+            if lost or self._cancel.is_set():
+                return None
+            self._post(self._line, text, "dim")
+            try:
+                return read()
+            except Elm327Error as exc:  # what was read until now still counts
+                lost.append(exc)
+                problems.append(f"The adapter was lost: {exc}")
+            except Exception as exc:  # noqa: BLE001 - one failed part must not end the check
+                problems.append(str(exc) or type(exc).__name__)
+            return None
+
+        # The plug can move to another car without a disconnect, so what an earlier read
+        # said does not count: only this check's own answer, or else what the user typed.
+        self._car_vin, self._vin_asked = None, True
+        part("Asking which car this is…", lambda: self._learn_vin(
+            obd_generic.read_vin(self._obd(elm)) or capture.agreed_vin(
+                elm, [("can-c", "7E0")], timeout_ms=DEFAULT_TIMEOUT_MS, cancel=self._cancel)))
+        generic = part("Reading the engine codes…",
+                       lambda: obd_generic.read_codes(self._obd(elm)))
+        readiness = part("Reading the emissions self-tests…",
+                         lambda: obd_generic.read_readiness(self._obd(elm)))
+        modules: list[dict] = []
+        scan = part("Asking the car's modules…", lambda: capture.scan_codes(
+            elm, bus="both", timeout_ms=DEFAULT_TIMEOUT_MS, cancel=self._cancel,
+            progress=self._progress, results=modules))
+        if scan is None:  # cut short, which is not the same as a car that is silent
+            scan = {"buses": ["can-c", "can-ihs"], "modules": modules,
+                    "cancelled": self._cancel.is_set(), "failed": not self._cancel.is_set()}
+        # Whether something could not be read is settled here; the VIN is only about where
+        # the results are kept.
+        failed, unread = bool(problems), list(problems)
+        if self._car_vin is None:
+            answered = [(row["bus"], row["request_id"]) for row in modules
+                        if row["status"] in ("ok", "negative")]
+            part("Asking the modules which car this is…", lambda: self._learn_vin(
+                capture.agreed_vin(elm, answered[:4], agree=2, timeout_ms=DEFAULT_TIMEOUT_MS,
+                                   cancel=self._cancel)))
+        vin = self._tag_vin(elm, typed)
+        if self._car_vin is None:
+            self._vin_asked = False  # the next read may ask again
+        if generic is not None:
+            self._store_codes(vin, generic)
+        self._store_module_codes(vin, modules)
+        # The code scan searches for the modules itself, so its list is the discovery.
+        self._show_check(verdict.assess(scan, scan, generic, readiness), scan, unread, vin)
+        if lost:
+            raise lost[0]
+        # Not "ok": other screens would take the scan for a complete one.
+        return "error" if failed else None
+
+    def _show_check(self, result: dict, scan: dict, problems: list[str],
+                    vin: str | None) -> None:
+        """Findings first and the verdict last, where a terminal leaves the reader."""
+        level, steps, note = result["level"], result["next_steps"], None
+        this_car = [one for one in self._checks if not (one.vin and vin and one.vin != vin)]
+        standing = [one for one in this_car
+                    if verdict.still_stands(result, one.level, one.modules)]
+        if standing:
+            worst = next((one for one in standing if one.level == verdict.DO_NOT_DRIVE),
+                         standing[-1])
+            note = (f'The check at {worst.at} said "{verdict.LEVEL_TEXT[worst.level]}". This one '
+                    "could not read everything, so what that check found still stands.")
+            if not (vin and worst.vin):
+                note = "If this is still the same car: " + note[0].lower() + note[1:]
+            if level == verdict.READY:
+                level = worst.level
+                steps = [f"Have what the check at {worst.at} found looked at. A module that had "
+                         "a code then cannot report codes now, so this check cannot tell "
+                         "whether it is gone."]
+        # An earlier fault is forgotten only once a full check of that car did not need it.
+        self._checks = [one for one in self._checks
+                        if one.vin != vin or not verdict.settles(result, one.modules)]
+        if result["level"] in (verdict.ATTENTION, verdict.DO_NOT_DRIVE):
+            self._checks.append(_Check(time.strftime("%H:%M"), result["level"],
+                                       verdict.modules_with_codes(scan), vin))
+        reasons = result["reasons"] or (["Every module answered and none has a trouble code."]
+                                        if level == verdict.READY else [])
+        self._post(self._bullets, "What was found", reasons)
+        self._post(self._bullets, "Could not be checked",
+                   list(dict.fromkeys(result["missing"] + problems)))
+        headline = Text("\n")
+        headline.append(f" {verdict.LEVEL_TEXT[level].upper()} ", style=_LEVEL_STYLE[level])
+        self._post(self._write, headline)
+        if note:
+            self._post(self._line, note, "bold yellow")
+        self._post(self._bullets, "What to do next", steps)
+        self._post(self._line, "This reads trouble codes. It cannot see tyres, brake wear or "
+                               "leaks.", "dim")
+
+    def _bullets(self, title: str, lines: list[str]) -> None:
+        if not lines:
+            return
+        self._line(title, "bold")
+        for line in lines:
+            row = Table.grid(padding=(0, 1))  # keeps wrapped lines under their own text
+            row.add_column(no_wrap=True)
+            row.add_column(overflow="fold")
+            row.add_row("  •", Text(line))
+            self._write(row)
 
     # -- the engine computer (generic OBD-II) ----------------------------------
     def _do_info(self, elm: SessionKeeper) -> None:
@@ -2568,13 +2707,16 @@ class PacificaTui(App[None]):
         result = capture.scan_codes(elm, bus=bus, module=module, start=start, end=end,
                                     timeout_ms=DEFAULT_TIMEOUT_MS, cancel=self._cancel,
                                     progress=self._progress)
-        store = self._writable_store()
-        if store is not None:
-            for record in result["modules"]:
-                store.add_dtcs(self._session, vin, record["bus"], record["request_id"],
-                               record["dtcs"], record["raw"], read_status=record["status"])
+        self._store_module_codes(vin, result["modules"])
         self._show_module_codes(result["modules"])
         self._code_summary(result["modules"], stopped=self._stopped("not every module was read"))
+
+    def _store_module_codes(self, vin: str | None, records: Sequence[dict]) -> None:
+        store = self._writable_store()
+        if store is not None:
+            for record in records:
+                store.add_dtcs(self._session, vin, record["bus"], record["request_id"],
+                               record["dtcs"], record["raw"], read_status=record["status"])
 
     def _show_module_codes(self, records: Sequence[dict]) -> None:
         """Codes that count, then past ones apart; never-tested records only as a number."""

@@ -10,7 +10,9 @@ from pacifica_obd.verdict import (
     SAFETY_ECUS,
     assess,
     is_misfire,
+    modules_with_codes,
     safety_system,
+    still_stands,
 )
 
 SAFETY = ("744", "747", "75A")
@@ -35,6 +37,30 @@ def test_only_a_full_clean_read_is_ready():
     assert (result["level"], result["reasons"], result["missing"]) == ("READY", [], []), result
     assert assess()["level"] == "INCOMPLETE", "nothing answered used to be READY"
     assert len(assess()["missing"]) == 4, assess()
+
+
+def test_an_earlier_finding_stands_until_a_full_check_says_otherwise():
+    clean, gap = check(), check(status={"747": "no_response"})
+    assert not still_stands(clean, "DO_NOT_DRIVE", {"744"})
+    assert still_stands(gap, "DO_NOT_DRIVE", {"744"}) and still_stands(gap, "ATTENTION", set())
+    assert not still_stands(gap, "READY", set()) and not still_stands(gap, "INCOMPLETE", set())
+    worse = check({"744": [("B0001", "active")]}, status={"747": "no_response"})
+    assert not still_stands(worse, "DO_NOT_DRIVE", {"744"}), "this one says so itself"
+    mute = {**clean, "unchecked": ["7BE"]}
+    assert still_stands(mute, "ATTENTION", {"7BE"}) and not still_stands(mute, "ATTENTION", {"744"})
+    assert modules_with_codes({"modules": [
+        {"request_id": "744", "dtcs": [{"code": "B0001", "state": "history"}]},
+        {"request_id": "747", "dtcs": [{"code": "C0001", "state": "not_tested"}]}]}) == {"744"}
+    assert modules_with_codes(None) == set()
+
+
+def test_a_scan_an_error_cut_short_is_not_called_stopped():
+    scan = {"modules": [{"request_id": "7E0", "status": "ok", "dtcs": []}], "failed": True}
+    result = check(discovery=scan, dtcs=scan)
+    assert result["level"] == "INCOMPLETE", result
+    assert "The search for control modules was not completed" in result["missing"], result
+    assert any("(744) was not read" in line for line in result["missing"]), result
+    assert "stopped" not in str(result) and "run to the end" not in str(result), result
 
 
 def test_active_safety_faults_and_misfires_stop_the_trip():

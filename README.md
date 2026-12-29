@@ -11,7 +11,7 @@ Three front ends share one diagnostics layer:
 | Front end | Start it | For |
 |---|---|---|
 | **Web UI** | `uv run pacifica-obd web` | Plain-words dashboard, live charts, history, reports, optional AI assistant |
-| **Terminal UI** | `uv run pacifica-obd tui` | Keyboard and mouse, no browser |
+| **Terminal UI** | `uv run pacifica-obd tui` | Pre-trip check and every read, by keyboard or mouse, no browser |
 | **CLI** | `uv run pacifica-obd <command>` | Scripts, JSON output, logging |
 
 ## Setup

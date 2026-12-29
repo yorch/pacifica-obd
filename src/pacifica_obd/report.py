@@ -16,6 +16,7 @@ from pathlib import Path
 
 from pacifica_obd import private_files
 from pacifica_obd.uds import is_counted
+from pacifica_obd.verdict import LEVEL_TEXT
 
 _TAG_SAFE = re.compile(r"[^A-Za-z0-9_.-]")
 _XML_BAD = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd]")
@@ -159,11 +160,6 @@ def module_label(module: dict) -> str:
                       *([_count(past, "past code")] if past else [])])
 
 
-#: The same words as on the Dashboard.
-_LEVEL_TEXT = {"READY": "Ready to drive", "ATTENTION": "Needs attention",
-               "DO_NOT_DRIVE": "Do not drive", "INCOMPLETE": "Not fully checked"}
-
-
 def demo_html(dump: dict) -> str:
     """The mark on a report about the made-up car; it repeats on every printed page."""
     if not dump.get("demo"):
@@ -184,7 +180,7 @@ def verdict_html(dump: dict) -> str:
         lines = "".join(f"<li>{_esc(line)}</li>" for line in verdict.get(key) or [])
         return f"<h3>{title}</h3><ul>{lines}</ul>" if lines else ""
 
-    return (f"<h2>Check result: {_esc(_LEVEL_TEXT.get(level, level))}</h2>"
+    return (f"<h2>Check result: {_esc(LEVEL_TEXT.get(level, level))}</h2>"
             '<p class="sub">Worked out from the trouble codes that were read. It cannot see '
             "tyres, brake wear or leaks.</p>"
             + listed("What to do next", "next_steps") + listed("Why", "reasons")

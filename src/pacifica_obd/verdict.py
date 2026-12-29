@@ -22,6 +22,10 @@ from pacifica_obd.uds import dtc_state
 
 READY, ATTENTION, DO_NOT_DRIVE, INCOMPLETE = "READY", "ATTENTION", "DO_NOT_DRIVE", "INCOMPLETE"
 
+#: Each level in the words every front end shows.
+LEVEL_TEXT = {READY: "Ready to drive", ATTENTION: "Needs attention",
+              DO_NOT_DRIVE: "Do not drive", INCOMPLETE: "Not fully checked"}
+
 #: Dataset ECU names of the modules a fault in which makes the car unsafe.
 SAFETY_ECUS = {
     "airbag": frozenset({"ORC_PN", "OCM_PN"}),
@@ -119,7 +123,7 @@ def assess(discovery: dict | None = None, dtcs: dict | None = None,
     ``discovery``  ``{"modules": [{"request_id"}], "cancelled"}``, optionally with the
                    ``buses`` and ``range`` it covered
     ``dtcs``       ``{"modules": [{"bus", "request_id", "status", "raw", "dtcs"}],
-                   "cancelled"}``
+                   "cancelled"}``; ``failed`` if an error cut the scan short
     ``generic``    :func:`obd_generic.read_codes`
     ``readiness``  :func:`obd_generic.read_readiness`
 
@@ -157,6 +161,34 @@ def assess(discovery: dict | None = None, dtcs: dict | None = None,
     return {"level": level, "reasons": list(unique(danger + attention + notes)),
             "missing": list(unique(missing)), "unchecked": unchecked,
             "next_steps": _next_steps(level, bool(missing), todo)}
+
+
+def modules_with_codes(dtcs: dict | None) -> set[str]:
+    """The modules of a scan that listed a fault, now or in the past."""
+    return {str(record.get("request_id") or "").upper()
+            for record in (dtcs or {}).get("modules") or [] for dtc in record.get("dtcs") or []
+            if (dtc.get("state") or dtc_state(dtc.get("status"))) != "not_tested"}
+
+
+#: The levels that say something was found, by how bad it is.
+_FOUND = {ATTENTION: 1, DO_NOT_DRIVE: 2}
+
+
+def settles(result: dict, modules: set[str]) -> bool:
+    """Whether ``result`` can say what became of the faults of an earlier check.
+
+    ``modules`` are those that had codes then (:func:`modules_with_codes`). A check with a
+    gap cannot, nor one in which such a module can no longer report codes.
+    """
+    return not result["missing"] and not modules & set(result["unchecked"])
+
+
+def still_stands(result: dict, level: str, modules: set[str]) -> bool:
+    """Whether an earlier, worse check of the same car still counts after ``result``.
+
+    The web app does the same in ``scans.js``.
+    """
+    return not settles(result, modules) and _FOUND.get(level, 0) > _FOUND.get(result["level"], 0)
 
 
 @dataclass
@@ -277,10 +309,13 @@ def _check_coverage(discovery, dtcs, read: set[str], missing, todo) -> None:
                                   or (dtcs or {}).get("cancelled"))
     if stopped:
         missing.append("The check was stopped before it finished")
+    elif (dtcs or {}).get("failed"):
+        missing.append("The search for control modules was not completed")
+    cut = stopped or bool((dtcs or {}).get("failed"))
     found = {str(m.get("request_id") or "").upper()
              for m in (discovery or {}).get("modules") or []}
     if discovery is not None and not found and not read:
-        if not stopped:  # a check stopped at once asked nobody
+        if not cut:  # a check cut short at once asked nobody
             missing.append("No control module answered")
             todo.silent = True
         return
@@ -294,7 +329,7 @@ def _check_coverage(discovery, dtcs, read: set[str], missing, todo) -> None:
     for module, name in REQUIRED.items():
         if module not in found | asked:
             missing.append(f"The {name} ({module}) "
-                           + ("was not read" if stopped else "did not answer"))
+                           + ("was not read" if cut else "did not answer"))
             todo.retry.append(f"the {name} ({module})")
     _check_scope(dtcs if discovery is None else discovery, missing, todo)
 

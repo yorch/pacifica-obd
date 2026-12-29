@@ -116,7 +116,7 @@ failed read is never shown as "zero codes". Each stored DTC also carries a
 three count toward a total. `verdict.assess()` is the one function that turns a
 discovery result, a per-module DTC read, a generic OBD-II read and a readiness
 read into `DO_NOT_DRIVE`, `ATTENTION`, `INCOMPLETE` or `READY`, used by the web
-dashboard and the AI pretrip task. It is pure (no I/O) and never downgrades a
+dashboard, the terminal UI and the AI pretrip task. It is pure (no I/O) and never downgrades a
 fault it already found because something else could not be read; it lists what
 is missing instead. The one thing that is not a gap: a module in `COMFORT_ECUS`
 (radio, climate, seats, doors) that answers `7F 19 11`, service not supported, on its own network. It is

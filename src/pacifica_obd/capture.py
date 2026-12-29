@@ -179,16 +179,17 @@ def _targets(elm, bus: str, module, start, end, timeout_ms, cancel, progress) ->
 
 
 def scan_codes(elm, *, bus="can-c", module=None, start: int = SCAN_START, end: int = SCAN_END,
-               timeout_ms: int = 100, cancel=None, progress=None) -> dict:
+               timeout_ms: int = 100, cancel=None, progress=None, results=None) -> dict:
     """Trouble codes of one module, or of every module that answers.
 
     ``{buses, modules: [read_module_codes…], total_dtcs, incomplete, cancelled}``.
     ``total_dtcs`` leaves out history and never-tested records, and is None when no
     module could be read. ``incomplete`` is True when any module failed or no
-    module answered.
+    module answered. Pass a list as ``results`` to keep what was read if the adapter is
+    lost on the way.
     """
     buses = bus_list(bus)
-    results: list[dict] = []
+    results = [] if results is None else results
     for one in buses:
         if _stopped(cancel):
             break
@@ -230,6 +231,28 @@ def vin_of(records: Iterable[dict]) -> str | None:
         if record.get("did") == "F190" and record.get("status") == "ok" \
                 and looks_like_vin(record.get("ascii")):
             return record["ascii"].upper()
+    return None
+
+
+def agreed_vin(elm, modules: Iterable[tuple[str, str]], *, agree: int = 1,
+               timeout_ms: int = 100, cancel=None) -> str | None:
+    """The VIN that ``agree`` of these ``(bus, module)`` pairs report (``22 F190``).
+
+    A used part can carry the VIN of the car it came from, so one module other than the
+    engine computer does not prove which car this is.
+    """
+    votes: dict[str, int] = {}
+    wait = read_wait(timeout_ms)
+    for bus, module in modules:
+        if _stopped(cancel):
+            break
+        configure_bus(elm, bus, timeout_ms)
+        expected = open_module(elm, module, wait=wait)
+        vin = vin_of([read_did(elm, 0xF190, wait, expect_header=expected)])
+        if vin:
+            votes[vin] = votes.get(vin, 0) + 1
+            if votes[vin] >= agree:
+                return vin
     return None
 
 
