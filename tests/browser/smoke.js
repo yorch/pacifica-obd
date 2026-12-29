@@ -552,6 +552,72 @@ async function assistant(page) {
   const last = await page.locator(".bubble").last().innerText();
   check(last.includes("Active misfire"), "a warning the answer plays down is still shown");
   check(/unknown/.test(await page.locator(".meter").innerText()), "an unknown cost is not $0");
+  await page.unroute("**/api/ai/chat");
+  await savedConversations(page);
+}
+
+// Saved, opened again after leaving the screen, continued and deleted.
+async function savedConversations(page) {
+  const leaveAndReturn = async () => {
+    await page.locator('.rail a[href="#/help"]').click();
+    await page.locator('.rail a[href="#/assistant"]').click();
+    await page.getByText("Model: fake-1").waitFor();
+  };
+  const savedButton = page.getByRole("button", { name: "Saved conversations" });
+  const dialog = page.locator("[role=dialog]");
+  await savedButton.click();
+  await dialog.getByText("You can turn that on in Settings").waitFor();
+  check(true, "with saving off, the list says how to turn it on");
+  await page.keyboard.press("Escape");
+
+  await page.evaluate(() => fetch("/api/ai/config", { method: "PUT",
+    headers: { "Content-Type": "application/json", "X-Pacifica-Request": "1" },
+    body: JSON.stringify({ persist_conversations: true }) }));
+  await leaveAndReturn();
+  await page.getByRole("button", { name: "Is the car all right for a trip?" }).click();
+  await page.locator("#assistant-message").fill("Can I take the trip?");
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  await send.click();
+  await page.locator(".bubble .verdict").waitFor();
+  await page.waitForFunction(() => !document.querySelector(".composer__input")
+    .closest("form").querySelector("[type=submit]").disabled);
+  await leaveAndReturn();
+  check(await page.locator(".bubble").count() === 0, "the screen starts with a new conversation");
+
+  await page.route("**/api/ai/conversations/*", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await route.continue();
+  });
+  const loaded = page.waitForResponse(/conversations\/\w+/);
+  await savedButton.click();
+  await dialog.getByRole("button", { name: /^Can I take the trip/ }).click();
+  await page.getByRole("button", { name: "New conversation" }).click();
+  await loaded;
+  await page.waitForTimeout(200);
+  check(await page.locator(".bubble").count() === 0 && await savedButton.isEnabled(),
+    "New conversation wins over a saved one that is still loading");
+  await page.unroute("**/api/ai/conversations/*");
+
+  const before = page.posts.length;
+  await savedButton.click();
+  await dialog.getByRole("button", { name: /^Can I take the trip/ }).click();
+  await page.getByText("Saved conversation, last answered on").waitFor();
+  check(await page.locator(".bubble").count() === 2, "a saved conversation opens again");
+  check(/at that time/i.test(await page.locator(".bubble .verdict").innerText()),
+    "with this tool's own verdict of that time beside the answer");
+  check(page.posts.length === before, "opening one sends nothing");
+  await page.locator("#assistant-message").fill("And tomorrow?");
+  const asked = page.waitForRequest(/api\/ai\/chat/);
+  await send.click();
+  check(Boolean((await asked).postDataJSON().conversation_id), "the next question continues it");
+  await page.waitForFunction(() => document.querySelectorAll(".bubble").length === 4
+    && !document.querySelector(".composer [type=submit], form [type=submit]").disabled);
+  await savedButton.click();
+  await dialog.getByRole("button", { name: /^Delete "Can I take/ }).click();
+  await page.locator("[role=dialog]").getByRole("button", { name: "Delete", exact: true }).click();
+  await page.getByText("No saved conversations").waitFor();
+  check(await page.locator(".bubble").count() === 0, "deleting the open one clears the screen");
+  await page.keyboard.press("Escape");
 }
 
 async function wrongVin(page) {

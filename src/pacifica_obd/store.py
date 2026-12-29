@@ -147,7 +147,8 @@ CREATE TABLE IF NOT EXISTS ai_messages (
     conversation_id TEXT,
     ts              TEXT NOT NULL,
     role            TEXT,
-    content         TEXT
+    content         TEXT,
+    meta            TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ai_messages ON ai_messages(conversation_id, id);
 """
@@ -190,6 +191,18 @@ def _row(row: sqlite3.Row) -> dict:
     """A row as a dict. Bytes become text: no reader expects them (see _vins_to_text)."""
     return {key: value.decode("utf-8", "backslashreplace") if isinstance(value, bytes)
             else value for key, value in zip(row.keys(), row)}
+
+
+#: Characters of one stored message; a longer one is marked as cut off.
+_MESSAGE_LIMIT = 200_000
+
+
+def _json_object(value) -> dict | None:
+    try:
+        found = json.loads(value) if value else None
+    except (TypeError, ValueError):
+        return None
+    return found if isinstance(found, dict) else None
 
 
 def _real(value) -> float | None:
@@ -260,6 +273,7 @@ class Store:
                 "ALTER TABLE vehicles ADD COLUMN nickname TEXT",
                 "ALTER TABLE samples ADD COLUMN unit TEXT",
                 "ALTER TABLE dtcs ADD COLUMN state TEXT",
+                "ALTER TABLE ai_messages ADD COLUMN meta TEXT",
             ):
                 try:
                     conn.execute(statement)
@@ -708,22 +722,31 @@ class Store:
 
     def ai_save_conversation(self, conversation_id: str, messages: list[dict],
                              title: str | None = None) -> None:
+        """Replace what is stored of a conversation. A message may carry ``ts``, when it
+        was written, and ``meta``, what was shown with it; its first title is kept."""
         if not conversation_id:
             return
         now = _now()
+
+        def stored(message: dict) -> tuple:
+            text, meta = str(message.get("content") or ""), message.get("meta")
+            if len(text) > _MESSAGE_LIMIT:
+                text, meta = text[:_MESSAGE_LIMIT], {**(meta or {}), "truncated": True}
+            return (conversation_id, message.get("ts") or now, str(message.get("role") or ""),
+                    text, json.dumps(meta, default=str) if meta else None)
 
         def save(conn):
             conn.execute(
                 """INSERT INTO ai_conversations (id, created_at, updated_at, title)
                    VALUES (?, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at,
-                       title = COALESCE(excluded.title, ai_conversations.title)""",
+                       title = COALESCE(ai_conversations.title, excluded.title)""",
                 (conversation_id, now, now, title))
             conn.execute("DELETE FROM ai_messages WHERE conversation_id = ?", (conversation_id,))
             return conn.executemany(
-                "INSERT INTO ai_messages (conversation_id, ts, role, content) VALUES (?, ?, ?, ?)",
-                [(conversation_id, now, str(message.get("role") or ""),
-                  str(message.get("content") or "")[:20000]) for message in messages or []])
+                "INSERT INTO ai_messages (conversation_id, ts, role, content, meta)"
+                " VALUES (?, ?, ?, ?, ?)",
+                [stored(message) for message in messages or []])
 
         self._write(save)  # one transaction: a failure cannot leave half a conversation
 
@@ -737,9 +760,18 @@ class Store:
         if not rows:
             return None
         messages = self._query(
-            "SELECT role, content, ts FROM ai_messages WHERE conversation_id = ? ORDER BY id",
-            (conversation_id,))
+            "SELECT * FROM ai_messages WHERE conversation_id = ? ORDER BY id", (conversation_id,))
+        # ``meta`` is missing in a database that an older version made and nobody wrote to.
+        messages = [{"role": row["role"], "content": row["content"], "ts": row["ts"],
+                     "meta": _json_object(row.get("meta"))} for row in messages]
         return {"conversation": rows[0], "messages": messages}
+
+    def ai_delete_conversation(self, conversation_id: str) -> None:
+        def delete(conn):
+            conn.execute("DELETE FROM ai_messages WHERE conversation_id = ?", (conversation_id,))
+            return conn.execute("DELETE FROM ai_conversations WHERE id = ?", (conversation_id,))
+
+        self._write(delete)
 
     def ai_delete_conversations(self) -> None:
         self._execute("DELETE FROM ai_messages")

@@ -313,7 +313,7 @@ class ChatEngine:
             answer_parts += assistant_text
             if stopped or failure is not None or self._over_budget():
                 # Part of an answer can be as wrong as a whole one.
-                for warning in self._conflict("".join(answer_parts)):
+                for warning in self.conflict("".join(answer_parts)):
                     yield warning
             if stopped:
                 yield self._done("cancelled")
@@ -367,11 +367,11 @@ class ChatEngine:
                 "code": "invalid_citations",
                 "message": "the model cited evidence that was not in the pack",
                 "ids": invalid}}
-        for warning in self._conflict(text):
+        for warning in self.conflict(text):
             yield warning
         yield self._done(reason, invalid_citations=invalid)
 
-    def _conflict(self, text: str) -> list[dict]:
+    def conflict(self, text: str) -> list[dict]:
         """The warning for an answer that is more reassuring than what is known."""
         found = self.verdict
         if self.flags and (not found or found["level"] == READY):

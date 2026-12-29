@@ -7,7 +7,7 @@ import { api } from "../api.js";
 import { postStream } from "../stream.js";
 import {
   card, pill, banner, toast, modal, untrustedBadge, emptyState, keyValues, checkbox,
-  loadingState, select, verdict, verdictLevel,
+  loadingState, select, verdict, verdictLevel, confirmDialog, errorState,
 } from "../components.js";
 import { whenOf } from "../format.js";
 import { scans } from "../scans.js";
@@ -36,6 +36,8 @@ export function render(root, ctx) {
   const notice = h("div");
   const transcript = h("div.transcript", { role: "log", "aria-live": "off",
     "aria-label": "Conversation" });
+  const savedButton = h("button.btn.btn--sm", { type: "button", text: "Saved conversations",
+    onClick: showSaved });
   const announce = h("span.sr-only", { role: "status" });
   const timeline = h("div.timeline");
   const meter = h("div.meter");
@@ -64,8 +66,8 @@ export function render(root, ctx) {
       h("div.sub", { text: "Ask about your car in your own words. It answers from what this tool "
         + "has read and saved. It can read; it cannot change anything in the car." }))),
     chipRow, notice,
-    card({ title: "Conversation", actions: h("button.btn.btn--sm", { type: "button",
-      text: "New conversation", onClick: reset }), body: h("div", null, transcript, announce) }),
+    card({ title: "Conversation", actions: [savedButton, h("button.btn.btn--sm", {
+      type: "button", text: "New conversation", onClick: reset })], body: h("div", null, transcript, announce) }),
     card({ title: "Ask", body: composer }),
     card({ title: "Suggestions", body: h("div.chips", null,
       TASKS.slice(1).map(([value, label, text]) =>
@@ -175,12 +177,13 @@ export function render(root, ctx) {
 
   /* ---------------------------------------------------------------- turn */
 
-  function bubble(role, text = "") {
+  function bubble(role, text = "", at = null) {
     const body = h("div.bubble__body", { text });
     const foot = h("div.sub");
     transcript.querySelector(".empty")?.remove();
     transcript.appendChild(h("div", { class: `bubble bubble--${role}` },
-      h("div.bubble__role", { text: role === "user" ? "You" : "Assistant" }), body, foot));
+      h("div.bubble__role", { text: `${role === "user" ? "You" : "Assistant"}${
+        at ? ` · ${whenOf(at)}` : ""}` }), body, foot));
     transcript.scrollTop = transcript.scrollHeight;
     return { body, foot, text: "" };
   }
@@ -210,7 +213,7 @@ export function render(root, ctx) {
         "warn", 8000);
       return;
     }
-    sendButton.disabled = true;
+    sendButton.disabled = savedButton.disabled = true;
     const { kind, body } = request();
     bubble("user", body.message);
     answer = bubble("assistant");
@@ -276,22 +279,26 @@ export function render(root, ctx) {
         note("This answer was cut off at the length limit. Ask it to continue, or raise the limit "
           + "in Settings.");
       } else if (data.truncated && !answer.failed) note("This answer is not complete.");
-      if (data.invalid_citations?.length) {
-        note(`It referred to evidence it was not given (${data.invalid_citations.join(", ")}). `
-          + `Check this answer.`);
-      }
+      noteCitations(data.invalid_citations);
+    }
+  }
+
+  function noteCitations(invalid) {
+    if (invalid?.length) {
+      note(`It referred to evidence it was not given (${invalid.join(", ")}). Check this answer.`);
     }
   }
 
   // What the answer is based on, and how old that is.
-  function renderSources(used, withheld) {
+  function renderSources(used, withheld, { reopened = false } = {}) {
     const compared = used?.compared;
     if (compared) {
       note(`Compares the scan of ${whenOf(compared.before.started_at)} with the one of `
         + `${whenOf(compared.after.started_at)}`);
     }
     for (const row of used?.sources || []) {
-      note(`${row.what} read on ${whenOf(row.started_at)}, ${row.age} (session `
+      note(`${row.what} read on ${whenOf(row.started_at)}${
+        reopened ? "" : `, ${row.age}`} (session `
         + `#${row.session_id})${row.gaps?.length ? `: ${row.gaps.join("; ")}` : ""}`);
     }
     if (!used?.sources?.length) {
@@ -310,11 +317,12 @@ export function render(root, ctx) {
   }
 
   // Worked out by this tool, not by the model, so it stands above the answer.
-  function renderChecked(result, flags) {
+  function renderChecked(result, flags, reopened = false) {
     if (!result && !flags.length) return;
     const [kind, word] = result ? verdictLevel(result.level) : ["warn", "Check these first"];
     const missing = result?.missing || [];
-    grow(() => answer.body.before(verdict({ kind, word, eyebrow: "Worked out by this tool, not by the AI",
+    grow(() => answer.body.before(verdict({ kind, word, eyebrow: "Worked out by this tool, not by the AI"
+      + (reopened ? ", at that time" : ""),
       steps: result?.next_steps || [],
       reasons: [...new Set([...(result?.reasons || []), ...flags])],
       meta: [missing.length ? `Not checked: ${missing.join("; ")}` : null,
@@ -353,7 +361,7 @@ export function render(root, ctx) {
     answer = null;
     stream = null;
     stopButton.hidden = true;
-    sendButton.disabled = false;
+    unlock();
     if (!timeline.children.length) mount(timeline, h("p.sub",
       { text: "Nothing was looked up for this answer." }));
   }
@@ -368,8 +376,109 @@ export function render(root, ctx) {
     finish();
   }
 
+  /* ------------------------------------------------ saved conversations */
+
+  async function showSaved() {
+    const list = h("div", null, loadingState("Loading…"));
+    const handle = modal({ title: "Saved conversations", content: list });
+    let rows;
+    try { rows = (await api.aiConversations()).conversations || []; } catch (error) {
+      mount(list, errorState(error));
+      return;
+    }
+    const saving = config?.recording !== false && config?.persist_conversations;
+    const off = config?.recording === false
+      ? "New ones are not saved: this server was started with recording off."
+      : "New ones are not saved. You can turn that on in Settings.";
+    if (!rows.length) {
+      mount(list, emptyState({ icon: "sparkles", title: "No saved conversations",
+        hint: saving ? "The next answer you get is saved here." : off,
+        action: saving || config?.recording === false ? null : settingsLink() }));
+      return;
+    }
+    mount(list,
+      h("ul.saved", null, rows.map((row) => h("li.saved__row", null,
+        h("button.saved__open", { type: "button",
+          onClick: () => { handle.close(); reopen(row.id); } },
+          h("span.saved__title", { text: row.title || "(no question)" }), " ",
+          h("span.sub", { text: whenOf(row.updated_at) })),
+        h("button.btn.btn--sm", { type: "button", text: "Delete",
+          "aria-label": `Delete "${row.title || "(no question)"}"`,
+          onClick: () => { handle.close(); removeSaved(row); } })))),
+      rows.length >= 50 ? h("p.sub", { text: "Only the newest 50 are listed." }) : null,
+      saving ? null : h("p.sub", { text: off }));
+    list.querySelector(".saved__open").focus();
+  }
+
+  let opening = 0;             // the newest request to open or start a conversation
+
+  async function reopen(id) {
+    if (stream) return;
+    const mine = (opening += 1);
+    let saved;
+    // Nothing may be sent meanwhile: it would go to the conversation being replaced.
+    sendButton.disabled = savedButton.disabled = true;
+    try { saved = await api.aiConversation(id); } catch (error) {
+      if (ctx.alive() && mine === opening) {
+        toast(error.message, "err", 0);
+        unlock();
+        savedButton.focus();
+      }
+      return;
+    }
+    if (!ctx.alive() || mine !== opening) return;      // "New conversation" came first
+    unlock();
+    conversation = id;
+    placeholders();
+    for (const message of saved.messages || []) {
+      answer = bubble(message.role, message.content || "", message.ts);
+      if (message.role === "assistant" && message.meta) showMeta(message.meta);
+      if (message.unsaved) note("Not saved: saving was off.");
+    }
+    answer = null;
+    const last = saved.messages?.at(-1);
+    transcript.appendChild(h("div.transcript__end", null, banner(`Saved conversation, last answered `
+      + `on ${whenOf(last?.ts)}. The car may have changed since. Your next question continues it`
+      + (carDataBlocked() ? "." : " and uses the newest scan."), "info")));
+    transcript.scrollTop = transcript.scrollHeight;
+    announce.textContent = "The saved conversation is open.";
+    input.focus({ preventScroll: true });
+  }
+
+  function unlock() { sendButton.disabled = savedButton.disabled = false; }
+
+  // What stood beside an answer when it was given: this tool's verdict and warnings.
+  function showMeta(meta) {
+    answer.checked = meta.verdict;
+    renderSources(meta.evidence, meta.withheld, { reopened: true });
+    renderChecked(meta.show_verdict ? meta.verdict : null, meta.safety_flags || [], true);
+    if (meta.conflict) renderConflict(meta.conflict);
+    if (meta.truncated) note("This answer is not complete.");
+    noteCitations(meta.invalid_citations);
+  }
+
+  function removeSaved(row) {
+    confirmDialog({
+      title: "Delete this conversation?",
+      text: `"${row.title || "(no question)"}" is removed from this computer and cannot be `
+        + "brought back.",
+      onConfirm: async () => {
+        try { await api.aiDeleteConversation(row.id); } catch (error) {
+          toast(error.message, "err", 0);
+          return;
+        }
+        toast("Conversation deleted");
+        if (!ctx.alive()) return;
+        if (conversation === row.id) reset();
+        showSaved();
+      },
+    });
+  }
+
   function reset() {
     stop();
+    opening += 1;
+    unlock();
     conversation = null;
     placeholders();
     input.focus();
